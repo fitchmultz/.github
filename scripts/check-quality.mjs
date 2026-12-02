@@ -9,7 +9,11 @@ import { readArray, readRecord } from "./common.mjs";
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
 const root = realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 // The strict scope is these entrypoints and every owned module the compiler resolves from them.
-const entrypoints = ["scripts/select-development-host.mjs", "scripts/check-quality.mjs"];
+const entrypoints = [
+  "scripts/select-development-host.mjs",
+  "scripts/check-quality.mjs",
+  "scripts/oxlint-ts-comments.mjs",
+];
 const records = [
   ".oxfmtrc.json",
   ".oxlintrc.json",

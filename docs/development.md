@@ -31,7 +31,7 @@ A prepared Pi host contains its own native npm installation. Only disposable dev
 
 The [code quality adoption record](code-quality.md) lists the adopted standard, strict scope, and remaining migration work. Run `npm run check:quality` to check compiler strictness, source coverage, type-aware lint, directives, and formatting for that scope.
 
-The scope is `scripts/select-development-host.mjs`, `scripts/check-quality.mjs` and every repository module that the compiler resolves from them. A new import enters lint and formatting automatically. Also list it in the `tsconfig.json` `files`, because Oxlint gives compiler types only to listed files.
+The scope is `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs` and every repository module that the compiler resolves from them. A new import enters lint and formatting automatically. Also list it in the `tsconfig.json` `files`, because Oxlint gives compiler types only to listed files.
 
 Extension CI selects the already-resolved official development host with the checked CLI:
 
