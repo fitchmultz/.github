@@ -41,6 +41,7 @@ const nonFleetExact = new Set([
   ".github/workflows/npm-release.yml",
   ".github/workflows/pi-canary.yml",
   "scripts/check-quality.mjs",
+  "scripts/oxlint-ts-comments.mjs",
   "scripts/npm-package.mjs",
   "scripts/npm-release-core.mjs",
   "scripts/npm-release.mjs",
