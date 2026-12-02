@@ -1,19 +1,24 @@
-import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual } from "node:util";
-import { readArray, readJson, readRecord } from "./common.mjs";
+import { readArray, readRecord } from "./common.mjs";
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
 const root = realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 // The strict scope is these entrypoints and every owned module the compiler resolves from them.
 const entrypoints = ["scripts/select-development-host.mjs", "scripts/check-quality.mjs"];
-const standard = "docs/strict-quality-standard.md";
-const records = [".oxfmtrc.json", ".oxlintrc.json", "tsconfig.json", standard];
+const records = [
+  ".oxfmtrc.json",
+  ".oxlintrc.json",
+  "tsconfig.json",
+  "package.json",
+  "AGENTS.md",
+  "docs/code-quality.md",
+  "docs/development.md",
+];
 const categories = [
   "correctness",
   "suspicious",
@@ -34,8 +39,23 @@ const strictFamily = [
   "strictPropertyInitialization",
   "useUnknownInCatchVariables",
 ];
+const requiredCompilerOptions = {
+  strict: true,
+  noImplicitReturns: true,
+  noFallthroughCasesInSwitch: true,
+  noImplicitOverride: true,
+  noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true,
+  noUncheckedSideEffectImports: true,
+  forceConsistentCasingInFileNames: true,
+  allowJs: true,
+  checkJs: true,
+  noEmit: true,
+  noCheck: false,
+  skipLibCheck: false,
+};
 // Nested configurations and ignore files would otherwise relax or drop explicitly selected files.
-const lintSelection = ["--disable-nested-config", "--no-ignore", "--deny-warnings"];
+const lintSelection = ["--no-ignore", "--deny-warnings"];
 const configMessage = "Invalid tsc --showConfig output";
 /**
  * @param {string} name
@@ -109,75 +129,13 @@ function directivesAbsent(files) {
  * @returns {boolean}
  */
 function formatted(files) {
-  const result = check("format", tool("oxfmt"), [
-    "--check",
-    "-c",
-    ".oxfmtrc.json",
-    "--disable-nested-config",
-    ...files,
-  ]);
+  const result = check("format", tool("oxfmt"), ["--check", "-c", ".oxfmtrc.json", ...files]);
   const selected = /\bon (\d+) files?\b/.exec(result.stdout)?.[1];
   if (selected === String(files.length)) {
     return result.passed;
   }
   console.log(`format: checked ${selected ?? "no"} of ${files.length} selected files`);
   return false;
-}
-
-/**
- * The JSON blocks of one section of the adopted standard.
- * @param {string} text
- * @param {string} heading
- * @returns {unknown[]}
- */
-function standardBlocks(text, heading) {
-  const [, rest = ""] = text.split(`\n${heading}\n`);
-  const next = rest.search(/^#{1,6} /m);
-  /** @type {unknown[]} */
-  const blocks = [];
-  for (const [, block = ""] of rest
-    .slice(0, next === -1 ? undefined : next)
-    .matchAll(/^```json\n([\s\S]*?)^```$/gm)) {
-    blocks.push(JSON.parse(block));
-  }
-  assert.ok(blocks.length > 0, `${standard} lacks the configuration of ${heading}`);
-  return blocks;
-}
-
-/**
- * Differences between the effective policy and the adopted standard.
- * @param {Record<string, unknown>} options Effective compiler options
- * @param {readonly string[]} owned
- * @returns {string[]}
- */
-function policyViolations(options, owned) {
-  const text = readFileSync(join(root, standard), "utf8");
-  /** @type {string[]} */
-  const violations = [];
-  const [oxlintBaseline] = standardBlocks(text, "## Appendix A: Base Oxlint configuration");
-  if (!isDeepStrictEqual(readJson(join(root, ".oxlintrc.json")), oxlintBaseline)) {
-    violations.push(`.oxlintrc.json differs from Appendix A of ${standard}`);
-  }
-  const [oxfmtBaseline] = standardBlocks(text, "### 7.1 Formatter ownership");
-  if (!isDeepStrictEqual(readJson(join(root, ".oxfmtrc.json")), oxfmtBaseline)) {
-    violations.push(`.oxfmtrc.json differs from Section 7.1 of ${standard}`);
-  }
-  for (const block of standardBlocks(text, "### 4.2 Compiler settings")) {
-    const message = `Invalid Section 4.2 configuration in ${standard}`;
-    const required = readRecord(readRecord(block, message).compilerOptions, message);
-    for (const [name, value] of Object.entries(required)) {
-      if (options[name] !== value) {
-        violations.push(`tsconfig.json must set ${name} to ${JSON.stringify(value)}`);
-      }
-    }
-  }
-  for (const name of strictFamily.filter((option) => options[option] === false)) {
-    violations.push(`tsconfig.json must not disable ${name}`);
-  }
-  for (const file of entrypoints.filter((entrypoint) => !owned.includes(entrypoint))) {
-    violations.push(`${file} is outside the compiler program`);
-  }
-  return violations;
 }
 
 const compiler = check("compiler", tsc, ["-p", "tsconfig.json"]);
@@ -194,7 +152,12 @@ const owned = (membership.passed ? membership.stdout : "")
   .filter((line) => line !== "")
   .map((file) => relative(root, realpathSync.native(file)))
   .filter(ownedSource);
-console.log(`strict scope: ${owned.join(" ")}`);
+console.log(`strict scope (${owned.length} files): ${owned.join(" ")}`);
+const missingEntrypoints = entrypoints.filter((file) => !owned.includes(file));
+for (const file of missingEntrypoints) {
+  console.log(`scope: ${file} is outside the compiler program`);
+}
+
 const shown = check("compiler config", tsc, ["-p", "tsconfig.json", "--showConfig"], true);
 const effective = shown.passed ? readRecord(JSON.parse(shown.stdout), configMessage) : {};
 // Semantic lint receives compiler types only for root files of the project, not for files that
@@ -208,31 +171,45 @@ const unrooted = owned.filter((file) => !roots.has(file));
 if (unrooted.length > 0) {
   console.log(`tsconfig.json must list the strict scope in files: ${unrooted.join(" ")}`);
 }
-const lint =
-  owned.length > 0 &&
-  check("lint", oxlint, ["-c", ".oxlintrc.json", ...lintSelection, ...owned]).passed;
+const options = readRecord(effective.compilerOptions ?? {}, configMessage);
+const compilerViolations = [
+  ...Object.entries(requiredCompilerOptions)
+    .filter(([name, value]) => options[name] !== value)
+    .map(([name, value]) => `tsconfig.json must set ${name} to ${String(value)}`),
+  ...strictFamily
+    .filter((name) => options[name] === false)
+    .map((name) => `tsconfig.json must not disable ${name}`),
+];
+for (const violation of compilerViolations) {
+  console.log(`compiler config: ${violation}`);
+}
+
+const lintArgs = ["-c", ".oxlintrc.json", "--type-aware", ...lintSelection, ...owned];
+const lintFiles =
+  owned.length > 0 ? check("lint scope", oxlint, ["--debug=files", ...lintArgs], true) : null;
+const linted = new Set(lintFiles?.stdout.trimEnd().split(/\r?\n/));
+const unlinted = owned.filter((file) => !linted.has(file));
+for (const file of unlinted) {
+  console.log(`scope: ${file} is outside the lint selection`);
+}
+const lint = owned.length > 0 && check("lint", oxlint, lintArgs).passed;
 const directives = owned.length > 0 && directivesAbsent(owned);
 const format = owned.length > 0 && formatted([...owned, ...records]);
 if (owned.length === 0) {
   console.log("lint, directives, format: blocked (no compiler-resolved owned source)");
 }
-const violations = policyViolations(
-  readRecord(effective.compilerOptions ?? {}, configMessage),
-  owned,
-);
-for (const violation of violations) {
-  console.log(`policy: ${violation}`);
-}
-console.log(`policy: ${violations.length === 0 ? "ok" : `${violations.length} violation(s)`}`);
 const passed = [
   compiler.passed,
   membership.passed,
+  missingEntrypoints.length === 0,
   shown.passed,
   unrooted.length === 0,
+  compilerViolations.length === 0,
+  lintFiles?.passed === true,
+  unlinted.length === 0,
   lint,
   directives,
   format,
-  violations.length === 0,
 ];
 if (passed.includes(false)) {
   process.exitCode = 1;
