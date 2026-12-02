@@ -80,6 +80,7 @@ function planned(result, required, repository = required ? "all" : "") {
 test("non-compatibility changes intentionally skip the fleet through the real CLI", (t) => {
   const f = fixture(t);
   const files = [
+    "AGENTS.md",
     "README.md",
     "docs/guide with\nnewline.md",
     ".github/readme/qualification.svg",
