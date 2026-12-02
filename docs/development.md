@@ -29,7 +29,7 @@ A prepared Pi host contains its own native npm installation. Only disposable dev
 
 ## Strict quality scope
 
-[`strict-quality-standard.md`](strict-quality-standard.md) is the adopted Strict Oxlint and Oxfmt Engineering Standard 5.1.2. Its adoption record lists the strict scope, locked tools and remaining migration work. `npm run check:quality` is the acceptance command for that scope. It runs the TypeScript compiler on checked JavaScript, type-aware Oxlint, a directive check, Oxfmt and a policy check that compares the configurations with the adopted copy. Relax a rule or limit only through a recorded quality exception under Section 2 of the standard.
+The [code quality adoption record](code-quality.md) lists the adopted standard, strict scope, and remaining migration work. Run `npm run check:quality` to check compiler strictness, source coverage, type-aware lint, directives, and formatting for that scope.
 
 The scope is `scripts/select-development-host.mjs`, `scripts/check-quality.mjs` and every repository module that the compiler resolves from them. A new import enters lint and formatting automatically. Also list it in the `tsconfig.json` `files`, because Oxlint gives compiler types only to listed files.
 
@@ -49,10 +49,11 @@ Every automation PR and push to `main` resolves the latest hosts, runs unit/nati
 Changes that do not execute in `pi-compatibility.yml` skip fleet qualification (`fleet-required=false`): documentation (`README.md`, `docs/`, `.github/readme/`), Renovate configuration (`renovate.json`, `pi-extensions.json`), repository lint/format/compiler configuration and checker (`.gitignore`, `.oxfmtrc.json`, `.oxlintrc.json`, `tsconfig.json`, `scripts/check-quality.mjs`), npm release workflows/actions/scripts (`npm-publish`, `npm-release*.yml`, `npm-package.mjs`, `npm-release-core.mjs`, `npm-release.mjs`, `npm-version.mjs`, `release-fetch.mjs`), canary reporting and local diagnostics (`pi-canary.yml`, `report-canary.mjs`, `observe.ts`), unit/native test files (`test/`), and `fleet.json` edits that only remove entries or change release-only flags (`releaseQualification`, `versionQualification`).
 
 Targeted qualification runs only the affected repositories instead of all 19:
+
 - Editing compatibility fields on specific `fleet.json` entries (`repo`, `kind`, `npmPackage`, `npmRelease`, `os`, `nodes`, `extraPlatforms`, `contractTimeoutMs`) or adding entries qualifies only those `fitchmultz/<repo>` entries.
 - Editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-calculator` to exercise the live `scope -> fleet -> automation` workflow handoff.
 
-Every other path requires the full 19-repository fleet (`repository: all`, 54 Linux and macOS lanes). That includes `.github/workflows/pi-compatibility.yml`, `.github/workflows/resolve-hosts.yml`, `setup-linux-dns`, `qualify.mjs`, `cli-probe.mjs`, `probe-model.mjs`, `hosts.mjs`, `official-release.mjs`, `pack-fork.mjs`, `resolve-hosts.mjs`, `resolve-matrix.mjs`, `select-development-host.mjs`, `common.mjs`, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, deleted or renamed compatibility runtime files, and unknown paths. PR comparisons use the Git merge base; pushes compare the previous commit with the pushed head. Missing refs or failed scope/local checks cannot produce a passing `automation` result.
+Every other path requires the full 19-repository fleet (`repository: all`, 54 Linux and macOS lanes). That includes `.github/workflows/pi-compatibility.yml`, `.github/workflows/resolve-hosts.yml`, `setup-linux-dns`, `qualify.mjs`, `cli-probe.mjs`, `probe-model.mjs`, `hosts.mjs`, `pack-fork.mjs`, `resolve-hosts.mjs`, `resolve-matrix.mjs`, `select-development-host.mjs`, `common.mjs`, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, deleted or renamed compatibility runtime files, and unknown paths. PR comparisons use the Git merge base; pushes compare the previous commit with the pushed head. Missing refs or failed scope/local checks cannot produce a passing `automation` result.
 
 The `scope` job prints its decision and writes it to the job summary, listing any changed paths that required the fleet.
 

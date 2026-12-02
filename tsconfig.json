@@ -23,7 +23,6 @@
     "scripts/select-development-host.mjs",
     "scripts/check-quality.mjs",
     "scripts/hosts.mjs",
-    "scripts/official-release.mjs",
     "scripts/common.mjs"
   ]
 }
