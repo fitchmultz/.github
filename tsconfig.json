@@ -22,6 +22,7 @@
   "files": [
     "scripts/select-development-host.mjs",
     "scripts/check-quality.mjs",
+    "scripts/oxlint-ts-comments.mjs",
     "scripts/hosts.mjs",
     "scripts/common.mjs"
   ]

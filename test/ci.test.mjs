@@ -88,6 +88,7 @@ test("non-compatibility changes intentionally skip the fleet through the real CL
     "pi-extensions.json",
     ".oxlintrc.json",
     "scripts/check-quality.mjs",
+    "scripts/oxlint-ts-comments.mjs",
     "scripts/npm-version.mjs",
     "scripts/npm-release.mjs",
     ".github/workflows/npm-release-bump.yml",

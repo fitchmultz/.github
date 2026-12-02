@@ -126,6 +126,9 @@ jobs:
       - name: Check the strict compiler, semantic lint and format scope
         if: ${{ !cancelled() }}
         run: npm run check:quality
+      - name: Test the quality policy and lint plugin
+        if: ${{ !cancelled() }}
+        run: node --test test/check-quality.test.mjs
 
   fleet:
     needs: [scope, hosts]

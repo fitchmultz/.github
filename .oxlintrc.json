@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
+  "jsPlugins": ["./scripts/oxlint-ts-comments.mjs"],
   "categories": {
     "correctness": "error",
     "suspicious": "error",
@@ -320,6 +321,12 @@
           }
         ],
         "max-lines": "off"
+      }
+    },
+    {
+      "files": ["**/*.{js,jsx,mjs,cjs}"],
+      "rules": {
+        "repo-policy/ban-ts-comment": "error"
       }
     },
     {

@@ -31,7 +31,7 @@ A prepared Pi host contains its own native npm installation. Only disposable dev
 
 The [code quality adoption record](code-quality.md) lists the adopted standard, strict scope, and remaining migration work. Run `npm run check:quality` to check compiler strictness, source coverage, type-aware lint, directives, and formatting for that scope.
 
-The scope is `scripts/select-development-host.mjs`, `scripts/check-quality.mjs` and every repository module that the compiler resolves from them. A new import enters lint and formatting automatically. Also list it in the `tsconfig.json` `files`, because Oxlint gives compiler types only to listed files.
+The scope is `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs` and every repository module that the compiler resolves from them. A new import enters lint and formatting automatically. Also list it in the `tsconfig.json` `files`, because Oxlint gives compiler types only to listed files.
 
 Extension CI selects the already-resolved official development host with the checked CLI:
 
@@ -46,7 +46,7 @@ It installs the exact official release with the canonical installer, selects tha
 
 Every automation PR and push to `main` resolves the latest hosts, runs unit/native CLI checks on Node 22.23.5 and 24, validates Renovate configuration, runs actionlint and runs the strict quality check. The required `automation` check joins those results with the scope decision. PRs and manual dispatches run full or targeted fleet qualification when scope requires it; pushes to `main` intentionally skip the fleet because the pull request run already qualified the same content and the daily canary re-qualifies.
 
-Changes that do not execute in `pi-compatibility.yml` skip fleet qualification (`fleet-required=false`): documentation (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configuration (`renovate.json`, `pi-extensions.json`), repository lint/format/compiler configuration and checker (`.gitignore`, `.oxfmtrc.json`, `.oxlintrc.json`, `tsconfig.json`, `scripts/check-quality.mjs`), npm release workflows/actions/scripts (`npm-publish`, `npm-release*.yml`, `npm-package.mjs`, `npm-release-core.mjs`, `npm-release.mjs`, `npm-version.mjs`, `release-fetch.mjs`), canary reporting and local diagnostics (`pi-canary.yml`, `report-canary.mjs`, `observe.ts`), unit/native test files (`test/`), and `fleet.json` edits that only remove entries or change release-only flags (`releaseQualification`, `versionQualification`).
+Changes that do not execute in `pi-compatibility.yml` skip fleet qualification (`fleet-required=false`): documentation (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configuration (`renovate.json`, `pi-extensions.json`), repository lint/format/compiler configuration and checker (`.gitignore`, `.oxfmtrc.json`, `.oxlintrc.json`, `tsconfig.json`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`), npm release workflows/actions/scripts (`npm-publish`, `npm-release*.yml`, `npm-package.mjs`, `npm-release-core.mjs`, `npm-release.mjs`, `npm-version.mjs`, `release-fetch.mjs`), canary reporting and local diagnostics (`pi-canary.yml`, `report-canary.mjs`, `observe.ts`), unit/native test files (`test/`), and `fleet.json` edits that only remove entries or change release-only flags (`releaseQualification`, `versionQualification`).
 
 Targeted qualification runs only the affected repositories instead of all 19:
 
