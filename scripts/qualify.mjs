@@ -87,7 +87,7 @@ try {
   const gitConsumer = join(root, "git-consumer");
   stageSource(source, gitConsumer);
   run("npm", ["install", "--omit=dev"], { cwd: gitConsumer, env });
-  checkResources(gitConsumer);
+  checkResources(gitConsumer, { checkHostProvided: entry.kind !== "cli" });
   report.checks.gitInstall = "passed (fresh checkout, production dependencies and native lifecycle)";
   if (entry.kind === "extension") {
     phase = "git-consumer-cli";
@@ -107,7 +107,7 @@ try {
     run("npm", ["install", "--omit=dev"], { cwd: consumer, env });
     const installed = join(consumer, "node_modules", manifest.name);
     assert.equal(readJson(join(installed, "package.json")).version, manifest.version);
-    checkResources(installed);
+    checkResources(installed, { checkHostProvided: entry.kind !== "cli" });
     report.checks.npmInstall = "passed";
     if (entry.kind === "extension") {
       phase = "npm-consumer-cli";
@@ -138,7 +138,7 @@ try {
       run("npm", ["install", "--omit=dev"], { cwd: consumer, env });
       assert.equal(readJson(join(consumer, "package-lock.json")).packages[`node_modules/${entry.npmPackage}`].integrity, metadata.dist.integrity);
       const installed = join(consumer, "node_modules", entry.npmPackage);
-      checkResources(installed);
+      checkResources(installed, { checkHostProvided: entry.kind !== "cli" });
       report.published = { name: entry.npmPackage, version: metadata.version, integrity: metadata.dist.integrity, gitHead: metadata.gitHead };
       report.checks.publishedCli = probeCli(host, installed, join(root, "probes", "published"), env);
     }

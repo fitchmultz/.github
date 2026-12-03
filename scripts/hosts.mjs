@@ -634,6 +634,62 @@ const preservedIdentity = [
 /** @param {string} name */
 const suppliedByHost = (name) => name.startsWith("@earendil-works/") || name === "typebox";
 
+const allowedHostRuntimeDependencies = new Set(["@earendil-works/pi-schema"]);
+
+const defaultHostProvidedPackages = new Set([
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-codemode",
+  "@earendil-works/pi-coding-agent",
+  "@earendil-works/pi-mcp",
+  "@earendil-works/pi-telemetry",
+  "@earendil-works/pi-tui",
+  "@mariozechner/pi-agent-core",
+  "@mariozechner/pi-ai",
+  "@mariozechner/pi-coding-agent",
+  "@mariozechner/pi-tui",
+  "@sinclair/typebox",
+  "typebox",
+]);
+
+/**
+ * Ensures host-provided Pi extension packages are never installed in runtime
+ * dependencies and always use wildcard `"*"` ranges in `peerDependencies`.
+ * @param {Readonly<Record<string, unknown>>} manifest
+ * @param {string} file
+ * @param {readonly string[]} [cohortNames]
+ */
+export function assertHostProvidedPackages(manifest, file, cohortNames = []) {
+  const hostPackages = new Set(defaultHostProvidedPackages);
+  for (const name of cohortNames) {
+    if (!allowedHostRuntimeDependencies.has(name)) {
+      hostPackages.add(name);
+    }
+  }
+  const message = `Invalid package manifest: ${file}`;
+  for (const field of ["dependencies", "optionalDependencies"]) {
+    const group = readRecord(manifest[field] ?? {}, message);
+    const forbidden = Object.keys(group)
+      .filter((name) => hostPackages.has(name))
+      .toSorted();
+    assert.deepEqual(
+      forbidden,
+      [],
+      `Host-provided Pi packages must not appear in ${file} ${field} (${forbidden.join(", ")}); move exact baseline pins to devDependencies and declare runtime host imports in peerDependencies with "*"`,
+    );
+  }
+  const peers = readRecord(manifest.peerDependencies ?? {}, message);
+  const nonWildcard = Object.entries(peers)
+    .filter(([name, range]) => hostPackages.has(name) && range !== "*")
+    .toSorted(([left], [right]) => left.localeCompare(right))
+    .map(([name, range]) => `${name}: ${JSON.stringify(range)}`);
+  assert.deepEqual(
+    nonWildcard,
+    [],
+    `Host-provided Pi packages in ${file} peerDependencies must use "*" (${nonWildcard.join(", ")}); put exact version floors in devDependencies, not peerDependencies`,
+  );
+}
+
 /**
  * @param {unknown} overrides
  * @param {Record<string, string>} specifiers
@@ -655,6 +711,7 @@ function hostOverrides(overrides, specifiers) {
 function writeDevelopmentManifest(file, specifiers) {
   const message = `Invalid development manifest: ${file}`;
   const manifest = readRecord(readJson(file), message);
+  assertHostProvidedPackages(manifest, file, Object.keys(specifiers));
   manifest.devDependencies ??= {};
   const dependencies = readRecord(manifest.dependencies ?? {}, message);
   const devDependencies = readRecord(manifest.devDependencies, message);
