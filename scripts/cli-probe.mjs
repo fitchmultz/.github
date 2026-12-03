@@ -4,10 +4,15 @@ import fs, { cpSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJson, writeJson } from "./common.mjs";
+import { assertHostProvidedPackages } from "./hosts.mjs";
 import { probeModel } from "./probe-model.mjs";
 
-export function checkResources(packageDir) {
-  const manifest = readJson(join(packageDir, "package.json"));
+export function checkResources(packageDir, { checkHostProvided = true } = {}) {
+  const manifestPath = join(packageDir, "package.json");
+  const manifest = readJson(manifestPath);
+  if (checkHostProvided) {
+    assertHostProvidedPackages(manifest, manifestPath);
+  }
   for (const kind of ["extensions", "skills", "prompts", "themes"]) {
     const patterns = manifest.pi?.[kind] ?? [];
     const exclude = patterns.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
