@@ -634,15 +634,12 @@ const preservedIdentity = [
 /** @param {string} name */
 const suppliedByHost = (name) => name.startsWith("@earendil-works/") || name === "typebox";
 
-const allowedHostRuntimeDependencies = new Set(["@earendil-works/pi-schema"]);
-
-const defaultHostProvidedPackages = new Set([
+// Exact match for Pi's HOST_PROVIDED_EXTENSION_PACKAGES (resource-loader.ts / docs/packages.md);
+// other cohort packages (pi-schema, pi-codemode, pi-mcp, pi-telemetry) are not loader-aliased.
+const hostProvidedExtensionPackages = new Set([
   "@earendil-works/pi-agent-core",
   "@earendil-works/pi-ai",
-  "@earendil-works/pi-codemode",
   "@earendil-works/pi-coding-agent",
-  "@earendil-works/pi-mcp",
-  "@earendil-works/pi-telemetry",
   "@earendil-works/pi-tui",
   "@mariozechner/pi-agent-core",
   "@mariozechner/pi-ai",
@@ -657,20 +654,13 @@ const defaultHostProvidedPackages = new Set([
  * dependencies and always use wildcard `"*"` ranges in `peerDependencies`.
  * @param {Readonly<Record<string, unknown>>} manifest
  * @param {string} file
- * @param {readonly string[]} [cohortNames]
  */
-export function assertHostProvidedPackages(manifest, file, cohortNames = []) {
-  const hostPackages = new Set(defaultHostProvidedPackages);
-  for (const name of cohortNames) {
-    if (!allowedHostRuntimeDependencies.has(name)) {
-      hostPackages.add(name);
-    }
-  }
+export function assertHostProvidedPackages(manifest, file) {
   const message = `Invalid package manifest: ${file}`;
   for (const field of ["dependencies", "optionalDependencies"]) {
     const group = readRecord(manifest[field] ?? {}, message);
     const forbidden = Object.keys(group)
-      .filter((name) => hostPackages.has(name))
+      .filter((name) => hostProvidedExtensionPackages.has(name))
       .toSorted();
     assert.deepEqual(
       forbidden,
@@ -680,7 +670,7 @@ export function assertHostProvidedPackages(manifest, file, cohortNames = []) {
   }
   const peers = readRecord(manifest.peerDependencies ?? {}, message);
   const nonWildcard = Object.entries(peers)
-    .filter(([name, range]) => hostPackages.has(name) && range !== "*")
+    .filter(([name, range]) => hostProvidedExtensionPackages.has(name) && range !== "*")
     .toSorted(([left], [right]) => left.localeCompare(right))
     .map(([name, range]) => `${name}: ${JSON.stringify(range)}`);
   assert.deepEqual(
@@ -711,7 +701,7 @@ function hostOverrides(overrides, specifiers) {
 function writeDevelopmentManifest(file, specifiers) {
   const message = `Invalid development manifest: ${file}`;
   const manifest = readRecord(readJson(file), message);
-  assertHostProvidedPackages(manifest, file, Object.keys(specifiers));
+  assertHostProvidedPackages(manifest, file);
   manifest.devDependencies ??= {};
   const dependencies = readRecord(manifest.dependencies ?? {}, message);
   const devDependencies = readRecord(manifest.devDependencies, message);
