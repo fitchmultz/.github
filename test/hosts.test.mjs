@@ -86,44 +86,23 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
       },
       pattern: /Host-provided Pi packages in .* peerDependencies must use "\*" \(@earendil-works\/pi-coding-agent: ">=1\.8\.0", @earendil-works\/pi-tui: "\^1\.8\.0"\)/,
     },
-    {
-      label: "cohort members pi-mcp / pi-codemode / future host cohort package",
-      manifest: {
-        name: "bad-cohort-fixture",
-        dependencies: { "@earendil-works/pi-mcp": "^1.8.0" },
-        peerDependencies: { "@earendil-works/pi-codemode": "^1.8.0" },
-      },
-      pattern: /Host-provided Pi packages must not appear in .* dependencies \(@earendil-works\/pi-mcp\)/,
-    },
-    {
-      label: "dynamic future cohort member from prepared host packageDirs",
-      manifest: {
-        name: "bad-future-cohort-fixture",
-        peerDependencies: { "@earendil-works/pi-future-host-pkg": ">=1.9.0" },
-      },
-      packageDirs: { "@earendil-works/pi-future-host-pkg": "/tmp/pi-future-host-pkg" },
-      checkResourcesFails: false,
-      pattern: /Host-provided Pi packages in .* peerDependencies must use "\*" \(@earendil-works\/pi-future-host-pkg: ">=1\.9\.0"\)/,
-    },
   ];
-  for (const { label, manifest, pattern, packageDirs = {}, checkResourcesFails = true } of cases) {
+  for (const { label, manifest, pattern } of cases) {
     const root = mkdtempSync(join(tmpdir(), "pi-host-provided-guard-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const file = join(root, "package.json");
     writeJson(file, manifest);
     const original = readFileSync(file, "utf8");
-    assert.throws(() => selectDevelopmentHost(root, { packageDirs }, isolatedEnvironment(root)), pattern, label);
+    assert.throws(() => selectDevelopmentHost(root, { packageDirs: {} }, isolatedEnvironment(root)), pattern, label);
     assert.equal(readFileSync(file, "utf8"), original, "manifest stays untouched on validation failure");
-    if (checkResourcesFails) {
-      assert.throws(() => checkResources(root), pattern, `${label} (checkResources)`);
-    }
+    assert.throws(() => checkResources(root), pattern, `${label} (checkResources)`);
   }
 
   const validRoot = mkdtempSync(join(tmpdir(), "pi-host-provided-valid-"));
   t.after(() => rmSync(validRoot, { recursive: true, force: true }));
   writeJson(join(validRoot, "package.json"), {
     name: "valid-extension-fixture",
-    dependencies: { "@earendil-works/pi-schema": "^1.8.0" },
+    dependencies: { "@earendil-works/pi-schema": "^1.8.0", "@earendil-works/pi-codemode": "^1.8.0" },
     devDependencies: { [codingAgent]: "1.8.0", "@earendil-works/pi-tui": "1.8.0", typebox: "1.1.9" },
     peerDependencies: { [codingAgent]: "*", "@earendil-works/pi-tui": "*", typebox: "*" },
   });

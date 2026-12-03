@@ -45,6 +45,7 @@ export function probeCli(host, packageDir, directory, env) {
   writeJson(join(directory, "command.json"), { executable: process.execPath, args, status: result.status, signal: result.signal });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr ?? "", /Extension package "/u, result.stderr);
   const events = result.stdout.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line));
   assert.deepEqual(events.filter((event) => event.type === "extension_error"), [], "Native extension lifecycle errors");
   assert.ok(events.some((event) => event.id === "qualification" && event.type === "response" && event.success === true), "Probe command did not complete");
