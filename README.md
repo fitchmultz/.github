@@ -8,7 +8,7 @@ This repository provides GitHub Actions checks, a shared dependency-security pol
 
 Each package repository keeps its source, lockfile, and `check:compat` command.
 
-1. Add the compatibility workflow to your repository. Pin the workflow and `automation-ref` to the same reviewed commit.
+1. Add the compatibility workflow to your repository using `@main`.
 2. Enable GitHub Dependabot alerts and security updates using the [setup guide](docs/integration.md#security-updates). Verify security updates are enabled and not paused.
 3. Add this preset to your repository's `renovate.json` to disable Renovate:
 

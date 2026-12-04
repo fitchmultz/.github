@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { fleetPlatforms, readJson } from "./common.mjs";
+import { fleetLanes, readJson } from "./common.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
 const fleet = readJson(new URL("../fleet.json", import.meta.url));
@@ -13,8 +13,7 @@ const identity = (result) => result.host?.provenance.ref ?? result.host?.version
 
 // Required lanes a complete canary run produces for one fleet entry.
 export function requiredLaneCount(entry) {
-  const hosts = entry.kind === "cli" ? 1 : 2;
-  return fleetPlatforms(entry).length * hosts;
+  return fleetLanes(entry, "both").length;
 }
 
 // One report per repository: the latest run's lanes across both hosts. Only required lanes keep it failing,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
-import { fleetPlatforms, readJson } from "./common.mjs";
+import { entryFromManifest, fleetLanes, readJson } from "./common.mjs";
 import { resolveHostTargets } from "./hosts.mjs";
 
 const fleet = readJson(new URL("../fleet.json", import.meta.url));
@@ -14,10 +14,17 @@ if (requested === "all") {
   const names = requested.split(",").filter(Boolean);
   assert.ok(names.length && names.join(",") === requested, `No applicable fleet repository: ${requested} (host: ${host})`);
   const byName = new Map(fleet.map((entry) => [`fitchmultz/${entry.repo}`, entry]));
+  const allowUnlisted = process.env.ALLOW_UNLISTED === "true" && names.length === 1;
   selected = [...new Set(names)].map((name) => {
     const entry = byName.get(name);
-    assert.ok(entry && (host !== "fork" || entry.kind !== "cli"), `No applicable fleet repository: ${name} (host: ${host})`);
-    return entry;
+    if (entry) {
+      assert.ok(host !== "fork" || entry.kind !== "cli", `No applicable fleet repository: ${name} (host: ${host})`);
+      return entry;
+    }
+    if (allowUnlisted && /^fitchmultz\/[A-Za-z0-9._-]+$/.test(name)) {
+      return { repo: name.slice("fitchmultz/".length), unlisted: true };
+    }
+    assert.fail(`No applicable fleet repository: ${name} (host: ${host})`);
   });
 }
 assert.ok(selected.length, `No applicable fleet repository: ${requested} (host: ${host})`);
@@ -33,20 +40,28 @@ async function github(path) {
   if (!response.ok) throw new Error(`GitHub ${path}: HTTP ${response.status}`);
   return response.json();
 }
-const needsOfficial = host === "both" && needsFork;
 const include = [];
-for (const entry of selected) {
-  const repository = `fitchmultz/${entry.repo}`;
+for (const rawEntry of selected) {
+  const repository = `fitchmultz/${rawEntry.repo}`;
   const requestedRef = process.env.SOURCE_REF || "main";
   const commit = await github(`${repository}/commits/${encodeURIComponent(requestedRef)}`);
   const ref = commit.sha;
   assert.match(ref, /^[a-f0-9]{40}$/);
-  const hosts = entry.kind === "cli" ? [{ host: "none", label: "cli", version: "" }] : [
-    ...(needsOfficial ? [{ host: "official", label: "official", version: targets.officialVersion }] : []),
-    { host: "fork", label: "fork", version: "" },
-  ];
-  for (const platform of fleetPlatforms(entry)) {
-    for (const host of hosts) include.push({ repository, repo: entry.repo, ref, ...platform, ...host });
+  let entry = rawEntry;
+  if (rawEntry.unlisted) {
+    const file = await github(`${repository}/contents/package.json?ref=${ref}`);
+    assert.ok(typeof file.content === "string", `Missing package.json content for ${repository}`);
+    const manifest = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+    entry = entryFromManifest(rawEntry.repo, manifest);
+  }
+  for (const lane of fleetLanes(entry, host)) {
+    include.push({
+      repository,
+      repo: entry.repo,
+      ref,
+      ...lane,
+      version: lane.host === "official" ? targets.officialVersion : "",
+    });
   }
 }
 const outputs = { matrix: JSON.stringify({ include }), forkRef, needsFork: String(include.some((lane) => lane.host === "fork")) };

@@ -4,8 +4,9 @@ on:
   workflow_call:
     inputs:
       automation-ref:
-        description: Exact reviewed automation commit
-        required: true
+        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
+        required: false
+        default: ''
         type: string
       official-version:
         description: Official version already resolved earlier in this run; empty resolves latest
@@ -20,6 +21,8 @@ on:
         default: both
         type: string
     outputs:
+      automation-ref:
+        value: ${{ jobs.resolve.outputs.automation-ref }}
       official-version:
         value: ${{ jobs.resolve.outputs.official-version }}
       fork-ref:
@@ -33,13 +36,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      automation-ref: ${{ steps.hosts.outputs.automation-ref }}
       official-version: ${{ steps.hosts.outputs.official-version }}
       fork-ref: ${{ steps.hosts.outputs.fork-ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: fitchmultz/.github
-          ref: ${{ inputs.automation-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.automation-ref || job.workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -49,7 +53,10 @@ jobs:
       - id: hosts
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
           HOST: ${{ inputs.host }}
           OFFICIAL_VERSION: ${{ inputs.official-version }}
           FORK_REF: ${{ inputs.fork-ref }}
-        run: node scripts/resolve-hosts.mjs --host "$HOST" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"
+        run: |
+          printf 'automation-ref=%s\n' "$AUTOMATION_REF" >> "$GITHUB_OUTPUT"
+          node scripts/resolve-hosts.mjs --host "$HOST" --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF"

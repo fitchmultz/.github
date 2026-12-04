@@ -4,10 +4,13 @@ on:
   workflow_call:
     inputs:
       automation-ref:
-        description: Exact reviewed automation commit
-        required: true
+        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
+        required: false
+        default: ''
         type: string
     outputs:
+      automation-ref:
+        value: ${{ jobs.plan.outputs.automation-ref }}
       release:
         value: ${{ jobs.plan.outputs.release }}
       source:
@@ -32,6 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      automation-ref: ${{ steps.plan.outputs.automation-ref }}
       release: ${{ steps.plan.outputs.release }}
       source: ${{ steps.plan.outputs.source }}
       version: ${{ steps.plan.outputs.version }}
@@ -41,8 +45,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: fitchmultz/.github
-          ref: ${{ inputs.automation-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.automation-ref || job.workflow_sha }}
           path: automation
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,5 +63,8 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
           SOURCE_REF: ${{ github.sha }}
-        run: node automation/scripts/npm-release.mjs plan --source extension --source-ref "$SOURCE_REF"
+        run: |
+          printf 'automation-ref=%s\n' "$AUTOMATION_REF" >> "$GITHUB_OUTPUT"
+          node automation/scripts/npm-release.mjs plan --source extension --source-ref "$SOURCE_REF"

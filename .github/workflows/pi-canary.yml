@@ -18,7 +18,6 @@ jobs:
     if: vars.PI_COMPATIBILITY_ENABLED == 'true'
     uses: ./.github/workflows/pi-compatibility.yml
     with:
-      automation-ref: ${{ github.sha }}
       repository: all
       source-ref: main
       check-published: true
