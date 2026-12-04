@@ -4,8 +4,9 @@ on:
   workflow_call:
     inputs:
       automation-ref:
-        description: Exact reviewed automation commit
-        required: true
+        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
+        required: false
+        default: ''
         type: string
       app-client-id:
         description: GitHub App client ID for signed release commits
@@ -52,8 +53,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: fitchmultz/.github
-          ref: ${{ inputs.automation-ref }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.automation-ref || job.workflow_sha }}
           path: automation
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

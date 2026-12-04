@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkResources, probeCli } from "./cli-probe.mjs";
-import { isolatedEnvironment, publishedMetadata, readJson, run, sha256, stageSource, writeJson } from "./common.mjs";
+import { entryFromManifest, isolatedEnvironment, publishedMetadata, readJson, run, sha256, stageSource, writeJson } from "./common.mjs";
 import { prepareHost, selectDevelopmentHost } from "./hosts.mjs";
 
 const { values } = parseArgs({ options: {
@@ -17,12 +17,12 @@ if (values.help) {
   process.exit(0);
 }
 assert.ok(values.repo && values.source && values.host && values.output, "Required: --repo NAME --source PATH --host official|fork|none --output PATH [--target VERSION|FORK_ARTIFACT]");
-const entry = readJson(new URL("../fleet.json", import.meta.url)).find((item) => item.repo === values.repo);
-assert.ok(entry, `Repository is not in the fleet: ${values.repo}`);
+const source = resolve(values.source);
+const entry = readJson(new URL("../fleet.json", import.meta.url)).find((item) => item.repo === values.repo)
+  ?? entryFromManifest(values.repo, readJson(join(source, "package.json")));
 const contractTimeoutMs = entry.contractTimeoutMs?.[process.platform] ?? 600_000;
 assert.ok(["official", "fork", "none"].includes(values.host));
 assert.equal(values.host === "none", entry.kind === "cli", "Only standalone CLIs use the host-free lane");
-const source = resolve(values.source);
 const output = resolve(values.output);
 mkdirSync(output, { recursive: true });
 // Browser/Intercom fixtures use Unix sockets; Darwin's socket pathname limit is 103 bytes.
@@ -32,7 +32,7 @@ const root = mkdtempSync(join(
 ));
 // macOS temporary directories can inherit wheel; permission fixtures need the executing user's group.
 if (process.getgid) chownSync(root, process.getuid(), process.getgid());
-const env = { ...isolatedEnvironment(root), GOMODCACHE: join(root, "go-modules") };
+const env = isolatedEnvironment(root);
 const report = { repo: values.repo, flavor: values.host, lane: process.env.PI_COMPAT_LANE_LABEL ?? values.host, node: process.version, npm: run("npm", ["--version"], { env, quiet: true }).trim(), platform: process.platform,
   source: run("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim(),
   sourceDirty: run("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim() !== "",
@@ -161,8 +161,6 @@ try {
   }
   if (probeCopySucceeded) {
     try {
-      // Go owns its read-only extracted module directories, not recursive filesystem deletion.
-      if (existsSync(env.GOMODCACHE)) run("go", ["clean", "-modcache"], { cwd: root, env });
       rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
     } catch (error) {
       recordFinalizationFailure("cleanup", error);

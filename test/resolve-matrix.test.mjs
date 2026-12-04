@@ -14,10 +14,10 @@ let invocation = 0;
 
 // Execute the actual script, including environment parsing and GITHUB_OUTPUT writes.
 // Only external HTTP is replaced; no matrix-selection logic is reimplemented here.
-async function resolveFixture(t, environment = {}, { official = true, candidate = "9.8.7", main = { sha: mainSha }, mainStatus = 200 } = {}) {
+async function resolveFixture(t, environment = {}, { official = true, candidate = "9.8.7", main = { sha: mainSha }, mainStatus = 200, unlistedManifests = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-resolve-"));
   const output = join(root, "output");
-  const env = { REPOSITORY: "all", HOST: undefined, SOURCE_REF: undefined, OFFICIAL_VERSION: undefined,
+  const env = { REPOSITORY: "all", ALLOW_UNLISTED: undefined, HOST: undefined, SOURCE_REF: undefined, OFFICIAL_VERSION: undefined,
     FORK_REF: undefined, GH_TOKEN: undefined, ...environment, GITHUB_OUTPUT: output };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   const requests = [];
@@ -36,10 +36,14 @@ async function resolveFixture(t, environment = {}, { official = true, candidate 
     assert.equal(hostname, "api.github.com");
     if (String(url) === mainUrl) return Response.json(main, { status: mainStatus });
     const match = pathname.match(/^\/repos\/fitchmultz\/([^/]+)\/(commits\/[^/]+|contents\/package\.json)$/);
-    assert.ok(match && fleet.some((entry) => entry.repo === match[1]), `Unexpected GitHub request: ${url}`);
+    const unlistedManifest = match ? unlistedManifests[match[1]] : undefined;
+    assert.ok(match && (fleet.some((entry) => entry.repo === match[1]) || unlistedManifest), `Unexpected GitHub request: ${url}`);
     if (match[2].startsWith("commits/")) return Response.json({ sha: sourceSha });
-    assert.ok(official, "Fork selection must not read the official candidate manifest");
     assert.equal(new URL(url).searchParams.get("ref"), sourceSha);
+    if (unlistedManifest) {
+      return Response.json({ content: Buffer.from(JSON.stringify(unlistedManifest)).toString("base64") });
+    }
+    assert.ok(official, "Fork selection must not read the official candidate manifest");
     return Response.json({ content: Buffer.from(JSON.stringify({ devDependencies: { [codingAgent]: "0.1.0" } })).toString("base64") });
   });
   const log = t.mock.method(console, "log", () => {});
@@ -76,7 +80,7 @@ function passed(result) {
 
 const platformLabels = (lanes, repo) => lanes.filter((lane) => lane.repo === repo).map((lane) => `${lane.os}/${lane.node}`);
 
-test("default and explicit both preserve all 19 repositories and required Node/platform lanes", async (t) => {
+test("default and explicit both preserve all 20 repositories and required Node/platform lanes", async (t) => {
   const result = await resolveFixture(t);
   const explicit = await resolveFixture(t, { HOST: "both" });
   passed(result);
@@ -92,16 +96,23 @@ test("default and explicit both preserve all 19 repositories and required Node/p
     assert.deepEqual([...new Set(lanes.map((lane) => lane.host))], entry.kind === "cli" ? ["none"] : ["official", "fork"]);
   }
   assert.ok(result.lanes.filter((lane) => lane.host === "official").every((lane) => lane.version === "9.8.7" && lane.label === "official"));
+  const official = result.lanes.filter((lane) => lane.host === "official");
   const fork = result.lanes.filter((lane) => lane.host === "fork");
-  assert.deepEqual(platformLabels(fork, "pi-fitch-kit"), ["ubuntu-latest/24", "ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "pi-mcp-adapter"), ["ubuntu-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-codex-goal"), ["ubuntu-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-cursor-sdk"), ["ubuntu-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-agent-browser-native"), ["ubuntu-latest/24", "macos-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-oracle"), ["ubuntu-latest/24", "macos-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-zai-mcp"), ["ubuntu-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-emphasis"), ["ubuntu-latest/24"]);
+  assert.deepEqual(platformLabels(official, "pi-fitch-kit"), ["ubuntu-latest/24"]);
+  assert.deepEqual(platformLabels(fork, "pi-fitch-kit"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(official, "pi-pstack"), ["ubuntu-latest/24"]);
+  assert.deepEqual(platformLabels(fork, "pi-pstack"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-mcp-adapter"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-codex-goal"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-cursor-sdk"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-agent-browser-native"), ["ubuntu-latest/24", "ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-posthorse"), ["ubuntu-latest/24", "ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-subagents"), ["ubuntu-latest/24", "ubuntu-latest/26", "macos-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-apply-edits"), ["ubuntu-latest/24", "ubuntu-latest/26", "macos-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-oracle"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-zai-mcp"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/24", "macos-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-emphasis"), ["ubuntu-latest/26"]);
   assert.ok(result.requests.filter((url) => url.includes("/commits/")).every((url) => url.endsWith("/commits/main")));
   assert.equal(result.requests.filter((url) => url.startsWith("https://registry.npmjs.org/")).length, 2, "Cohort preflight is cached across the fleet");
 });
@@ -115,21 +126,22 @@ test("fork reverse dependencies preserve all 27 required fork lanes without any 
   assert.equal(fork.outputs.forkRef, forkSha);
   assert.equal(fork.outputs.needsFork, "true");
   assert.equal(fork.lanes.length, 27);
-  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 19);
+  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 20);
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-posthorse"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-agent-skills"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-emphasis"));
+  assert.ok(fork.lanes.some((lane) => lane.repo === "pi-pstack"));
   assert.ok(fork.lanes.every((lane) => lane.host === "fork" && lane.label === "fork" && lane.version === ""));
-  assert.equal(fork.requests.length, 19);
+  assert.equal(fork.requests.length, 20);
   assert.ok(fork.requests.every((url) => url.startsWith("https://api.github.com/") && url.endsWith("/commits/compatibility%2Fpi-releases") && !url.includes("/pi-evidence/")));
 });
 
 test("an individual PR qualifies latest rather than selecting its stale locked development version", async (t) => {
   const result = await resolveFixture(t, { REPOSITORY: "fitchmultz/pi-calculator", SOURCE_REF: sourceSha });
   passed(result);
-  assert.deepEqual(result.lanes.map(({ host, label, version }) => ({ host, label, version })), [
-    { host: "official", label: "official", version: "9.8.7" },
-    { host: "fork", label: "fork", version: "" },
+  assert.deepEqual(result.lanes.map(({ host, label, version, node }) => ({ host, label, version, node })), [
+    { host: "official", label: "official", version: "9.8.7", node: "24" },
+    { host: "fork", label: "fork", version: "", node: "26" },
   ]);
   assert.ok(result.requests.includes(`https://api.github.com/repos/fitchmultz/pi-calculator/commits/${sourceSha}`));
   assert.equal(result.requests.filter((url) => url.endsWith("/latest")).length, 1);
@@ -139,7 +151,7 @@ test("resolved identities stay frozen across later jobs instead of resolving a n
   const result = await resolveFixture(t, { OFFICIAL_VERSION: "9.8.6", FORK_REF: forkSha, SOURCE_REF: "main" });
   passed(result);
   assert.equal(result.lanes.length, 54);
-  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 19);
+  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 20);
   assert.ok(result.lanes.filter((lane) => lane.host === "official").every((lane) => lane.version === "9.8.6"));
   assert.equal(result.outputs.forkRef, forkSha);
   assert.equal(result.requests.filter((url) => url.endsWith("/latest") || url === mainUrl).length, 0);
@@ -208,4 +220,28 @@ test("comma-separated repository selection resolves only the listed repositories
   passed(result);
   assert.deepEqual([...new Set(result.lanes.map((lane) => lane.repo))], ["pi-calculator", "pi-stash"]);
   assert.equal(result.lanes.length, 4);
+});
+
+test("unlisted caller repositories derive lanes from their own package.json when ALLOW_UNLISTED=true", async (t) => {
+  const linux = await resolveFixture(
+    t,
+    { REPOSITORY: "fitchmultz/pi-followups", ALLOW_UNLISTED: "true", SOURCE_REF: sourceSha },
+    { unlistedManifests: { "pi-followups": { name: "@fitchmultz/pi-followups", private: true, pi: { extensions: ["./extensions/followups.ts"] } } } },
+  );
+  passed(linux);
+  assert.deepEqual(linux.lanes.map(({ repo, os, node, host }) => ({ repo, os, node, host })), [
+    { repo: "pi-followups", os: "ubuntu-latest", node: "24", host: "official" },
+    { repo: "pi-followups", os: "ubuntu-latest", node: "26", host: "fork" },
+  ]);
+
+  const mac = await resolveFixture(
+    t,
+    { REPOSITORY: "fitchmultz/pi-mac-only", ALLOW_UNLISTED: "true", SOURCE_REF: sourceSha },
+    { unlistedManifests: { "pi-mac-only": { name: "@fitchmultz/pi-mac-only", private: true, os: ["darwin"], pi: { extensions: ["./index.ts"] } } } },
+  );
+  passed(mac);
+  assert.deepEqual(mac.lanes.map(({ os, node, host }) => ({ os, node, host })), [
+    { os: "macos-latest", node: "24", host: "official" },
+    { os: "macos-latest", node: "26", host: "fork" },
+  ]);
 });

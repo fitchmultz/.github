@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
-import { awaitsFirstPublication, isolatedEnvironment, publishedMetadata } from "../scripts/common.mjs";
+import { awaitsFirstPublication, entryFromManifest, fleetLanes, isolatedEnvironment, publishedMetadata } from "../scripts/common.mjs";
 
 test("isolation paths preserve one filesystem identity through directory aliases", (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-isolation-"));
@@ -59,4 +59,25 @@ test("published metadata normalizes npm records and permits only an owned first-
   }
   fake(`echo '{not json}'`);
   assert.throws(() => publishedMetadata(scoped, [], { env }), SyntaxError);
+});
+
+test("fleetLanes resolves diagonal defaults, explicit full matrices, and macOS Node 26 extra platforms", () => {
+  assert.deepEqual(fleetLanes({ repo: "ordinary", kind: "extension" }), [
+    { os: "ubuntu-latest", node: "24", host: "official", label: "official" },
+    { os: "ubuntu-latest", node: "26", host: "fork", label: "fork" },
+  ]);
+  assert.deepEqual(fleetLanes({ repo: "ordinary", kind: "extension" }, "fork"), [
+    { os: "ubuntu-latest", node: "26", host: "fork", label: "fork" },
+  ]);
+  assert.deepEqual(fleetLanes({ repo: "complex", kind: "extension", nodes: ["24", "26"], extraPlatforms: ["macos-latest"] }), [
+    { os: "ubuntu-latest", node: "24", host: "official", label: "official" },
+    { os: "ubuntu-latest", node: "24", host: "fork", label: "fork" },
+    { os: "ubuntu-latest", node: "26", host: "official", label: "official" },
+    { os: "ubuntu-latest", node: "26", host: "fork", label: "fork" },
+    { os: "macos-latest", node: "26", host: "official", label: "official" },
+    { os: "macos-latest", node: "26", host: "fork", label: "fork" },
+  ]);
+  assert.deepEqual(entryFromManifest("ext", { pi: { extensions: ["./index.ts"], skills: ["./skills"] } }), { repo: "ext", kind: "extension" });
+  assert.deepEqual(entryFromManifest("skills", { pi: { skills: ["./skills"] } }), { repo: "skills", kind: "assets" });
+  assert.deepEqual(entryFromManifest("mac", { os: ["darwin"], pi: { extensions: ["./index.ts"] } }), { repo: "mac", kind: "extension", os: "macos-latest" });
 });
