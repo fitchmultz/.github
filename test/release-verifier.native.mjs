@@ -14,7 +14,7 @@ test("the real release verifier reads a retained candidate from a native absolut
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "artifact");
   mkdirSync(join(directory, "package"), { recursive: true });
-  const manifest = { name: "pi-copy-message", version: "4.0.1", repository: { url: "git+https://github.com/fitchmultz/pi-copy-message.git" } };
+  const manifest = { name: "pi-oracle", version: "4.0.1", repository: { url: "git+https://github.com/fitchmultz/pi-oracle.git" } };
   writeFileSync(join(directory, "package/package.json"), JSON.stringify(manifest));
   const packed = spawnSync("tar", ["-czf", "candidate.tgz", "package"], { cwd: directory, encoding: "utf8" });
   assert.equal(packed.status, 0, packed.stderr || packed.error?.message);
@@ -29,7 +29,7 @@ test("the real release verifier reads a retained candidate from a native absolut
     return { flavor, ...observation, observation, runtimeLockSha256: "e".repeat(64), runtimeGraphSha256: "f".repeat(64),
       cohort, companions: { typebox: "1.0.0" }, provenance };
   };
-  const candidate = { repository: "fitchmultz/pi-copy-message", source, releaseSource: source,
+  const candidate = { repository: "fitchmultz/pi-oracle", source, releaseSource: source,
     name: manifest.name, version: manifest.version, approval: false, filename: "candidate.tgz", sha256, integrity,
     notes: "Native release verifier test.", hosts: {
       official: host("official", { version: "1.4.0", cohort }),

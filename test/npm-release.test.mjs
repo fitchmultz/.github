@@ -10,8 +10,8 @@ import test from "node:test";
 import { codingAgent, writeJson } from "../scripts/common.mjs";
 
 let invocation = 0;
-const repository = "fitchmultz/pi-copy-message";
-const name = "pi-copy-message";
+const repository = "fitchmultz/pi-oracle";
+const name = "pi-oracle";
 const repositoryUrl = `git+https://github.com/${repository}.git`;
 const forkRef = "b".repeat(40);
 
@@ -238,7 +238,7 @@ test("foreign npm ownership, source identity changes and registry failures never
     const f = fixture(t);
     const data = metadata();
     if (kind === "maintainer") data.maintainers = [{ name: "someone-else" }];
-    if (kind === "repository") data.versions["4.0.0"].repository.url = "git+https://github.com/other/pi-copy-message.git";
+    if (kind === "repository") data.versions["4.0.0"].repository.url = "git+https://github.com/other/pi-oracle.git";
     const result = await invoke(t, f, "plan", { data, status: kind === "unavailable" ? 503 : 200 });
     refused(result, kind === "maintainer" ? /not maintained/ : kind === "repository" ? /repository identity/ : /HTTP 503/);
   }
@@ -304,7 +304,8 @@ test("publication requires exact frozen host identities before artifact access",
   ]) {
     const f = fixture(t);
     const result = await invoke(t, f, "publish", { environment,
-      args: ["--artifact", "/does-not-exist", "--fork", "/does-not-exist", "--source-ref", f.ref, "--release-source", f.ref, ...args] });
+      args: ["--artifact", "/does-not-exist", "--fork", "/does-not-exist", "--source-ref", f.ref, "--release-source", f.ref,
+        "--qualification", "/does-not-exist", ...args] });
     refused(result, reason);
     assert.deepEqual(result.requests, []);
   }
@@ -375,8 +376,8 @@ test("downloaded artifact checksum, commit and manifest mismatches fail before c
   }
 });
 
-test("each enabled owned scoped channel can plan its real first patch without inventing a previous latest", async (t) => {
-  for (const [repo, version] of [["pi-subagents", "0.44.4"], ["pi-calculator", "4.1.1"], ["pi-ask-question", "0.5.1"]]) {
+test("active owned scoped channels can plan a first patch without inventing a previous latest", async (t) => {
+  for (const [repo, version] of [["pi-subagents", "0.44.4"], ["pi-mcp-adapter", "4.1.1"]]) {
     const f = versionCommit(fixture(t, version, undefined, `fitchmultz/${repo}`, `@fitchmultz/${repo}`));
     const result = await invoke(t, f, "plan", { status: 404, data: null, args: ["--source-ref", f.ref] });
     assert.equal(result.failed, false, result.errors);
@@ -389,14 +390,14 @@ test("each enabled owned scoped channel can plan its real first patch without in
 
 test("first-publication absence never relaxes namespace, registry, merged-source or notes guards", async (t) => {
   for (const kind of ["unscoped", "namespace", "repository", "private", "prerelease", "direct", "notes", 401, 403, 429, 503]) {
-    const repo = kind === "unscoped" ? repository : "fitchmultz/pi-calculator";
-    const packageName = kind === "unscoped" ? name : kind === "namespace" ? "@someone-else/pi-calculator" : "@fitchmultz/pi-calculator";
+    const repo = kind === "unscoped" ? repository : "fitchmultz/pi-mcp-adapter";
+    const packageName = kind === "unscoped" ? name : kind === "namespace" ? "@someone-else/pi-mcp-adapter" : "@fitchmultz/pi-mcp-adapter";
     const f = fixture(t, kind === "prerelease" ? "4.1.1-beta.1" : "4.1.1",
       kind === "notes" ? "## Unreleased\n\nPending.\n" : undefined, repo, packageName);
     if (kind === "repository" || kind === "private") {
       const manifest = JSON.parse(readFileSync(join(f.source, "package.json")));
       if (kind === "private") manifest.private = true;
-      else manifest.repository.url = "git+https://github.com/other/pi-calculator.git";
+      else manifest.repository.url = "git+https://github.com/other/pi-mcp-adapter.git";
       writeJson(join(f.source, "package.json"), manifest);
       exec("git", ["add", "."], f.source);
       exec("git", ["commit", "--quiet", "-m", "Invalid identity"], f.source);
@@ -415,7 +416,7 @@ test("first-publication absence never relaxes namespace, registry, merged-source
 });
 
 function publicationFixture(t, existing = false) {
-  const f = versionCommit(existing ? fixture(t) : fixture(t, "4.1.1", undefined, "fitchmultz/pi-calculator", "@fitchmultz/pi-calculator"));
+  const f = versionCommit(existing ? fixture(t) : fixture(t, "4.1.1", undefined, "fitchmultz/pi-mcp-adapter", "@fitchmultz/pi-mcp-adapter"));
   const { directory, candidate, fork } = artifact(f);
   f.directory = directory;
   f.candidate = candidate;
@@ -429,6 +430,10 @@ function publicationFixture(t, existing = false) {
     GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1", RUNNER_ENVIRONMENT: "github-hosted",
     GH_TOKEN: "github-fixture", RELEASE_TAG_TOKEN: "tag-fixture", AWS_SECRET_ACCESS_KEY: "ambient-fixture" };
   f.args = ["--artifact", f.directory, "--fork", f.fork, "--source-ref", f.ref, "--release-source", f.ref, "--official-version", "9.8.7", "--fork-ref", forkRef];
+  f.qualification = join(f.root, "qualification-fixture.json");
+  writeJson(f.qualification, { schema: 1, head: f.ref, run_id: f.environment.GITHUB_RUN_ID,
+    run_attempt: f.environment.GITHUB_RUN_ATTEMPT, sha256: f.candidate.sha256,
+    release_sha256: createHash("sha256").update(readFileSync(join(f.directory, "release.json"))).digest("hex") });
   f.published = { name: f.name, version: f.version, repository: { url: `git+https://github.com/${f.repository}.git` },
     dist: { integrity: f.candidate.integrity } };
   f.metadata = (latest = f.version) => ({ name: f.name, maintainers: [{ name: "fitchmultz" }],
@@ -523,9 +528,12 @@ function publicationBoundary(t, f, { guard, bootstrap = false, recovery = false,
       assert.equal(options.env.GH_TOKEN, path === "git/refs" ? "tag-fixture" : "github-fixture");
       if (path === "environments/npm") value = { deployment_branch_policy: { custom_branch_policies: guard !== "environment" } };
       else if (path === "environments/npm/deployment-branch-policies") value = { branch_policies: [{ name: "main", type: "branch" }] };
-      else if (path?.startsWith("actions/runs/") && qualificationJobs) {
+      else if (path?.startsWith("actions/runs/")) {
         const attempt = Number(/\/attempts\/(\d+)\/jobs/.exec(path)?.[1]);
-        value = [{ jobs: qualificationJobs(attempt) }];
+        value = [{ jobs: qualificationJobs ? qualificationJobs(attempt) : [{
+          name: "Release qualification", run_id: f.environment.GITHUB_RUN_ID, run_attempt: attempt, head_sha: f.ref,
+          status: "completed", conclusion: "success", started_at: "2026-10-31T13:54:31Z", completed_at: "2026-10-31T13:56:26Z",
+        }] }];
       }
       else if (path === `compare/${f.ref}...main`) value = { status: guard === "main" ? "diverged" : "ahead" };
       else if (path === "releases?per_page=100") value = recovery || guard === "release"
@@ -587,7 +595,7 @@ test("bootstrap auth is admitted only after all guards and before any GitHub rel
     await t.test(guard, async (t) => {
       const f = publicationFixture(t);
       const boundary = publicationBoundary(t, f, { guard, bootstrap: true });
-      const result = await invoke(t, f, "publish", { status: 404, data: null, args: f.args,
+      const result = await invoke(t, f, "publish", { status: 404, data: null, args: [...f.args, "--qualification", f.qualification],
         environment: { ...f.environment, ...(guard === "missing-token" ? {} : { NPM_BOOTSTRAP_TOKEN: "bootstrap-fixture" }) } });
       const reasons = { "missing-token": /NPM_BOOTSTRAP_TOKEN/, environment: /restrict publication/,
         main: /no longer an ancestor/, release: /Existing GitHub release/, tag: /different commit/, account: /bootstrap.*fitchmultz/i };
@@ -614,7 +622,7 @@ test("first-publication npm child alone gets bootstrap auth; a package appearing
       const initial = f.metadata(mode === "existing" ? "4.0.0" : mode === "later" ? "4.1.0" : f.version);
       if (mode === "foreign") initial.maintainers = [{ name: "someone-else" }];
       if (mode === "integrity") initial.versions[f.version].dist = { integrity: "sha512-other" };
-      const result = await invoke(t, f, "publish", { args: f.args,
+      const result = await invoke(t, f, "publish", { args: [...f.args, "--qualification", f.qualification],
         environment: { ...f.environment, NPM_BOOTSTRAP_TOKEN: "bootstrap-fixture",
           NODE_AUTH_TOKEN: "ambient-untrusted", NPM_TOKEN: "ambient-untrusted" },
         status: () => mode === "bootstrap" && !boundary.published ? 404 : 200,
@@ -644,7 +652,7 @@ test("successful publication and exact-source recovery wait for several-minute r
       t.mock.method(globalThis, "setTimeout", (callback, delay) => { elapsed += delay; callback(); });
       const initial = f.metadata(mode === "recovery" ? f.version : "4.0.0");
       let packageRequests = 0;
-      const result = await invoke(t, f, "publish", { args: f.args,
+      const result = await invoke(t, f, "publish", { args: [...f.args, "--qualification", f.qualification],
         environment: { ...f.environment, NPM_BOOTSTRAP_TOKEN: "bootstrap-fixture" },
         published: f.published, publishedStatus: () => mode !== "metadata-only" && elapsed < 370_000 ? 404 : 200,
         status: () => mode === "bootstrap" && (!boundary.published || elapsed < 380_000) ? 404 : 200,
@@ -674,7 +682,7 @@ test("post-publication verification fails closed on HTTP, identity, integrity an
       t.mock.method(globalThis, "setTimeout", (callback, delay) => { elapsed += delay; callback(); });
       let exactRequests = 0;
       let packageRequests = 0;
-      const result = await invoke(t, f, "publish", { args: f.args, environment: f.environment,
+      const result = await invoke(t, f, "publish", { args: [...f.args, "--qualification", f.qualification], environment: f.environment,
         published: () => {
           exactRequests++;
           if (kind === "network") throw new TypeError("fixture network failure");
@@ -698,7 +706,7 @@ test("post-publication verification fails closed on HTTP, identity, integrity an
           if (kind === "metadata-integrity") data.versions[f.version].dist = { integrity: "sha512-other" };
           if (kind.startsWith("stage-")) {
             data["dist-tags"].latest = kind === "stage-tag" ? "0.0.0-other" : "0.0.0-stage";
-            data.versions[data["dist-tags"].latest] = { name: kind === "stage-name" ? "@other/pi-calculator" : f.name,
+            data.versions[data["dist-tags"].latest] = { name: kind === "stage-name" ? "@other/pi-mcp-adapter" : f.name,
               version: kind === "stage-version" ? "0.0.0-beta" : "0.0.0-stage", stub: kind === "stage-stub" ? "true" : true };
             if (kind === "stage-missing-name") delete data.versions[data["dist-tags"].latest].name;
             if (kind === "stage-integrity") data.versions[f.version].dist = { integrity: "sha512-other" };
@@ -744,7 +752,7 @@ test("owned native staging latest waits after exact publication or recovery, nev
       staged["dist-tags"].latest = "0.0.0-stage";
       staged.versions["0.0.0-stage"] = { name: f.name, version: "0.0.0-stage", stub: true };
       let packageRequests = 0;
-      const result = await invoke(t, f, mode === "plan" ? "plan" : "publish", { args: f.args,
+      const result = await invoke(t, f, mode === "plan" ? "plan" : "publish", { args: [...f.args, "--qualification", f.qualification],
         environment: { ...f.environment, NPM_BOOTSTRAP_TOKEN: "bootstrap-fixture" },
         published: f.published, status: () => mode === "bootstrap" && !boundary.published ? 404 : 200,
         data: () => ++packageRequests === 1 && !["plan", "preflight"].includes(mode) ? f.metadata()

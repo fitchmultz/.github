@@ -10,7 +10,7 @@ import { packageDifference, publishedTarball } from "../scripts/npm-package.mjs"
 import { completeRelease, failedRelease, fixture, git, read, success, write } from "./fixtures/npm-version-harness.mjs";
 
 const script = fileURLToPath(new URL("../scripts/npm-version.mjs", import.meta.url));
-const repository = "fitchmultz/pi-copy-message";
+const repository = "fitchmultz/pi-oracle";
 const marker = (sha) => `<!-- pi-npm-source: ${sha} -->`;
 
 function rawChangelog(f, head = f.ref("main")) {
@@ -132,14 +132,14 @@ test("direct release commit ships current main, holds while release is incomplet
 
   const waiting = f.reconcile("schedule");
   success(waiting);
-  assert.match(waiting.stdout, /Waiting for pi-copy-message@4\.0\.1 to complete/);
+  assert.match(waiting.stdout, /Waiting for pi-oracle@4\.0\.1 to complete/);
   assert.doesNotMatch(waiting.stdout, /published package/, "A release in flight is not compared");
   assert.equal(f.ref("main"), later, "No second release commit may be created while 4.0.1 is incomplete");
-  assert.match(readFileSync(f.log, "utf8"), /POST \/repos\/fitchmultz\/pi-copy-message\/actions\/runs\/99\/rerun-failed-jobs/);
+  assert.match(readFileSync(f.log, "utf8"), /POST \/repos\/fitchmultz\/pi-oracle\/actions\/runs\/99\/rerun-failed-jobs/);
 
   f.setState((s) => { s.artifacts[0].expired = true; });
   success(f.reconcile("schedule"));
-  assert.match(readFileSync(f.log, "utf8"), /POST \/repos\/fitchmultz\/pi-copy-message\/actions\/runs\/99\/rerun\n/);
+  assert.match(readFileSync(f.log, "utf8"), /POST \/repos\/fitchmultz\/pi-oracle\/actions\/runs\/99\/rerun\n/);
 
   f.setState((s) => {
     s.runs = [];
@@ -166,7 +166,7 @@ test("direct release commit ships current main, holds while release is incomplet
   success(finalizeFromWorkflowRun);
   assert.match(
     readFileSync(f.log, "utf8").slice(publishedDraftLogOffset),
-    /POST \/repos\/fitchmultz\/pi-copy-message\/actions\/runs\/105\/rerun-failed-jobs/,
+    /POST \/repos\/fitchmultz\/pi-oracle\/actions\/runs\/105\/rerun-failed-jobs/,
   );
 
   const attempt2Offset = readFileSync(f.log, "utf8").length;
@@ -176,7 +176,7 @@ test("direct release commit ships current main, holds while release is incomplet
   success(f.reconcile("workflow_run"));
   assert.match(
     readFileSync(f.log, "utf8").slice(attempt2Offset),
-    /POST \/repos\/fitchmultz\/pi-copy-message\/actions\/runs\/105\/rerun-failed-jobs/,
+    /POST \/repos\/fitchmultz\/pi-oracle\/actions\/runs\/105\/rerun-failed-jobs/,
   );
 
   for (const stopCase of [
@@ -273,7 +273,7 @@ test("a package is the published one only when every installed file and manifest
     const directory = join(root, name);
     mkdirSync(join(directory, "bin"), { recursive: true });
     write(join(directory, "package.json"), {
-      name: "pi-copy-message",
+      name: "pi-oracle",
       version: "4.0.0",
       exports: { import: "./index.js", default: "./index.cjs" },
       scripts: { test: "node --test", postinstall: "node index.js" },
@@ -314,7 +314,7 @@ test("a package is the published one only when every installed file and manifest
     const bytes = readFileSync(published);
     t.mock.method(globalThis, "fetch", async () => new Response(bytes));
     const dist = {
-      tarball: "https://registry.npmjs.org/pi-copy-message/-/pi-copy-message-4.0.0.tgz",
+      tarball: "https://registry.npmjs.org/pi-oracle/-/pi-oracle-4.0.0.tgz",
       integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
     };
     assert.deepEqual(readFileSync(await publishedTarball({ dist }, root)), bytes);
