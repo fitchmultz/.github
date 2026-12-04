@@ -438,17 +438,20 @@ async function reconcile(source, entry, repository, appSlug, versionReviewEnable
       let selected;
       if (recovery) {
         selected = main;
-      } else if (!latestBump && cursor > 0) {
-        const installed = git(source, ["log", "--first-parent", "--diff-filter=A", "-1", "--format=%H", main,
-          "--", ".github/workflows/npm-version.yml"]);
-        const installation = commits.findIndex((commit) => commit.sha === installed);
-        assert.ok(installation >= 0 && installation < cursor, "The version workflow was not installed after the latest published release");
-        selected = installed;
       } else {
-        for (let index = cursor - 1; index >= 0; index--) {
-          if (!(await isVersionCommit(commits[index], commits[index + 1]?.sha, inspectCommit, source))) {
-            selected = commits[index].sha;
-            break;
+        if (!latestBump && cursor > 0) {
+          const installed = git(source, ["log", "--first-parent", "--diff-filter=A", "-1", "--format=%H", main,
+            "--", ".github/workflows/npm-version.yml"]);
+          const installation = commits.findIndex((commit) => commit.sha === installed);
+          assert.ok(installation >= 0, "The version workflow is missing from main's first-parent history");
+          if (installation < cursor) selected = installed;
+        }
+        if (!selected) {
+          for (let index = cursor - 1; index >= 0; index--) {
+            if (!(await isVersionCommit(commits[index], commits[index + 1]?.sha, inspectCommit, source))) {
+              selected = commits[index].sha;
+              break;
+            }
           }
         }
       }

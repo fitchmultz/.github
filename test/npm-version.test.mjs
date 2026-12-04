@@ -441,3 +441,24 @@ test("a failed Cursor version review stops before remote main is updated", async
     else assert.notEqual(head, f.first);
   });
 });
+
+test("first automatic release succeeds when the version workflow was installed at or before the latest manual release", async (t) => {
+  for (const order of ["at-release", "before-release"]) await t.test(order, (t) => {
+    const f = fixture(t);
+    const releaseCommit = order === "at-release" ? f.first : f.advance("Initial manual release");
+    git(f.source, "tag", "-d", "v4.0.0");
+    git(f.writer, "fetch", "--quiet", "origin", "main");
+    git(f.writer, "tag", "-f", "v4.0.0", releaseCommit);
+    git(f.writer, "push", "--quiet", "-f", "origin", "v4.0.0");
+
+    const next = f.advance("First post-release merge");
+    const later = f.advance("Second post-release merge");
+    success(f.reconcile());
+
+    const bump = f.ref("main");
+    assert.equal(git(f.root, "--git-dir", f.remote, "merge-base", later, bump), later);
+    assert.equal(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)).version, "4.0.1");
+    assert.match(git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", bump), new RegExp(`^chore\\(release\\): 4\\.0\\.1\\n\\n${marker(next)}`));
+    assert.match(readFileSync(f.output, "utf8"), new RegExp(`commit=${bump}\\nversion=4\\.0\\.1\\nsource=${next}`));
+  });
+});
