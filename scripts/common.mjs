@@ -368,7 +368,21 @@ export function isolatedEnvironment(directory) {
   // Leave agentDir HOME-derived: several tests deliberately substitute HOME.
   writeFileSync(userConfig, "");
   writeFileSync(globalConfig, "");
-  for (const name of ["SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PSModulePath"]) {
+  for (const name of [
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "PSModulePath",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "NODE_USE_ENV_PROXY",
+  ]) {
     const value = process.env[name];
     if (value !== undefined && value !== "") {
       env[name] = value;
