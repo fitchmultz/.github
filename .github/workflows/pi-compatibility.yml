@@ -56,18 +56,8 @@ jobs:
         )
       ) }}
     runs-on: &linux-runner >-
-      ${{ (toJSON(github.event.repository.private) == 'true' &&
-        vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
-        (
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name != '' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
-        )) && fromJSON('["self-hosted","Linux","home-linux-isolated"]') || 'ubuntu-latest' }}
+      ${{ toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest' ||
+        fromJSON('["self-hosted","Linux","home-linux-isolated"]') }}
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
       fork-ref: ${{ steps.targets.outputs.forkRef }}
@@ -97,20 +87,12 @@ jobs:
   fork-package:
     needs: resolve
     if: >-
-      ${{ (toJSON(github.event.repository.private) == 'false' || (
-        toJSON(github.event.repository.private) == 'true' &&
-        vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
-        (
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name != '' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+      ${{ needs.resolve.outputs.needs-fork == 'true' && (
+        toJSON(github.event.repository.private) == 'false' || (
+          vars.SELF_HOSTED_RUNNERS == 'true' &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
         )
-      )) && needs.resolve.outputs.needs-fork == 'true' }}
+      ) }}
     runs-on: *linux-runner
     timeout-minutes: 20
     steps:
@@ -182,38 +164,22 @@ jobs:
   qualify:
     needs: [resolve, fork-package]
     if: >-
-      ${{ !cancelled() && (toJSON(github.event.repository.private) == 'false' || (
-        toJSON(github.event.repository.private) == 'true' &&
-        vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
-        (
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name != '' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+      ${{ !cancelled() && needs.resolve.result == 'success' &&
+      (needs.fork-package.result == 'success' || needs.resolve.outputs.needs-fork == 'false') && (
+        toJSON(github.event.repository.private) == 'false' || (
+          vars.SELF_HOSTED_RUNNERS == 'true' &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
         )
-      )) && needs.resolve.result == 'success' &&
-      (needs.fork-package.result == 'success' || needs.resolve.outputs.needs-fork == 'false') }}
+      ) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     name: ${{ matrix.repo }} / ${{ matrix.label }} / ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: >-
-      ${{ (toJSON(github.event.repository.private) == 'true' &&
-        vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
-        (
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name != '' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
-        )) && (startsWith(matrix.os, 'macos-') && fromJSON('["self-hosted","macOS","ARM64"]') || fromJSON('["self-hosted","Linux","home-linux-isolated"]')) || matrix.os }}
+      ${{ toJSON(github.event.repository.private) == 'false' && matrix.os || (
+        startsWith(matrix.os, 'macos-') && fromJSON('["self-hosted","macOS","ARM64"]') ||
+        fromJSON('["self-hosted","Linux","home-linux-isolated"]')
+      ) }}
     timeout-minutes: ${{ matrix.repo == 'pi-subagents' && 120 || matrix.repo == 'pi-agent-browser-native' && 45 || matrix.repo == 'pi-apply-edits' && matrix.os == 'macos-latest' && 45 || 25 }}
     env:
       npm_config_cache: ${{ github.workspace }}/.npm-cache
@@ -344,21 +310,17 @@ jobs:
           retention-days: 14
 
   compatibility:
-    name: compatibility
+    name: >-
+      ${{ (toJSON(github.event.repository.private) == 'false' || (
+        needs.resolve.result != 'skipped' &&
+        vars.SELF_HOSTED_RUNNERS == 'true' &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+      )) && 'compatibility' || 'compatibility - CI not run (no admitted free runner)' }}
     if: >-
       ${{ always() && (toJSON(github.event.repository.private) == 'false' || (
-        toJSON(github.event.repository.private) == 'true' &&
+        needs.resolve.result != 'skipped' &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
-        (
-          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-          github.event_name == 'workflow_dispatch' ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name != '' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
-        )
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
       )) }}
     needs: [resolve, fork-package, qualify]
     runs-on: *linux-runner
