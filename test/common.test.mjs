@@ -20,6 +20,36 @@ test("isolation paths preserve one filesystem identity through directory aliases
   assert.equal(env.TEMP, env.TMPDIR);
 });
 
+test("isolatedEnvironment forwards host proxy configuration without leaking unrelated env vars", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-proxy-env-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const keys = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "NODE_USE_ENV_PROXY", "UNRELATED_SECRET"];
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.HTTP_PROXY = "http://192.168.122.1:3128";
+  process.env.HTTPS_PROXY = "http://192.168.122.1:3128";
+  process.env.NO_PROXY = "localhost,127.0.0.1,::1";
+  process.env.http_proxy = "http://192.168.122.1:3128";
+  process.env.https_proxy = "http://192.168.122.1:3128";
+  process.env.no_proxy = "localhost,127.0.0.1,::1";
+  process.env.NODE_USE_ENV_PROXY = "1";
+  process.env.UNRELATED_SECRET = "must-not-leak";
+  const env = isolatedEnvironment(join(root, "iso"));
+  assert.equal(env.HTTP_PROXY, "http://192.168.122.1:3128");
+  assert.equal(env.HTTPS_PROXY, "http://192.168.122.1:3128");
+  assert.equal(env.NO_PROXY, "localhost,127.0.0.1,::1");
+  assert.equal(env.http_proxy, "http://192.168.122.1:3128");
+  assert.equal(env.https_proxy, "http://192.168.122.1:3128");
+  assert.equal(env.no_proxy, "localhost,127.0.0.1,::1");
+  assert.equal(env.NODE_USE_ENV_PROXY, "1");
+  assert.equal(env.UNRELATED_SECRET, undefined);
+});
+
 const scoped = { repo: "pi-mcp-adapter", npmPackage: "@fitchmultz/pi-mcp-adapter", npmRelease: "automatic" };
 const unscoped = { repo: "pi-oracle", npmPackage: "pi-oracle", npmRelease: "automatic" };
 
