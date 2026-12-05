@@ -219,6 +219,7 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 5
         run: |
+          # Isolated self-hosted VMs block direct UDP DNS and route apt/HTTPS through the host proxy.
           if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
             bash automation/scripts/setup-linux-dns.sh
           fi
