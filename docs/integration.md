@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-This setup works for repositories in [`fleet.json`](../fleet.json) as well as unlisted or private repositories (whose kind and OS are derived directly from their `package.json` when called without a `repository` input). Each repository provides a `check:compat` script.
+This setup works for repositories in [`fleet.json`](../fleet.json) as well as unlisted or private repositories (whose kind and OS are derived directly from their `package.json` when called without a `repository` input). Private repositories fail closed unless `vars.SELF_HOSTED_RUNNERS` is `'true'` on a trusted same-repository event: unadmitted runs skip all jobs without spending GitHub-hosted minutes or touching home runners, and because GitHub leaves a dynamic `name:` unevaluated on skipped jobs, the required `compatibility` check remains absent rather than reporting success. Admitted private runs execute on the self-hosted home runners (`["self-hosted", "Linux", "home-linux-isolated"]` and `["self-hosted", "macOS", "ARM64"]`). Each repository provides a `check:compat` script.
 
 ## Connect a repository
 
