@@ -34,13 +34,13 @@ function rejected(result, context) {
 
 test("version CLI retains native transport cause and the final ref PATCH context without advancing main", (t) => {
   const f = fixture(t);
-  const result = f.invoke(["reconcile", "--source", f.source, "--app-slug", "pi-durable"], "push", {
+  const result = f.invoke(["reconcile", "--source", f.source, "--app-slug", "pi-durable", "--package-qualified"], "push", {
     NODE_OPTIONS: `--import=${transport}`,
-    FAKE_TRANSPORT_PATH: "/repos/fitchmultz/pi-copy-message/git/refs/heads/main",
+    FAKE_TRANSPORT_PATH: "/repos/fitchmultz/pi-oracle/git/refs/heads/main",
   });
   assert.equal(f.ref("main"), f.first, "Rejected ref update must leave remote main unchanged");
   assert.equal(f.state().botCommits.length, 1, "Signed commit creation must precede the ref PATCH rejection");
-  rejected(result, "GitHub PATCH https://api.github.com/repos/fitchmultz/pi-copy-message/git/refs/heads/main");
+  rejected(result, "GitHub PATCH https://api.github.com/repos/fitchmultz/pi-oracle/git/refs/heads/main");
 });
 
 test("GitHub request keeps the original native cause without logging headers, bodies or endpoint query data", async (t) => {

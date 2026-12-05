@@ -17,11 +17,11 @@ npm run check:quality
 actionlint
 PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native
 
-node scripts/qualify.mjs --repo pi-calculator --source /path/to/checkout \
+node scripts/qualify.mjs --repo pi-fitch-kit --source /path/to/checkout \
   --host official --target latest --output /tmp/pi-qualification
 
 node scripts/pack-fork.mjs /path/to/built/fork /tmp/fork-package FULL_FORK_SHA
-node scripts/qualify.mjs --repo pi-calculator --source /path/to/checkout \
+node scripts/qualify.mjs --repo pi-fitch-kit --source /path/to/checkout \
   --host fork --target /tmp/fork-package --output /tmp/pi-fork-qualification
 ```
 
@@ -48,12 +48,12 @@ Every automation PR and push to `main` resolves the latest hosts, runs unit/nati
 
 Changes that do not execute in `pi-compatibility.yml` skip fleet qualification (`fleet-required=false`): documentation (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configuration (`renovate.json`, `pi-extensions.json`), repository lint/format/compiler configuration and checker (`.gitignore`, `.oxfmtrc.json`, `.oxlintrc.json`, `tsconfig.json`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`), npm release workflows/actions/scripts (`npm-publish`, `npm-release*.yml`, `npm-package.mjs`, `npm-release-core.mjs`, `npm-release.mjs`, `npm-version.mjs`, `release-fetch.mjs`), canary reporting and local diagnostics (`pi-canary.yml`, `report-canary.mjs`, `observe.ts`), unit/native test files (`test/`), and `fleet.json` edits that only remove entries or change release-only flags (`releaseQualification`, `versionQualification`).
 
-Targeted qualification runs only the affected repositories instead of all 20:
+Targeted qualification runs only the affected repositories instead of all 13:
 
 - Editing compatibility fields on specific `fleet.json` entries (`repo`, `kind`, `npmPackage`, `npmRelease`, `os`, `nodes`, `extraPlatforms`, `contractTimeoutMs`) or adding entries qualifies only those `fitchmultz/<repo>` entries.
-- Editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-calculator` to exercise the live `scope -> fleet -> automation` workflow handoff.
+- Editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the live `scope -> fleet -> automation` workflow handoff.
 
-Every other path requires the full 20-repository fleet (`repository: all`, 54 Linux and macOS lanes). That includes `.github/workflows/pi-compatibility.yml`, `.github/workflows/resolve-hosts.yml`, `setup-linux-dns`, `qualify.mjs`, `cli-probe.mjs`, `probe-model.mjs`, `hosts.mjs`, `pack-fork.mjs`, `resolve-hosts.mjs`, `resolve-matrix.mjs`, `select-development-host.mjs`, `common.mjs`, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, deleted or renamed compatibility runtime files, and unknown paths. PR comparisons use the Git merge base; pushes compare the previous commit with the pushed head. Missing refs or failed scope/local checks cannot produce a passing `automation` result.
+Every other path requires the full 13-repository fleet (`repository: all`, 40 Linux and macOS lanes). That includes `.github/workflows/pi-compatibility.yml`, `.github/workflows/resolve-hosts.yml`, `setup-linux-dns`, `qualify.mjs`, `cli-probe.mjs`, `probe-model.mjs`, `hosts.mjs`, `pack-fork.mjs`, `resolve-hosts.mjs`, `resolve-matrix.mjs`, `select-development-host.mjs`, `common.mjs`, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, deleted or renamed compatibility runtime files, and unknown paths. PR comparisons use the Git merge base; pushes compare the previous commit with the pushed head. Missing refs or failed scope/local checks cannot produce a passing `automation` result.
 
 The `scope` job prints its decision and writes it to the job summary, listing any changed paths that required the fleet.
 

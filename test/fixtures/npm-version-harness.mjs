@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../../scripts/npm-version.mjs", import.meta.url));
 const api = fileURLToPath(new URL("./npm-version-api.mjs", import.meta.url));
-const repository = "fitchmultz/pi-copy-message";
+const repository = "fitchmultz/pi-oracle";
 const marker = (sha) => `<!-- pi-npm-source: ${sha} -->`;
 
 function command(executable, args, cwd, options = {}) {
@@ -19,7 +19,7 @@ const git = (cwd, ...args) => command("git", args, cwd);
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const write = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
 
-function fixture(t, { unreleased = true, repo = repository, packageName = "pi-copy-message", versionReview = false, exports: manifestExports } = {}) {
+function fixture(t, { unreleased = true, repo = repository, packageName = "pi-oracle", versionReview = false, exports: manifestExports } = {}) {
   const root = mkdtempSync(join(tmpdir(), "npm-version-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source");
@@ -147,7 +147,10 @@ writeFileSync(receipt, JSON.stringify({ status: "passed" }));
       env: { ...env, GITHUB_EVENT_NAME: event, ...environment },
     });
   };
-  const reconcile = (event, extra = []) => invoke(["reconcile", "--source", source, "--app-slug", "pi-durable", ...extra], event);
+  const reconcile = (event, extra = []) => invoke([
+    "reconcile", "--source", source, "--app-slug", "pi-durable",
+    ...(repo === repository ? ["--package-qualified"] : []), ...extra,
+  ], event);
   const ref = (branch = "main") => git(root, "--git-dir", remote, "rev-parse", `refs/heads/${branch}`);
   const advance = (text, note) => {
     git(writer, "pull", "--quiet", "--ff-only", "origin", "main");

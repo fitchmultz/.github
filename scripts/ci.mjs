@@ -23,7 +23,7 @@ Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or fail
   -h, --help  Show this help`;
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
-const smokeRepo = "pi-calculator";
+const smokeRepo = "pi-fitch-kit";
 const nonFleetExact = new Set([
   "AGENTS.md",
   "README.md",

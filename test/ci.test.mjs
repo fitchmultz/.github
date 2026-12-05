@@ -37,8 +37,8 @@ function fixture(t) {
     "node_modules/validator": { version: "1.0.0", dev: true },
   } };
   const baseFleet = [
-    { repo: "pi-calculator", kind: "extension", npmPackage: "@fitchmultz/pi-calculator", npmRelease: "automatic", nodes: ["24"] },
-    { repo: "pi-stash", kind: "extension", npmPackage: "@fitchmultz/pi-stash", npmRelease: "automatic", releaseQualification: true, nodes: ["24"] },
+    { repo: "pi-fitch-kit", kind: "extension", nodes: ["24"] },
+    { repo: "pi-zai-mcp", kind: "extension", npmPackage: "pi-zai-mcp", npmRelease: "automatic", releaseQualification: true, nodes: ["24"] },
   ];
   const commit = () => {
     git("add", ".");
@@ -142,10 +142,10 @@ test("CI wiring changes select the single-repository smoke and fail closed if sm
   for (const path of [".github/workflows/ci.yml", "scripts/ci.mjs"]) {
     const f = fixture(t);
     f.write(path, "ci wiring change\n");
-    planned(f.scope(f.commit()), true, "fitchmultz/pi-calculator");
+    planned(f.scope(f.commit()), true, "fitchmultz/pi-fitch-kit");
   }
   const missingSmoke = fixture(t);
-  missingSmoke.write("fleet.json", [{ repo: "pi-stash", kind: "extension", nodes: ["24"] }]);
+  missingSmoke.write("fleet.json", [{ repo: "pi-zai-mcp", kind: "extension", nodes: ["24"] }]);
   const baseWithoutSmoke = missingSmoke.commit();
   missingSmoke.write("scripts/ci.mjs", "ci wiring change\n");
   planned(missingSmoke.scope(missingSmoke.commit(), "pull_request", baseWithoutSmoke), true, "all");
@@ -168,7 +168,7 @@ test("fleet.json changes target only entries whose compatibility configuration c
     oneRepo.baseFleet[0],
     { ...oneRepo.baseFleet[1], extraPlatforms: ["macos-latest"] },
   ]);
-  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-stash");
+  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp");
 
   const twoRepos = fixture(t);
   twoRepos.write("fleet.json", [
@@ -176,7 +176,7 @@ test("fleet.json changes target only entries whose compatibility configuration c
     twoRepos.baseFleet[1],
     { repo: "pi-oracle", kind: "extension", nodes: ["24"] },
   ]);
-  planned(twoRepos.scope(twoRepos.commit()), true, "fitchmultz/pi-calculator,fitchmultz/pi-oracle");
+  planned(twoRepos.scope(twoRepos.commit()), true, "fitchmultz/pi-fitch-kit,fitchmultz/pi-oracle");
 
   const malformed = fixture(t);
   malformed.write("fleet.json", "{not-json\n");
@@ -233,7 +233,7 @@ test("automation requires every cheap check and only permits an explicit intenti
   const f = fixture(t);
   for (const environment of [
     gate,
-    { ...gate, FLEET_REPOSITORY: "fitchmultz/pi-calculator" },
+    { ...gate, FLEET_REPOSITORY: "fitchmultz/pi-fitch-kit" },
     { ...gate, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "" },
     { ...gate, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "", FLEET: "skipped" },
   ]) {
@@ -243,8 +243,8 @@ test("automation requires every cheap check and only permits an explicit intenti
       result.summary,
       environment.FLEET === "skipped"
         ? /not fleet qualification/
-        : environment.FLEET_REPOSITORY === "fitchmultz/pi-calculator"
-          ? /targeted fleet qualification \(fitchmultz\/pi-calculator\)/
+        : environment.FLEET_REPOSITORY === "fitchmultz/pi-fitch-kit"
+          ? /targeted fleet qualification \(fitchmultz\/pi-fitch-kit\)/
           : /full fleet qualification/,
     );
   }

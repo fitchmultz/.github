@@ -20,17 +20,17 @@ test("isolation paths preserve one filesystem identity through directory aliases
   assert.equal(env.TEMP, env.TMPDIR);
 });
 
-const scoped = { repo: "pi-calculator", npmPackage: "@fitchmultz/pi-calculator", npmRelease: "automatic" };
-const unscoped = { repo: "pi-copy-message", npmPackage: "pi-copy-message", npmRelease: "automatic" };
+const scoped = { repo: "pi-mcp-adapter", npmPackage: "@fitchmultz/pi-mcp-adapter", npmRelease: "automatic" };
+const unscoped = { repo: "pi-oracle", npmPackage: "pi-oracle", npmRelease: "automatic" };
 
 test("only an enabled owned scoped channel may await its first publication", () => {
   assert.equal(awaitsFirstPublication(scoped), true);
   assert.equal(awaitsFirstPublication({ ...scoped, npmRelease: "approval" }), true);
   assert.equal(awaitsFirstPublication({ ...scoped, npmRelease: undefined }), false);
   assert.equal(awaitsFirstPublication(unscoped), false);
-  assert.equal(awaitsFirstPublication({ ...scoped, npmPackage: "@someone/pi-calculator" }), false);
-  assert.equal(awaitsFirstPublication(scoped, "pi-calculator"), false);
-  assert.equal(awaitsFirstPublication(undefined, "@fitchmultz/pi-calculator"), false);
+  assert.equal(awaitsFirstPublication({ ...scoped, npmPackage: "@someone/pi-mcp-adapter" }), false);
+  assert.equal(awaitsFirstPublication(scoped, "pi-mcp-adapter"), false);
+  assert.equal(awaitsFirstPublication(undefined, "@fitchmultz/pi-mcp-adapter"), false);
 });
 
 test("published metadata normalizes npm records and permits only an owned first-publication 404", { skip: process.platform === "win32" }, (t) => {
@@ -44,15 +44,15 @@ test("published metadata normalizes npm records and permits only an owned first-
   assert.throws(() => publishedMetadata(unscoped, [], { env }), /npm exited 1/);
   fake(`echo 'npm error code ETIMEDOUT' >&2; exit 1`);
   assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);
-  const record = { name: "@fitchmultz/pi-calculator", version: "1.2.3",
-    repository: { url: "git+https://github.com/fitchmultz/pi-calculator.git" }, dist: { integrity: "sha512-fixture" } };
+  const record = { name: "@fitchmultz/pi-mcp-adapter", version: "1.2.3",
+    repository: { url: "git+https://github.com/fitchmultz/pi-mcp-adapter.git" }, dist: { integrity: "sha512-fixture" } };
   // npm 11 emits an object; the independently observed npm 12.2.0 view response is a singleton array.
   for (const metadata of [record, [record]]) {
     fake(`echo '${JSON.stringify(metadata)}'`);
     assert.deepEqual(publishedMetadata(scoped, [], { env }), record);
   }
   for (const metadata of [null, "metadata", 1, [], [record, record], [null], [[record]], {},
-    { ...record, name: "@someone/pi-calculator" }, { ...record, version: "latest" },
+    { ...record, name: "@someone/pi-mcp-adapter" }, { ...record, version: "latest" },
     { ...record, version: undefined }, { ...record, repository: {} }, { ...record, dist: {} }]) {
     fake(`echo '${JSON.stringify(metadata)}'`);
     assert.throws(() => publishedMetadata(scoped, [], { env }), /Invalid published npm metadata/);

@@ -80,7 +80,7 @@ function passed(result) {
 
 const platformLabels = (lanes, repo) => lanes.filter((lane) => lane.repo === repo).map((lane) => `${lane.os}/${lane.node}`);
 
-test("default and explicit both preserve all 20 repositories and required Node/platform lanes", async (t) => {
+test("default and explicit both preserve all 13 repositories and required Node/platform lanes", async (t) => {
   const result = await resolveFixture(t);
   const explicit = await resolveFixture(t, { HOST: "both" });
   passed(result);
@@ -89,7 +89,7 @@ test("default and explicit both preserve all 20 repositories and required Node/p
   for (const run of [result, explicit]) assert.equal(run.requests.filter((url) => url === mainUrl).length, 1);
   assert.equal(result.outputs.forkRef, mainSha);
   assert.equal(result.outputs.needsFork, "true");
-  assert.equal(result.lanes.length, 54);
+  assert.equal(result.lanes.length, 40);
   assert.deepEqual([...new Set(result.lanes.map((lane) => lane.repo))], fleet.map((entry) => entry.repo));
   for (const entry of fleet) {
     const lanes = result.lanes.filter((lane) => lane.repo === entry.repo);
@@ -112,12 +112,11 @@ test("default and explicit both preserve all 20 repositories and required Node/p
   assert.deepEqual(platformLabels(fork, "pi-oracle"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-zai-mcp"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/24", "macos-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "pi-emphasis"), ["ubuntu-latest/26"]);
   assert.ok(result.requests.filter((url) => url.includes("/commits/")).every((url) => url.endsWith("/commits/main")));
   assert.equal(result.requests.filter((url) => url.startsWith("https://registry.npmjs.org/")).length, 2, "Cohort preflight is cached across the fleet");
 });
 
-test("fork reverse dependencies preserve all 27 required fork lanes without any official npm or CLI lookup", async (t) => {
+test("fork reverse dependencies preserve all 20 required fork lanes without any official npm or CLI lookup", async (t) => {
   const both = await resolveFixture(t);
   const fork = await resolveFixture(t, { HOST: "fork", FORK_REF: forkSha, SOURCE_REF: "compatibility/pi-releases", OFFICIAL_VERSION: "latest" }, { official: false });
   passed(both);
@@ -125,51 +124,51 @@ test("fork reverse dependencies preserve all 27 required fork lanes without any 
   assert.deepEqual(fork.lanes, both.lanes.filter((lane) => lane.host === "fork"));
   assert.equal(fork.outputs.forkRef, forkSha);
   assert.equal(fork.outputs.needsFork, "true");
-  assert.equal(fork.lanes.length, 27);
-  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 20);
+  assert.equal(fork.lanes.length, 20);
+  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 13);
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-posthorse"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-agent-skills"));
-  assert.ok(fork.lanes.some((lane) => lane.repo === "pi-emphasis"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-pstack"));
   assert.ok(fork.lanes.every((lane) => lane.host === "fork" && lane.label === "fork" && lane.version === ""));
-  assert.equal(fork.requests.length, 20);
+  assert.equal(fork.requests.length, 13);
   assert.ok(fork.requests.every((url) => url.startsWith("https://api.github.com/") && url.endsWith("/commits/compatibility%2Fpi-releases") && !url.includes("/pi-evidence/")));
 });
 
 test("an individual PR qualifies latest rather than selecting its stale locked development version", async (t) => {
-  const result = await resolveFixture(t, { REPOSITORY: "fitchmultz/pi-calculator", SOURCE_REF: sourceSha });
+  const result = await resolveFixture(t, { REPOSITORY: "fitchmultz/pi-fitch-kit", SOURCE_REF: sourceSha });
   passed(result);
   assert.deepEqual(result.lanes.map(({ host, label, version, node }) => ({ host, label, version, node })), [
     { host: "official", label: "official", version: "9.8.7", node: "24" },
     { host: "fork", label: "fork", version: "", node: "26" },
   ]);
-  assert.ok(result.requests.includes(`https://api.github.com/repos/fitchmultz/pi-calculator/commits/${sourceSha}`));
+  assert.ok(result.requests.includes(`https://api.github.com/repos/fitchmultz/pi-fitch-kit/commits/${sourceSha}`));
   assert.equal(result.requests.filter((url) => url.endsWith("/latest")).length, 1);
 });
 
 test("resolved identities stay frozen across later jobs instead of resolving a newer host mid-run", async (t) => {
   const result = await resolveFixture(t, { OFFICIAL_VERSION: "9.8.6", FORK_REF: forkSha, SOURCE_REF: "main" });
   passed(result);
-  assert.equal(result.lanes.length, 54);
-  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 20);
+  assert.equal(result.lanes.length, 40);
+  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 13);
   assert.ok(result.lanes.filter((lane) => lane.host === "official").every((lane) => lane.version === "9.8.6"));
   assert.equal(result.outputs.forkRef, forkSha);
   assert.equal(result.requests.filter((url) => url.endsWith("/latest") || url === mainUrl).length, 0);
 });
 
 test("an individual fork selection resolves maintained main without official lookups", async (t) => {
-  const result = await resolveFixture(t, { HOST: "fork", REPOSITORY: "fitchmultz/pi-calculator" }, { official: false });
+  const result = await resolveFixture(t, { HOST: "fork", REPOSITORY: "fitchmultz/pi-fitch-kit" }, { official: false });
   passed(result);
   assert.equal(result.outputs.forkRef, mainSha);
   assert.equal(result.lanes.length, 1);
   assert.ok(result.lanes.every((lane) => lane.host === "fork"));
-  assert.deepEqual(result.requests, [mainUrl, "https://api.github.com/repos/fitchmultz/pi-calculator/commits/main"]);
+  assert.deepEqual(result.requests, [mainUrl, "https://api.github.com/repos/fitchmultz/pi-fitch-kit/commits/main"]);
 });
 
-test("archived packages are no longer in the fleet and fork selection never emits host-free lanes", async (t) => {
-  const archived = ["pi-evidence", "pi-local-agents-only", "pi-edit-session-in-place",
-    "pi-verbosity-control", "pi-workflows", "pi-zai-agents", "pi-tool-duration", "ponytail", "pi-todo-list"];
-  for (const repo of archived) {
+test("retired packages are no longer in the fleet and fork selection never emits host-free lanes", async (t) => {
+  const retired = ["pi-evidence", "pi-local-agents-only", "pi-edit-session-in-place",
+    "pi-verbosity-control", "pi-workflows", "pi-zai-agents", "pi-tool-duration", "ponytail", "pi-todo-list",
+    "pi-stash", "pi-copy-message", "pi-ctx-info", "pi-emphasis", "pi-ask-question", "pi-calculator", "pi-change-working-dir"];
+  for (const repo of retired) {
     for (const HOST of ["both", "fork"]) {
       const missing = await resolveFixture(t, { REPOSITORY: `fitchmultz/${repo}`, HOST }, { official: false });
       assert.match(missing.error?.message ?? "", /No applicable fleet repository/);
@@ -180,7 +179,7 @@ test("archived packages are no longer in the fleet and fork selection never emit
   const fork = await resolveFixture(t, { HOST: "fork", FORK_REF: forkSha, SOURCE_REF: "compatibility/pi-releases" }, { official: false });
   passed(fork);
   assert.ok(fork.lanes.every((lane) => lane.host === "fork"));
-  assert.ok(!fork.lanes.some((lane) => lane.host === "none" || archived.includes(lane.repo)));
+  assert.ok(!fork.lanes.some((lane) => lane.host === "none" || retired.includes(lane.repo)));
 });
 
 test("invalid host selectors fail closed before fetching or emitting outputs", async (t) => {
@@ -204,8 +203,8 @@ test("failed or invalid maintained-main resolution emits no qualification output
 test("unknown repositories and nonimmutable fork targets still fail closed", async (t) => {
   for (const environment of [
     { HOST: "fork", REPOSITORY: "fitchmultz/unknown" },
-    { HOST: "both", REPOSITORY: "fitchmultz/pi-calculator,fitchmultz/unknown" },
-    { HOST: "both", REPOSITORY: "fitchmultz/pi-calculator," },
+    { HOST: "both", REPOSITORY: "fitchmultz/pi-fitch-kit,fitchmultz/unknown" },
+    { HOST: "both", REPOSITORY: "fitchmultz/pi-fitch-kit," },
     { HOST: "fork", FORK_REF: "main" },
   ]) {
     const result = await resolveFixture(t, environment);
@@ -216,9 +215,9 @@ test("unknown repositories and nonimmutable fork targets still fail closed", asy
 });
 
 test("comma-separated repository selection resolves only the listed repositories in order", async (t) => {
-  const result = await resolveFixture(t, { REPOSITORY: "fitchmultz/pi-calculator,fitchmultz/pi-stash" });
+  const result = await resolveFixture(t, { REPOSITORY: "fitchmultz/pi-fitch-kit,fitchmultz/pi-zai-mcp" });
   passed(result);
-  assert.deepEqual([...new Set(result.lanes.map((lane) => lane.repo))], ["pi-calculator", "pi-stash"]);
+  assert.deepEqual([...new Set(result.lanes.map((lane) => lane.repo))], ["pi-fitch-kit", "pi-zai-mcp"]);
   assert.equal(result.lanes.length, 4);
 });
 
