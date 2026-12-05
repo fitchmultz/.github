@@ -14,7 +14,7 @@
     "@types/node": "22.20.5",
     "oxfmt": "0.81.0",
     "oxlint": "1.96.0",
-    "renovate": "44.181.5",
+    "renovate": "45.15.1",
     "tsrs": "7.1.0-beta.tsrs8",
     "typescript": "7.0.2"
   },
