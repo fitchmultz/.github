@@ -2,11 +2,9 @@
 
 [Back to the README](../README.md) · [Qualification reference](qualification.md)
 
-The automation package is private and is used directly from this repository. Its Node engine ranges and reviewed npm version are in [`package.json`](../package.json). Use Node 24.22.3 or a newer Node 24 release and the npm version from `packageManager` for the complete local validation sequence below.
+Use Node `>=24.22.3` and the `npm` version in `packageManager` for full local validation (unit and native CLI tests also support Node `^22.23.5` and `>=26.13.1`):
 
 ## Local checks
-
-Node 24 runs the native Renovate validator. Pi host qualification and the unit/native tests also run on Node 22.23.5, the security floor for the supported Node 22 line.
 
 ```sh
 npm ci --ignore-scripts
@@ -17,6 +15,7 @@ npm run check:quality
 actionlint
 PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native
 
+# Qualify an extension checkout locally against Official or packed Fitch Pi:
 node scripts/qualify.mjs --repo pi-fitch-kit --source /path/to/checkout \
   --host official --target latest --output /tmp/pi-qualification
 
@@ -25,43 +24,27 @@ node scripts/qualify.mjs --repo pi-fitch-kit --source /path/to/checkout \
   --host fork --target /tmp/fork-package --output /tmp/pi-fork-qualification
 ```
 
-A prepared Pi host contains its own native npm installation. Only disposable development consumers use npm-managed directory links to that external installation; no dependency tree is hand-linked. Fork packing requires the native offline build first and a new output directory; it never rebuilds or replaces an existing output. Repository-local output is allowed only inside the fork's `.artifacts` directory. The native artifact manifest, hash-suffixed `tarballs/` archives, exact source `install-lock/` inputs and applied root manifest/lock are retained alongside `receipt.json`; full SHA-256 digests cover all installer inputs and physical archives, and native SHA-512 integrities bind archives to lock entries. Local qualification copies uncommitted tracked/untracked source into a disposable checkout; CI checks immutable commits. Evidence records when a local source checkout was dirty.
+Fork packing requires an already-built offline fork checkout and a new output directory (retaining `tarballs/`, `install-lock/`, `receipt.json`, and SHA-256/SHA-512 integrities). Disposable development consumers link to prepared Pi hosts via `--install-links=false`; local qualification copies dirty checkouts into a temp tree and records dirty provenance.
 
 ## Strict quality scope
 
-The [code quality adoption record](code-quality.md) lists the adopted standard, strict scope, and remaining migration work. Run `npm run check:quality` to check compiler strictness, source coverage, type-aware lint, directives, and formatting for that scope.
+`npm run check:quality` (`scripts/check-quality.mjs`) checks `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`, and every repository module resolved by `tsconfig.json` (`scripts/hosts.mjs`, `scripts/common.mjs`), plus formatting on config/doc records. Zero lint or `@ts-*` suppressions are permitted. List any newly imported strict-scope module in `tsconfig.json#files` so Oxlint receives compiler types for it.
 
-The scope is `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs` and every repository module that the compiler resolves from them. A new import enters lint and formatting automatically. Also list it in the `tsconfig.json` `files`, because Oxlint gives compiler types only to listed files.
-
-Extension CI selects the already-resolved official development host with the checked CLI:
+Extension CI selects a resolved official host via:
 
 ```sh
 node scripts/select-development-host.mjs --source /path/to/extension \
   --directory /tmp/extras-host --version X.Y.Z
 ```
 
-It installs the exact official release with the canonical installer, selects that SDK/CLI graph for the source checkout and restores the checkout's `package.json` and `package-lock.json`. It writes `host.json` (installation provenance plus the selected identity) in the host directory and prints the selected identity as the last stdout line.
-
 ## CI scope
 
-Every automation PR and push to `main` resolves the latest hosts, runs unit/native CLI checks on Node 22.23.5, 24, and 26, validates Renovate configuration, runs actionlint and runs the strict quality check. The required `automation` check joins those results with the scope decision. PRs and manual dispatches run full or targeted fleet qualification when scope requires it; pushes to `main` intentionally skip the fleet because the pull request run already qualified the same content and the daily canary re-qualifies.
+`node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 22.23.5/24/26 unit+native tests, Renovate validation, `actionlint`, and `check:quality`:
 
-Changes that do not execute in `pi-compatibility.yml` skip fleet qualification (`fleet-required=false`): documentation (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configuration (`renovate.json`, `pi-extensions.json`), repository lint/format/compiler configuration and checker (`.gitignore`, `.oxfmtrc.json`, `.oxlintrc.json`, `tsconfig.json`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`), npm release workflows/actions/scripts (`npm-publish`, `npm-release*.yml`, `npm-package.mjs`, `npm-release-core.mjs`, `npm-release.mjs`, `npm-version.mjs`, `release-fetch.mjs`), canary reporting and local diagnostics (`pi-canary.yml`, `report-canary.mjs`, `observe.ts`), unit/native test files (`test/`), and `fleet.json` edits that only remove entries or change release-only flags (`releaseQualification`, `versionQualification`).
-
-Targeted qualification runs only the affected repositories instead of all 13:
-
-- Editing compatibility fields on specific `fleet.json` entries (`repo`, `kind`, `npmPackage`, `npmRelease`, `os`, `nodes`, `extraPlatforms`, `contractTimeoutMs`) or adding entries qualifies only those `fitchmultz/<repo>` entries.
-- Editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the live `scope -> fleet -> automation` workflow handoff.
-
-Every other path requires the full 13-repository fleet (`repository: all`, 40 Linux and macOS lanes). That includes `.github/workflows/pi-compatibility.yml`, `.github/workflows/resolve-hosts.yml`, `setup-linux-dns`, `qualify.mjs`, `cli-probe.mjs`, `probe-model.mjs`, `hosts.mjs`, `pack-fork.mjs`, `resolve-hosts.mjs`, `resolve-matrix.mjs`, `select-development-host.mjs`, `common.mjs`, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, deleted or renamed compatibility runtime files, and unknown paths. PR comparisons use the Git merge base; pushes compare the previous commit with the pushed head. Missing refs or failed scope/local checks cannot produce a passing `automation` result.
-
-The `scope` job prints its decision and writes it to the job summary, listing any changed paths that required the fleet.
-
-An intentional fleet skip is **not** qualification of package code or a new Pi host. Individual package callers and the canary still qualify all required lanes. Manual `Automation CI` dispatches always qualify the full required fleet and a supplied candidate fork. GitHub's native account/runner limits govern parallelism; the reusable workflow does not impose an additional six-lane cap.
-
-Inspect a committed change locally:
+- **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, repo lint/format/TS configs & quality scripts, npm-release workflows/actions/scripts, canary/observer scripts, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification` / `versionQualification`.
+- **Targeted fleet:** Adding or editing compatibility fields on specific `fleet.json` entries runs only those `fitchmultz/<repo>` entries; editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the `scope -> fleet -> automation` handoff.
+- **Full fleet (`repository: all`, 40 Linux/macOS lanes):** Compatibility workflows, host/qualification/DNS/matrix scripts, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, unknown paths, and all manual `workflow_dispatch` runs. Main pushes intentionally skip fleet execution because the merged PR already qualified the tree and the daily canary re-qualifies.
 
 ```sh
 node scripts/ci.mjs scope --event push --base "$(git rev-parse HEAD^)" --head "$(git rev-parse HEAD)"
-node scripts/ci.mjs --help
 ```
