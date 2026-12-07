@@ -36,5 +36,5 @@ The versioner verifies the version is absent from npm, any GitHub Release is sti
 
 ## Repository setup
 
-- **Environments & App:** Create `main`-restricted `release` (`RELEASE_APP_CLIENT_ID`, `RELEASE_APP_PRIVATE_KEY`) and `npm` (`RELEASE_APP_PRIVATE_KEY`, trusted publisher for `npm-release.yml`) environments; set repo variable `RELEASE_APP_CLIENT_ID`; grant `Pi Durable` (App ID `5180273`) `contents: write` + `workflows: write` and ruleset `Integration` bypass (`bypass_mode: "always"`).
+- **Environments & App:** Create `main`-restricted `release` (`RELEASE_APP_CLIENT_ID`, `RELEASE_APP_PRIVATE_KEY`) and `npm` (`RELEASE_APP_PRIVATE_KEY`, trusted publisher for `npm-release.yml`) environments; pass `RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}` by name in the caller publish job's `secrets` block (and `RELEASE_APP_CLIENT_ID` + `RELEASE_APP_PRIVATE_KEY` in `npm-version.yml`); set repo variable `RELEASE_APP_CLIENT_ID`; and grant `Pi Durable` (App ID `5180273`) `contents: write` + `workflows: write` and ruleset `Integration` bypass (`bypass_mode: "always"`).
 - **Trusted publishing:** `npm trust github PACKAGE --repo fitchmultz/REPO --file npm-release.yml --env npm --allow-publish --yes` (first-ever scoped publish uses one-time `NPM_BOOTSTRAP_TOKEN`). Set `NPM_RELEASE_ENABLED=false` to pause releases.

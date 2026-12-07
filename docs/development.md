@@ -28,7 +28,7 @@ Fork packing requires an already-built offline fork checkout and a new output di
 
 ## Strict quality scope
 
-`npm run check:quality` (`scripts/check-quality.mjs`) checks `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`, and every repository module resolved by `tsconfig.json` (`scripts/hosts.mjs`, `scripts/common.mjs`), plus formatting on config/doc records. Zero lint or `@ts-*` suppressions are permitted. List any newly imported strict-scope module in `tsconfig.json#files` so Oxlint receives compiler types for it.
+`npm run check:quality` (`scripts/check-quality.mjs`) checks `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`, and every repository module resolved by `tsconfig.json` (`scripts/hosts.mjs`, `scripts/common.mjs`), plus formatting on config/doc records (see [`code-quality.md`](code-quality.md)). Zero lint or `@ts-*` suppressions are permitted. List any newly imported strict-scope module in `tsconfig.json#files` so Oxlint receives compiler types for it.
 
 Extension CI selects a resolved official host via:
 

@@ -20,6 +20,7 @@ const records = [
   "tsconfig.json",
   "package.json",
   "AGENTS.md",
+  "docs/code-quality.md",
   "docs/development.md",
 ];
 const categories = [
