@@ -38,13 +38,16 @@ export const defaultForkNode = "26";
 export const extraPlatformNode = "26";
 /**
  * @param {string} os
- * @returns {"win32" | "darwin" | "linux"}
+ * @returns {"darwin" | "linux"}
  */
 export const runnerPlatform = (os) => {
-  if (os.startsWith("windows")) {
-    return "win32";
+  if (os.startsWith("macos-")) {
+    return "darwin";
   }
-  return os.startsWith("macos") ? "darwin" : "linux";
+  if (os.startsWith("ubuntu-")) {
+    return "linux";
+  }
+  throw new Error(`Unsupported runner OS: ${os}`);
 };
 
 /**
@@ -227,7 +230,6 @@ export function run(command, args, { quiet = false, ...options } = {}) {
     encoding: "utf8",
     timeout: 600_000,
     maxBuffer: 64 * 1024 * 1024,
-    shell: process.platform === "win32" && command === "npm",
     ...options,
   });
   if (!quiet || result.status !== 0) {
@@ -307,7 +309,6 @@ export function publishedMetadata(entry, args, { env, timeout } = {}) {
     env,
     timeout,
     maxBuffer: 64 * 1024 * 1024,
-    shell: process.platform === "win32",
   });
   if (result.error) {
     throw result.error;
