@@ -127,13 +127,7 @@ jobs:
         timeout-minutes: 5
         run: |
           bash automation/scripts/setup-linux-dns.sh
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.sources
-          for attempt in 1 2 3; do
-            sudo apt-get -o Acquire::Retries=3 update && break
-            [[ $attempt -lt 3 ]] || exit 1
-            sleep 5
-          done
-          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y fd-find ripgrep zstd attr
+          bash automation/scripts/apt-install.sh fd-find ripgrep zstd attr
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Use the reviewed automation npm
         run: |

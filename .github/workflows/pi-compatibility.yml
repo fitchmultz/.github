@@ -218,6 +218,8 @@ jobs:
       - name: Install native offline test prerequisites (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 5
+        env:
+          MATRIX_REPO: ${{ matrix.repo }}
         run: |
           # Isolated self-hosted VMs block direct UDP DNS (apt/HTTPS use the host proxy) and need overcommit for Oxlint's sparse virtual arenas.
           if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
@@ -225,13 +227,11 @@ jobs:
           else
             sudo sysctl -w vm.overcommit_memory=1
           fi
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.sources
-          for attempt in 1 2 3; do
-            sudo apt-get -o Acquire::Retries=3 update && break
-            [[ $attempt -lt 3 ]] || exit 1
-            sleep 5
-          done
-          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y fd-find ripgrep zstd attr acl libcap2-bin build-essential
+          extra=()
+          if [[ "$MATRIX_REPO" == "pi-agent-skills" ]]; then
+            extra=(jq librsvg2-bin)
+          fi
+          bash automation/scripts/apt-install.sh fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Install native offline test prerequisites (macOS)
         if: runner.os == 'macOS'
@@ -239,16 +239,6 @@ jobs:
           for tool in fd ripgrep zstd; do
             brew list "$tool" >/dev/null 2>&1 || brew install "$tool"
           done
-      - name: Install native skills test prerequisites
-        if: matrix.repo == 'pi-agent-skills'
-        timeout-minutes: 5
-        run: |
-          for attempt in 1 2 3; do
-            sudo apt-get -o Acquire::Retries=3 update && break
-            [[ $attempt -lt 3 ]] || exit 1
-            sleep 5
-          done
-          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y --no-install-recommends jq librsvg2-bin
       - name: Install D2 for real skills renderer checks
         if: matrix.repo == 'pi-agent-skills'
         run: |
