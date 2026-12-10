@@ -14,14 +14,14 @@ const run = "https://github.com/fitchmultz/.github/actions/runs/123";
 const inventory = [{ repo: "pi-fitch-kit", kind: "extension", nodes: ["24"] }];
 
 test("one repository report keeps every host, Node and platform result together", () => {
-  const reports = failureReports([pass, fork, { ...pass, node: "v22.19.0", result: "failed", phase: "package-contracts", error: "seeded fixture failure" }], run, inventory);
+  const reports = failureReports([pass, fork, { ...pass, node: "v26.13.1", result: "failed", phase: "package-contracts", error: "seeded fixture failure" }], run, inventory);
   assert.equal(reports.length, 1);
   assert.equal(reports[0].key, reportKey("pi-fitch-kit"));
   assert.equal(reports[0].title, "Pi compatibility: pi-fitch-kit");
   assert.equal(reports[0].failed, true);
   assert.match(reports[0].body, /seeded fixture failure/);
   assert.match(reports[0].body, /Apple Silicon macOS and Linux/);
-  assert.match(reports[0].body, /v22.19.0/);
+  assert.match(reports[0].body, /v26\.13\.1/);
   assert.match(reports[0].body, /--target 0.86.1/);
   assert.match(reports[0].body, new RegExp(`fork ${"b".repeat(40)}`));
   // New host identities update the same report instead of opening another issue.
@@ -30,7 +30,7 @@ test("one repository report keeps every host, Node and platform result together"
 
 test("only complete required evidence can close a report", () => {
   assert.equal(requiredLaneCount(inventory[0]), 2);
-  assert.equal(requiredLaneCount({ repo: "cli", kind: "cli", nodes: ["22.22.2", "24"] }), 2);
+  assert.equal(requiredLaneCount({ repo: "cli", kind: "cli", nodes: ["24", "26"] }), 2);
   const [partial] = failureReports([pass], run, inventory);
   assert.equal(partial.failed, false);
   assert.equal(partial.complete, false);
