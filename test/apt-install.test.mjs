@@ -16,7 +16,7 @@ import test from "node:test";
 
 const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.url));
 
-function harness(t, { systemd = true } = {}) {
+function harness(t, { systemd = true, hosted = false, updateStatus = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-apt-install-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, "bin");
@@ -39,7 +39,9 @@ function harness(t, { systemd = true } = {}) {
     mkdirSync(join(lockRoot, rel), { recursive: true });
   }
   const chromeSource = join(lockRoot, "etc/apt/sources.list.d/google-chrome.sources");
+  const ubuntuSource = join(lockRoot, "etc/apt/sources.list.d/ubuntu.sources");
   writeFileSync(chromeSource, "stale\n");
+  writeFileSync(join(lockRoot, "etc/os-release"), 'ID=ubuntu\nVERSION_CODENAME=resolute\nPRETTY_NAME="Ubuntu 26.04"\n');
   if (systemd) mkdirSync(systemdRoot, { recursive: true });
 
   const writeTool = (name, body) => {
@@ -51,13 +53,16 @@ function harness(t, { systemd = true } = {}) {
   writeTool("sudo", 'exec "$@"');
   writeTool("systemctl", `printf 'systemctl %s\\n' "$*" >> "${log}"`);
   writeTool("systemd-run", `printf 'systemd-run %s\\n' "$*" >> "${log}"`);
-  writeTool("apt-get", `printf 'apt-get %s\\n' "$*" >> "${log}"`);
+  writeTool("dpkg", '[[ "$*" == "--print-architecture" ]]\nprintf "amd64\\n"');
+  writeTool("apt-get", `printf 'apt-get %s\\n' "$*" >> "${log}"
+if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi`);
 
   const env = {
     PATH: `${bin}:/usr/bin:/bin`,
     HOME: root,
     PI_APT_SYSTEMD_ROOT: systemdRoot,
     PI_APT_LOCK_ROOT: lockRoot,
+    RUNNER_ENVIRONMENT: hosted ? "github-hosted" : "self-hosted",
   };
 
   return {
@@ -65,29 +70,54 @@ function harness(t, { systemd = true } = {}) {
     env,
     lockRoot,
     chromeSource,
+    ubuntuSource,
     log,
+    run: (...packages) => spawnSync("bash", [script, ...packages], { encoding: "utf8", env }),
     events: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []),
   };
 }
 
 test("stops apt timers, waits on units and kernel locks once, then runs update and install", (t) => {
   const h = harness(t);
-  const result = spawnSync("bash", [script, "fd-find", "ripgrep"], {
-    encoding: "utf8",
-    env: h.env,
-  });
+  const result = h.run("fd-find", "ripgrep");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(h.chromeSource), false);
+  assert.equal(existsSync(h.ubuntuSource), false);
   assert.deepEqual(h.events(), [
     "systemctl stop apt-daily.timer apt-daily-upgrade.timer",
     "systemd-run --property=After=apt-daily.service apt-daily-upgrade.service --wait /bin/true",
-    "apt-get -o Acquire::Retries=3 update",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y fd-find ripgrep",
   ]);
 });
 
-test("blocks in kernel fcntl lock until an active dpkg lock-frontend holder exits", async (t) => {
-  const h = harness(t, { systemd: false });
+test("restores a missing hosted Ubuntu archive once before installing the requested extras", (t) => {
+  const h = harness(t, { systemd: false, hosted: true });
+  const result = h.run("zstd", "jq", "librsvg2-bin");
+  assert.equal(result.status, 0, result.stderr);
+  const sources = readFileSync(h.ubuntuSource, "utf8");
+  assert.match(sources, /URIs: https:\/\/archive\.ubuntu\.com\/ubuntu\/\nSuites: resolute resolute-updates resolute-backports/);
+  assert.match(sources, /URIs: https:\/\/security\.ubuntu\.com\/ubuntu\/\nSuites: resolute-security/);
+  assert.equal(sources.match(/^Signed-By: \/usr\/share\/keyrings\/ubuntu-archive-keyring\.gpg$/gm)?.length, 2);
+  assert.deepEqual(h.events(), [
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+    "apt-get -o Acquire::Retries=3 install -y zstd jq librsvg2-bin",
+  ]);
+});
+
+test("preserves a healthy source and aborts before install on an index error", (t) => {
+  const h = harness(t, { systemd: false, hosted: true, updateStatus: 100 });
+  const existing = "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: resolute\nComponents: main universe\n";
+  writeFileSync(h.ubuntuSource, existing);
+  const result = h.run("zstd");
+  assert.equal(result.status, 100, result.stderr);
+  assert.equal(readFileSync(h.ubuntuSource, "utf8"), existing);
+  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 update --error-on=any"]);
+});
+
+test("blocks on an active dpkg lock before repairing an empty hosted Ubuntu source", async (t) => {
+  const h = harness(t, { systemd: false, hosted: true });
+  writeFileSync(h.ubuntuSource, "");
   const listsLockFile = join(h.lockRoot, "var/lib/apt/lists/lock");
   const dpkgLockFile = join(h.lockRoot, "var/lib/dpkg/lock-frontend");
   const readyFile = join(h.lockRoot, "holder-ready");
@@ -119,6 +149,8 @@ while time.monotonic() < deadline:
     time.sleep(0.01)
 if not contended:
     sys.exit(2)
+if pathlib.Path(sys.argv[5]).stat().st_size != 0:
+    sys.exit(3)
 with open(sys.argv[4], "a") as out:
     out.write("contended holder released\\n")
 os.close(dpkg_fd)`,
@@ -126,6 +158,7 @@ os.close(dpkg_fd)`,
       dpkgLockFile,
       readyFile,
       h.log,
+      h.ubuntuSource,
     ],
     { stdio: "inherit" },
   );
@@ -174,9 +207,10 @@ os.close(dpkg_fd)`,
   const [holderCode, childCode] = await Promise.all([holderDone, childDone]);
   assert.equal(holderCode, 0);
   assert.equal(childCode, 0);
+  assert.match(readFileSync(h.ubuntuSource, "utf8"), /^Types: deb\n/);
   assert.deepEqual(h.events(), [
     "contended holder released",
-    "apt-get -o Acquire::Retries=3 update",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y zstd",
   ]);
 });

@@ -45,5 +45,32 @@ finally:
 PY
 
 sudo rm -f "${lock_root}/etc/apt/sources.list.d/google-chrome.sources"
-sudo apt-get -o Acquire::Retries=3 update
+sources="${lock_root}/etc/apt/sources.list.d/ubuntu.sources"
+# Affected GitHub-hosted images update only the Microsoft feed when their Ubuntu source is empty.
+# https://github.com/actions/runner-images/issues/15501
+if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && ! -s "$sources" ]]; then
+  # shellcheck source=/dev/null
+  source "${lock_root}/etc/os-release"
+  architecture="$(dpkg --print-architecture)"
+  if [[ "$ID" != "ubuntu" || ! "${VERSION_CODENAME:-}" =~ ^[a-z]+$ || "$architecture" != "amd64" ]]; then
+    echo "Cannot restore the Ubuntu archive for this runner: $PRETTY_NAME ($architecture)." >&2
+    exit 1
+  fi
+  echo "Restoring missing Ubuntu APT sources for $VERSION_CODENAME from Canonical."
+  sudo tee "$sources" >/dev/null <<EOF
+Types: deb
+URIs: https://archive.ubuntu.com/ubuntu/
+Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: https://security.ubuntu.com/ubuntu/
+Suites: $VERSION_CODENAME-security
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+fi
+
+sudo apt-get -o Acquire::Retries=3 update --error-on=any
 sudo apt-get -o Acquire::Retries=3 install -y "$@"

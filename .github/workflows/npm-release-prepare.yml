@@ -123,11 +123,24 @@ jobs:
         with:
           name: npm-recovered-${{ inputs.source-ref }}-${{ needs.select.outputs.attempt }}
           path: ${{ runner.temp }}/npm-recovered
+      - name: Check out the workflow's APT installer for pinned automation
+        id: apt-installer
+        if: inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: /scripts/apt-install.sh
+          sparse-checkout-cone-mode: false
       - name: Install native offline prerequisites
         timeout-minutes: 5
+        env:
+          APT_INSTALL_ROOT: ${{ steps.apt-installer.outcome == 'success' && 'workflow-source' || 'automation' }}
         run: |
           bash automation/scripts/setup-linux-dns.sh
-          bash automation/scripts/apt-install.sh fd-find ripgrep zstd attr
+          bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" fd-find ripgrep zstd attr
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Use the reviewed automation npm
         run: |
