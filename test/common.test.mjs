@@ -3,7 +3,15 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
-import { awaitsFirstPublication, entryFromManifest, fleetLanes, isolatedEnvironment, publishedMetadata } from "../scripts/common.mjs";
+import { awaitsFirstPublication, entryFromManifest, fleetLanes, isolatedEnvironment, publishedMetadata, runnerPlatform } from "../scripts/common.mjs";
+
+test("runnerPlatform maps Linux and macOS lanes and rejects unsupported platforms", () => {
+  assert.equal(runnerPlatform("ubuntu-latest"), "linux");
+  assert.equal(runnerPlatform("macos-latest"), "darwin");
+  for (const os of ["windows-latest", "win32", "freebsd"]) {
+    assert.throws(() => runnerPlatform(os), { message: `Unsupported runner OS: ${os}` });
+  }
+});
 
 test("isolation paths preserve one filesystem identity through directory aliases", (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-isolation-"));
@@ -11,7 +19,7 @@ test("isolation paths preserve one filesystem identity through directory aliases
   const target = join(root, "target");
   const alias = join(root, "alias");
   mkdirSync(target);
-  symlinkSync(target, alias, process.platform === "win32" ? "junction" : "dir");
+  symlinkSync(target, alias, "dir");
   const env = isolatedEnvironment(join(alias, "new-root"));
   assert.equal(env.HOME, realpathSync.native(env.HOME));
   assert.equal(env.TMPDIR, realpathSync.native(env.TMPDIR));
@@ -63,7 +71,7 @@ test("only an enabled owned scoped channel may await its first publication", () 
   assert.equal(awaitsFirstPublication(undefined, "@fitchmultz/pi-mcp-adapter"), false);
 });
 
-test("published metadata normalizes npm records and permits only an owned first-publication 404", { skip: process.platform === "win32" }, (t) => {
+test("published metadata normalizes npm records and permits only an owned first-publication 404", (t) => {
   const bin = mkdtempSync(join(tmpdir(), "pi-fake-npm-"));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   const npm = join(bin, "npm");

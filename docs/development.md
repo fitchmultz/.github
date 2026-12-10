@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Qualification reference](qualification.md)
 
-Use Node `>=24.22.3` and the `npm` version in `packageManager` for full local validation (unit and native CLI tests also support Node `^22.23.5` and `>=26.13.1`):
+Use Node `>=24.22.3 <25` or `>=26.13.1 <27` and the `npm` version in `packageManager` for full local validation:
 
 ## Local checks
 
@@ -39,7 +39,7 @@ node scripts/select-development-host.mjs --source /path/to/extension \
 
 ## CI scope
 
-`node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 22.23.5/24/26 unit+native tests, Renovate validation, `actionlint`, and `check:quality`:
+`node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 24/26 unit+native tests, Renovate validation, `actionlint`, and `check:quality`:
 
 - **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, repo lint/format/TS configs & quality scripts, npm-release workflows/actions/scripts, canary/observer scripts, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification` / `versionQualification`.
 - **Targeted fleet:** Adding or editing compatibility fields on specific `fleet.json` entries runs only those `fitchmultz/<repo>` entries; editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the `scope -> fleet -> automation` handoff.

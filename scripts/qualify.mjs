@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { appendFileSync, chownSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkResources, probeCli } from "./cli-probe.mjs";
@@ -17,6 +16,10 @@ if (values.help) {
   process.exit(0);
 }
 assert.ok(values.repo && values.source && values.host && values.output, "Required: --repo NAME --source PATH --host official|fork|none --output PATH [--target VERSION|FORK_ARTIFACT]");
+assert.ok(
+  process.platform === "linux" || (process.platform === "darwin" && process.arch === "arm64"),
+  `Unsupported qualification platform: ${process.platform}/${process.arch}`,
+);
 const source = resolve(values.source);
 const entry = readJson(new URL("../fleet.json", import.meta.url)).find((item) => item.repo === values.repo)
   ?? entryFromManifest(values.repo, readJson(join(source, "package.json")));
@@ -27,9 +30,7 @@ const output = resolve(values.output);
 mkdirSync(output, { recursive: true });
 // Browser/Intercom fixtures use Unix sockets; Darwin's socket pathname limit is 103 bytes.
 // Linux /tmp quotas can stop native builds; keep their private roots on ordinary disk.
-const root = mkdtempSync(join(
-  process.platform === "win32" ? tmpdir() : process.platform === "linux" ? "/var/tmp" : "/tmp", "pc-",
-));
+const root = mkdtempSync(join(process.platform === "linux" ? "/var/tmp" : "/tmp", "pc-"));
 // macOS temporary directories can inherit wheel; permission fixtures need the executing user's group.
 if (process.getgid) chownSync(root, process.getuid(), process.getgid());
 const env = isolatedEnvironment(root);

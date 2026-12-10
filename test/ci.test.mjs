@@ -30,7 +30,7 @@ function fixture(t) {
   };
   const manifest = { name: "automation", version: "1.0.0", private: true, type: "module", packageManager: "npm@12.2.0",
     scripts: { test: "node --test", "check:renovate": "renovate-config-validator --strict", qualify: "node scripts/qualify.mjs" },
-    engines: { node: ">=22.22.2" }, devDependencies: { renovate: "1.0.0" }, allowScripts: { re2: true } };
+    engines: { node: ">=24.22.3 <25 || >=26.13.1 <27" }, devDependencies: { renovate: "1.0.0" }, allowScripts: { re2: true } };
   const lock = { name: manifest.name, version: manifest.version, lockfileVersion: 3, requires: true, packages: {
     "": { name: manifest.name, version: manifest.version, engines: manifest.engines, devDependencies: { ...manifest.devDependencies } },
     "node_modules/renovate": { version: "1.0.0", dev: true, dependencies: { validator: "1.0.0" } },

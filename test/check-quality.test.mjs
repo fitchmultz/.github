@@ -34,11 +34,7 @@ function qualityFixture(t) {
   ]) {
     cpSync(join(repoRoot, entry), join(root, entry), { recursive: true });
   }
-  symlinkSync(
-    join(repoRoot, "node_modules"),
-    join(root, "node_modules"),
-    process.platform === "win32" ? "junction" : "dir",
-  );
+  symlinkSync(join(repoRoot, "node_modules"), join(root, "node_modules"), "dir");
   const commonPath = join(root, "scripts/common.mjs");
   const originalCommon = readFileSync(commonPath, "utf8");
   const runQuality = (content) => {
