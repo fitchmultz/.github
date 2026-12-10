@@ -16,7 +16,7 @@ import test from "node:test";
 
 const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.url));
 
-function harness(t, { systemd = true, enteredFile = "" } = {}) {
+function harness(t, { systemd = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-apt-install-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, "bin");
@@ -52,12 +52,6 @@ function harness(t, { systemd = true, enteredFile = "" } = {}) {
   writeTool("systemctl", `printf 'systemctl %s\\n' "$*" >> "${log}"`);
   writeTool("systemd-run", `printf 'systemd-run %s\\n' "$*" >> "${log}"`);
   writeTool("apt-get", `printf 'apt-get %s\\n' "$*" >> "${log}"`);
-  if (enteredFile !== "") {
-    writeTool(
-      "python3",
-      `printf 'helper acquiring locks\\n' >> "${log}"\n: > "${enteredFile}"\nexec "${realPython}" "$@"`,
-    );
-  }
 
   const env = {
     PATH: `${bin}:/usr/bin:/bin`,
@@ -67,7 +61,6 @@ function harness(t, { systemd = true, enteredFile = "" } = {}) {
   };
 
   return {
-    root,
     realPython,
     env,
     lockRoot,
@@ -94,32 +87,44 @@ test("stops apt timers, waits on units and kernel locks once, then runs update a
 });
 
 test("blocks in kernel fcntl lock until an active dpkg lock-frontend holder exits", async (t) => {
-  const enteredprobe = join(tmpdir(), `pi-apt-entered-${process.pid}-${Date.now()}`);
-  t.after(() => rmSync(enteredprobe, { force: true }));
-  const h = harness(t, { systemd: false, enteredFile: enteredprobe });
-  const lockFile = join(h.lockRoot, "var/lib/dpkg/lock-frontend");
+  const h = harness(t, { systemd: false });
+  const listsLockFile = join(h.lockRoot, "var/lib/apt/lists/lock");
+  const dpkgLockFile = join(h.lockRoot, "var/lib/dpkg/lock-frontend");
   const readyFile = join(h.lockRoot, "holder-ready");
 
+  // apt-install.sh locks lists/lock first and holds it while blocking on dpkg/lock-frontend.
+  // Probing lists/lock with LOCK_EX | LOCK_NB proves kernel-level contention before releasing.
   const holder = spawn(
     h.realPython,
     [
       "-c",
-      `import fcntl, os, pathlib, sys, time
-fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o640)
-fcntl.lockf(fd, fcntl.LOCK_EX)
-pathlib.Path(sys.argv[2]).write_text("locked\\n")
+      `import errno, fcntl, os, pathlib, sys, time
+dpkg_fd = os.open(sys.argv[2], os.O_RDWR | os.O_CREAT, 0o640)
+fcntl.lockf(dpkg_fd, fcntl.LOCK_EX)
+pathlib.Path(sys.argv[3]).write_text("locked\\n")
 deadline = time.monotonic() + 5.0
-while not os.path.exists(sys.argv[3]):
-    if time.monotonic() >= deadline:
-        sys.exit(2)
+contended = False
+while time.monotonic() < deadline:
+    probe_fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o640)
+    try:
+        fcntl.lockf(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(probe_fd, fcntl.LOCK_UN)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            contended = True
+            break
+        raise
+    finally:
+        os.close(probe_fd)
     time.sleep(0.01)
-time.sleep(0.05)
+if not contended:
+    sys.exit(2)
 with open(sys.argv[4], "a") as out:
-    out.write("holder released\\n")
-os.close(fd)`,
-      lockFile,
+    out.write("contended holder released\\n")
+os.close(dpkg_fd)`,
+      listsLockFile,
+      dpkgLockFile,
       readyFile,
-      enteredprobe,
       h.log,
     ],
     { stdio: "inherit" },
@@ -170,8 +175,7 @@ os.close(fd)`,
   assert.equal(holderCode, 0);
   assert.equal(childCode, 0);
   assert.deepEqual(h.events(), [
-    "helper acquiring locks",
-    "holder released",
+    "contended holder released",
     "apt-get -o Acquire::Retries=3 update",
     "apt-get -o Acquire::Retries=3 install -y zstd",
   ]);
