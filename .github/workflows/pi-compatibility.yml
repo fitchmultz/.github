@@ -215,10 +215,22 @@ jobs:
         with:
           name: fork-host-${{ needs.resolve.outputs.fork-ref }}
           path: ${{ runner.temp }}/fork-package
+      - name: Check out the workflow's APT installer for pinned automation
+        id: apt-installer
+        if: runner.os == 'Linux' && inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: /scripts/apt-install.sh
+          sparse-checkout-cone-mode: false
       - name: Install native offline test prerequisites (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 5
         env:
+          APT_INSTALL_ROOT: ${{ steps.apt-installer.outcome == 'success' && 'workflow-source' || 'automation' }}
           MATRIX_REPO: ${{ matrix.repo }}
         run: |
           # Isolated self-hosted VMs block direct UDP DNS (apt/HTTPS use the host proxy) and need overcommit for Oxlint's sparse virtual arenas.
@@ -231,7 +243,7 @@ jobs:
           if [[ "$MATRIX_REPO" == "pi-agent-skills" ]]; then
             extra=(jq librsvg2-bin)
           fi
-          bash automation/scripts/apt-install.sh fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
+          bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Install native offline test prerequisites (macOS)
         if: runner.os == 'macOS'
