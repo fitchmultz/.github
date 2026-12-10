@@ -226,7 +226,11 @@ jobs:
             sudo sysctl -w vm.overcommit_memory=1
           fi
           sudo rm -f /etc/apt/sources.list.d/google-chrome.sources
-          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update
+          for attempt in 1 2 3; do
+            sudo apt-get -o Acquire::Retries=3 update && break
+            [[ $attempt -lt 3 ]] || exit 1
+            sleep 5
+          done
           sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y fd-find ripgrep zstd attr acl libcap2-bin build-essential
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Install native offline test prerequisites (macOS)
@@ -239,7 +243,11 @@ jobs:
         if: matrix.repo == 'pi-agent-skills'
         timeout-minutes: 5
         run: |
-          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update
+          for attempt in 1 2 3; do
+            sudo apt-get -o Acquire::Retries=3 update && break
+            [[ $attempt -lt 3 ]] || exit 1
+            sleep 5
+          done
           sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y --no-install-recommends jq librsvg2-bin
       - name: Install D2 for real skills renderer checks
         if: matrix.repo == 'pi-agent-skills'
