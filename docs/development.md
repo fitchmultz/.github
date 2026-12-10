@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Qualification reference](qualification.md)
 
-Use Node `>=24.22.3 <25` or `>=26.13.1 <27` and the `npm` version in `packageManager` for full local validation:
+Use Node `^24.24.0` or `^26.15.0` and the `npm` version in `packageManager` for full local validation:
 
 ## Local checks
 
