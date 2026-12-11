@@ -14,7 +14,7 @@ The `host` input accepts `both` (default) or `fork` (used by `fitchmultz/pi` rev
 
 ## Platforms, runner setup, and lane matrix
 
-CI qualification runs on Apple Silicon macOS and Linux across the 13 active repositories in [`fleet.json`](../fleet.json) (40 total lanes: 20 official + 20 fork; public cross-platform extensions offer best-effort Windows support without Windows CI lanes):
+CI qualification runs on Apple Silicon macOS and Linux across the active repositories in [`fleet.json`](../fleet.json) (both official and fork lanes per entry; public cross-platform extensions offer best-effort Windows support without Windows CI lanes):
 
 - **Node/OS matrix:** Ordinary fleet entries run the diagonal pair (`official` on Node `24`, `fork` on Node `26`). Entries with `nodes: ["24", "26"]` (`pi-subagents`, `pi-apply-edits`, `macuse`, `pi-posthorse`, `pi-agent-browser-native`) test both hosts on both Node majors; `extraPlatforms: ["macos-latest"]` (`pi-subagents`, `pi-apply-edits`) adds macOS Node `26` lanes; `macuse` runs on `macos-latest`.
 - **Linux runner setup:** GitHub-hosted Linux lanes run `scripts/setup-linux-dns.sh` (`.github/actions/setup-linux-dns`, adding Cloudflare `1.1.1.1`/`1.0.0.1` and Quad9 `9.9.9.9` to `systemd-resolved`) with 5-minute `apt-get` timeouts and private `/var/tmp/pc-*` temp roots (macOS uses short `/tmp` roots for Unix sockets). Self-hosted isolated Linux VMs skip `setup-linux-dns.sh` (using the host proxy) and set `vm.overcommit_memory=1` for Oxlint virtual arenas. `pi-agent-skills` Linux lanes preinstall digest-checked D2, PMD, `uv`, `librsvg`, and `jq`.
