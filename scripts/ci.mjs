@@ -133,10 +133,11 @@ function scope(values) {
     for (const repo of fleetDiff) targeted.add(repo);
     if (fleetDiff.length) reasons.push(`fleet.json compatibility entries changed (${fleetDiff.join(", ")})`);
   }
-  if (files.some(ciWiringPath) && targeted.size === 0) {
+  const wiringPaths = targeted.size === 0 ? files.filter(ciWiringPath) : [];
+  if (wiringPaths.length) {
+    const paths = wiringPaths.map((path) => JSON.stringify(path)).join(", ");
     const headFleet = readFleet(values.head);
     if (!headFleet?.some((entry) => entry.repo === smokeRepo)) {
-      const paths = files.filter(ciWiringPath).map((path) => JSON.stringify(path)).join(", ");
       return {
         fleetRequired: true,
         fleetRepository: "all",
@@ -145,7 +146,7 @@ function scope(values) {
       };
     }
     targeted.add(`fitchmultz/${smokeRepo}`);
-    reasons.push(`CI wiring changed (${files.filter(ciWiringPath).map((path) => JSON.stringify(path)).join(", ")})`);
+    reasons.push(`CI wiring changed (${paths})`);
   }
   if (targeted.size) {
     const fleetRepository = [...targeted].join(",");
