@@ -22,7 +22,8 @@ async function resolveFixture(t, environment = {}, { official = true, fault, mai
     FORK_REF: undefined, GH_TOKEN: undefined, ...environment, GITHUB_OUTPUT: output };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   const requests = [];
-  const publication = official ? officialHost(env.OFFICIAL_VERSION || undefined, fault) : undefined;
+  const version = env.OFFICIAL_VERSION === "latest" ? undefined : env.OFFICIAL_VERSION || undefined;
+  const publication = official ? officialHost(version, fault) : undefined;
   const fetch = t.mock.method(globalThis, "fetch", async (url) => {
     requests.push(String(url));
     const response = publication?.(String(url));
@@ -83,7 +84,7 @@ test("npm latest without a published GitHub release emits no matrix or fork buil
 
 test("default and explicit both preserve all fleet repositories and required Node/platform lanes", async (t) => {
   const result = await resolveFixture(t);
-  const explicit = await resolveFixture(t, { HOST: "both" });
+  const explicit = await resolveFixture(t, { HOST: "both", OFFICIAL_VERSION: "latest" });
   passed(result);
   passed(explicit);
   assert.deepEqual(result.outputs, explicit.outputs);
