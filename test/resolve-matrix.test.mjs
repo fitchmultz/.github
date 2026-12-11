@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { codingAgent, readJson } from "../scripts/common.mjs";
+import { officialHost } from "./fixtures/official-host.mjs";
 
 const fleet = readJson(new URL("../fleet.json", import.meta.url));
 const sourceSha = "a".repeat(40);
@@ -14,25 +15,19 @@ let invocation = 0;
 
 // Execute the actual script, including environment parsing and GITHUB_OUTPUT writes.
 // Only external HTTP is replaced; no matrix-selection logic is reimplemented here.
-async function resolveFixture(t, environment = {}, { official = true, candidate = "9.8.7", main = { sha: mainSha }, mainStatus = 200, unlistedManifests = {} } = {}) {
+async function resolveFixture(t, environment = {}, { official = true, fault, main = { sha: mainSha }, mainStatus = 200, unlistedManifests = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-resolve-"));
   const output = join(root, "output");
   const env = { REPOSITORY: "all", ALLOW_UNLISTED: undefined, HOST: undefined, SOURCE_REF: undefined, OFFICIAL_VERSION: undefined,
     FORK_REF: undefined, GH_TOKEN: undefined, ...environment, GITHUB_OUTPUT: output };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   const requests = [];
+  const publication = official ? officialHost(env.OFFICIAL_VERSION || undefined, fault) : undefined;
   const fetch = t.mock.method(globalThis, "fetch", async (url) => {
     requests.push(String(url));
+    const response = publication?.(String(url));
+    if (response) return response;
     const { hostname, pathname } = new URL(url);
-    if (hostname === "registry.npmjs.org") {
-      assert.ok(official, `Official npm must not be consulted: ${url}`);
-      const [, encodedName, requestedVersion] = pathname.split("/");
-      const name = decodeURIComponent(encodedName);
-      assert.ok([codingAgent, "@earendil-works/pi-ai"].includes(name));
-      const version = requestedVersion === "latest" ? candidate : requestedVersion;
-      return Response.json({ name, version, dist: { integrity: "sha512-fixture", tarball: "https://registry.npmjs.org/fixture.tgz" },
-        dependencies: name === codingAgent ? { "@earendil-works/pi-ai": `^${version}` } : {} });
-    }
     assert.equal(hostname, "api.github.com");
     if (String(url) === mainUrl) return Response.json(main, { status: mainStatus });
     const match = pathname.match(/^\/repos\/fitchmultz\/([^/]+)\/(commits\/[^/]+|contents\/package\.json)$/);
@@ -80,6 +75,12 @@ function passed(result) {
 
 const platformLabels = (lanes, repo) => lanes.filter((lane) => lane.repo === repo).map((lane) => `${lane.os}/${lane.node}`);
 
+test("npm latest without a published GitHub release emits no matrix or fork build outputs", async (t) => {
+  const result = await resolveFixture(t, { OFFICIAL_VERSION: "" }, { fault: "missing release" });
+  assert.match(result.error?.message ?? "", /releases\/tags\/v9\.8\.7 \(HTTP 404\)/);
+  assert.deepEqual(result.outputs, {});
+});
+
 test("default and explicit both preserve all fleet repositories and required Node/platform lanes", async (t) => {
   const result = await resolveFixture(t);
   const explicit = await resolveFixture(t, { HOST: "both" });
@@ -111,7 +112,8 @@ test("default and explicit both preserve all fleet repositories and required Nod
   assert.deepEqual(platformLabels(fork, "pi-zai-mcp"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/24", "macos-latest/26"]);
   assert.ok(result.requests.filter((url) => url.includes("/commits/")).every((url) => url.endsWith("/commits/main")));
-  assert.equal(result.requests.filter((url) => url.startsWith("https://registry.npmjs.org/")).length, 2, "Cohort preflight is cached across the fleet");
+  assert.equal(result.requests.filter((url) => url.startsWith("https://registry.npmjs.org/")).length, 2, "Resolve the cohort once across the fleet");
+  assert.equal(result.requests.filter((url) => url.endsWith("/SHA256SUMS")).length, 1);
 });
 
 test("fork reverse dependencies preserve all 19 required fork lanes without any official npm or CLI lookup", async (t) => {

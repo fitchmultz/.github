@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { codingAgent, writeJson } from "../scripts/common.mjs";
+import { officialHost } from "./fixtures/official-host.mjs";
 
 let invocation = 0;
 const repository = "fitchmultz/pi-oracle";
@@ -68,13 +69,13 @@ async function invoke(t, fixture, command, { data = metadata(), pulls, commitRec
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   const requests = [];
   const errors = [];
+  const official = officialHost();
   const fetch = t.mock.method(globalThis, "fetch", async (url) => {
     requests.push(String(url));
     if (String(url) === `https://registry.npmjs.org/${encodeURIComponent(name)}`) return Response.json(typeof data === "function" ? data() : data, { status: typeof status === "function" ? status() : status });
     if (String(url) === `https://registry.npmjs.org/${encodeURIComponent(name)}/${fixture.version}`) return Response.json(typeof published === "function" ? published() : published, { status: typeof publishedStatus === "function" ? publishedStatus() : publishedStatus });
-    if (String(url) === `https://registry.npmjs.org/${encodeURIComponent(codingAgent)}/latest`) {
-      return Response.json({ name: codingAgent, version: "9.8.7", dist: { integrity: "sha512-host-fixture", tarball: "https://registry.npmjs.org/host-fixture.tgz" } });
-    }
+    const response = official(String(url));
+    if (response) return response;
     if (String(url) === "https://api.github.com/repos/fitchmultz/pi/commits/main") return Response.json({ sha: forkRef });
     if (String(url) === `https://api.github.com/repos/${repository}/releases/tags/v${data?.["dist-tags"]?.latest}`) {
       return draft?.draft === false ? Response.json(draft) : Response.json({ message: "Not Found" }, { status: 404 });
