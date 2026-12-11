@@ -64,7 +64,7 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
       label: "typebox in dependencies (pi-session-finder regression)",
       manifest: {
         name: "bad-deps-fixture",
-        dependencies: { typebox: "^1.1.9", "@earendil-works/pi-schema": "^1.9.1" },
+        dependencies: { typebox: "^1.1.9", "@earendil-works/pi-schema": "^1.0.0" },
         peerDependencies: { [codingAgent]: "*" },
       },
       pattern: /Host-provided Pi packages must not appear in .* dependencies \(typebox\)/,
@@ -81,10 +81,10 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
       label: "versioned @earendil-works/pi-* in peerDependencies (pi-agent-browser-native / pi-mcp-adapter regression)",
       manifest: {
         name: "bad-peers-fixture",
-        devDependencies: { [codingAgent]: "1.9.1", "@earendil-works/pi-tui": "1.9.1", typebox: "1.1.9" },
-        peerDependencies: { [codingAgent]: ">=1.9.1", "@earendil-works/pi-tui": "^1.9.1", typebox: "*" },
+        devDependencies: { [codingAgent]: "1.0.0", "@earendil-works/pi-tui": "1.0.0", typebox: "1.1.9" },
+        peerDependencies: { [codingAgent]: ">=1.0.0", "@earendil-works/pi-tui": "^1.0.0", typebox: "*" },
       },
-      pattern: /Host-provided Pi packages in .* peerDependencies must use "\*" \(@earendil-works\/pi-coding-agent: ">=1\.9\.1", @earendil-works\/pi-tui: "\^1\.9\.1"\)/,
+      pattern: /Host-provided Pi packages in .* peerDependencies must use "\*" \(@earendil-works\/pi-coding-agent: ">=1\.0\.0", @earendil-works\/pi-tui: "\^1\.0\.0"\)/,
     },
   ];
   for (const { label, manifest, pattern } of cases) {
@@ -102,8 +102,8 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
   t.after(() => rmSync(validRoot, { recursive: true, force: true }));
   writeJson(join(validRoot, "package.json"), {
     name: "valid-extension-fixture",
-    dependencies: { "@earendil-works/pi-schema": "^1.9.1", "@earendil-works/pi-codemode": "^1.9.1" },
-    devDependencies: { [codingAgent]: "1.9.1", "@earendil-works/pi-tui": "1.9.1", typebox: "1.1.9" },
+    dependencies: { "@earendil-works/pi-schema": "^1.0.0", "@earendil-works/pi-codemode": "^1.0.0" },
+    devDependencies: { [codingAgent]: "1.0.0", "@earendil-works/pi-tui": "1.0.0", typebox: "1.1.9" },
     peerDependencies: { [codingAgent]: "*", "@earendil-works/pi-tui": "*", typebox: "*" },
   });
   checkResources(validRoot);
