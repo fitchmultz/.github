@@ -89,7 +89,7 @@ test("default and explicit both preserve all 13 repositories and required Node/p
   for (const run of [result, explicit]) assert.equal(run.requests.filter((url) => url === mainUrl).length, 1);
   assert.equal(result.outputs.forkRef, mainSha);
   assert.equal(result.outputs.needsFork, "true");
-  assert.equal(result.lanes.length, 40);
+  assert.equal(result.lanes.length, 38);
   assert.deepEqual([...new Set(result.lanes.map((lane) => lane.repo))], fleet.map((entry) => entry.repo));
   for (const entry of fleet) {
     const lanes = result.lanes.filter((lane) => lane.repo === entry.repo);
@@ -100,8 +100,6 @@ test("default and explicit both preserve all 13 repositories and required Node/p
   const fork = result.lanes.filter((lane) => lane.host === "fork");
   assert.deepEqual(platformLabels(official, "pi-fitch-kit"), ["ubuntu-latest/24"]);
   assert.deepEqual(platformLabels(fork, "pi-fitch-kit"), ["ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(official, "pi-pstack"), ["ubuntu-latest/24"]);
-  assert.deepEqual(platformLabels(fork, "pi-pstack"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-mcp-adapter"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-codex-goal"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-cursor-sdk"), ["ubuntu-latest/26"]);
@@ -116,7 +114,7 @@ test("default and explicit both preserve all 13 repositories and required Node/p
   assert.equal(result.requests.filter((url) => url.startsWith("https://registry.npmjs.org/")).length, 2, "Cohort preflight is cached across the fleet");
 });
 
-test("fork reverse dependencies preserve all 20 required fork lanes without any official npm or CLI lookup", async (t) => {
+test("fork reverse dependencies preserve all 19 required fork lanes without any official npm or CLI lookup", async (t) => {
   const both = await resolveFixture(t);
   const fork = await resolveFixture(t, { HOST: "fork", FORK_REF: forkSha, SOURCE_REF: "compatibility/pi-releases", OFFICIAL_VERSION: "latest" }, { official: false });
   passed(both);
@@ -124,13 +122,12 @@ test("fork reverse dependencies preserve all 20 required fork lanes without any 
   assert.deepEqual(fork.lanes, both.lanes.filter((lane) => lane.host === "fork"));
   assert.equal(fork.outputs.forkRef, forkSha);
   assert.equal(fork.outputs.needsFork, "true");
-  assert.equal(fork.lanes.length, 20);
-  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 13);
+  assert.equal(fork.lanes.length, 19);
+  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 12);
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-posthorse"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-agent-skills"));
-  assert.ok(fork.lanes.some((lane) => lane.repo === "pi-pstack"));
   assert.ok(fork.lanes.every((lane) => lane.host === "fork" && lane.label === "fork" && lane.version === ""));
-  assert.equal(fork.requests.length, 13);
+  assert.equal(fork.requests.length, 12);
   assert.ok(fork.requests.every((url) => url.startsWith("https://api.github.com/") && url.endsWith("/commits/compatibility%2Fpi-releases") && !url.includes("/pi-evidence/")));
 });
 
@@ -148,8 +145,8 @@ test("an individual PR qualifies latest rather than selecting its stale locked d
 test("resolved identities stay frozen across later jobs instead of resolving a newer host mid-run", async (t) => {
   const result = await resolveFixture(t, { OFFICIAL_VERSION: "9.8.6", FORK_REF: forkSha, SOURCE_REF: "main" });
   passed(result);
-  assert.equal(result.lanes.length, 40);
-  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 13);
+  assert.equal(result.lanes.length, 38);
+  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 12);
   assert.ok(result.lanes.filter((lane) => lane.host === "official").every((lane) => lane.version === "9.8.6"));
   assert.equal(result.outputs.forkRef, forkSha);
   assert.equal(result.requests.filter((url) => url.endsWith("/latest") || url === mainUrl).length, 0);
@@ -167,7 +164,7 @@ test("an individual fork selection resolves maintained main without official loo
 test("retired packages are no longer in the fleet and fork selection never emits host-free lanes", async (t) => {
   const retired = ["pi-evidence", "pi-local-agents-only", "pi-edit-session-in-place",
     "pi-verbosity-control", "pi-workflows", "pi-zai-agents", "pi-tool-duration", "ponytail", "pi-todo-list",
-    "pi-stash", "pi-copy-message", "pi-ctx-info", "pi-emphasis", "pi-ask-question", "pi-calculator", "pi-change-working-dir"];
+    "pi-stash", "pi-copy-message", "pi-ctx-info", "pi-emphasis", "pi-ask-question", "pi-calculator", "pi-change-working-dir", "pi-pstack"];
   for (const repo of retired) {
     for (const HOST of ["both", "fork"]) {
       const missing = await resolveFixture(t, { REPOSITORY: `fitchmultz/${repo}`, HOST }, { official: false });

@@ -10,6 +10,5 @@
   { "repo": "pi-cursor-sdk", "kind": "extension", "npmPackage": "pi-cursor-sdk", "npmRelease": "automatic", "releaseQualification": true, "versionQualification": true },
   { "repo": "macuse", "kind": "extension", "os": "macos-latest", "nodes": ["24", "26"] },
   { "repo": "pi-agent-skills", "kind": "assets" },
-  { "repo": "pi-zai-mcp", "kind": "extension", "npmPackage": "pi-zai-mcp", "npmRelease": "automatic", "releaseQualification": true },
-  { "repo": "pi-pstack", "kind": "extension" }
+  { "repo": "pi-zai-mcp", "kind": "extension", "npmPackage": "pi-zai-mcp", "npmRelease": "automatic", "releaseQualification": true }
 ]
