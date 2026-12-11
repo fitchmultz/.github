@@ -50,5 +50,5 @@ Do not add a scheduled `.github/dependabot.yml` version updater — routine depe
 
 ## Rollout and administration
 
-- **Candidate fork qualification:** Dispatch `Automation CI` with `fork-ref` set to a full commit SHA and `source-ref: main` (or a temporary coordinated branch via `PI_COMPATIBILITY_SOURCE_REF`, cleared after merge) to qualify all 13 fleet repositories across 40 Linux/macOS lanes without activating code or updating canary issues.
+- **Candidate fork qualification:** Dispatch `Automation CI` with `fork-ref` set to a full commit SHA and `source-ref: main` (or a temporary coordinated branch via `PI_COMPATIBILITY_SOURCE_REF`, cleared after merge) to qualify every active repository in `fleet.json` across its Linux/macOS lanes without activating code or updating canary issues.
 - **Canary toggle:** Set `PI_COMPATIBILITY_ENABLED=true` in `fitchmultz/.github` Actions variables to enable scheduled and manual `Pi release canary` runs.
