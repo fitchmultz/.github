@@ -63,21 +63,19 @@ async function maintainedForkMain() {
  * @param {{ host?: string | undefined, officialVersion?: string | undefined, forkRef?: string | undefined }} [targets]
  * @returns {Promise<{ officialVersion: string, forkRef: string }>}
  */
-export async function resolveHostTargets({
-  host = "both",
-  officialVersion = "latest",
-  forkRef,
-} = {}) {
+export async function resolveHostTargets({ host = "both", officialVersion, forkRef } = {}) {
   assert.ok(["both", "fork"].includes(host), "Host must be both or fork");
   const ref =
     forkRef !== undefined && forkRef !== ""
       ? readMatch(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA")
       : await maintainedForkMain();
-  const official = officialVersion === "" ? "latest" : officialVersion;
-  return {
-    officialVersion: host === "both" ? (await officialRelease(official)).version : "",
-    forkRef: ref,
-  };
+  if (host === "fork") {
+    return { officialVersion: "", forkRef: ref };
+  }
+  // npm can publish before the matching GitHub installer. Fail before scheduling any lanes.
+  const release = await officialRelease(officialVersion === "" ? "latest" : officialVersion);
+  await officialInstaller(release);
+  return { officialVersion: release.version, forkRef: ref };
 }
 
 /**
