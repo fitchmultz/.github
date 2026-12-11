@@ -16,11 +16,11 @@
     "qualify": "node scripts/qualify.mjs"
   },
   "devDependencies": {
-    "@types/node": "24.19.4",
+    "@types/node": "24.19.5",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
-    "renovate": "45.19.0",
-    "tsrs": "7.1.0-rc.2",
+    "renovate": "45.28.5",
+    "tsrs": "7.1.0-rc.3",
     "typescript": "7.0.2"
   },
   "overrides": {
