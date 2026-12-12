@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { failureReports, matchIssues, reportKey, requiredLaneCount, retiredIssues } from "../scripts/report-canary.mjs";
+import { failureReports, matchIssues, reportKey, retiredIssues } from "../scripts/report-canary.mjs";
 
 const pass = { repo: "pi-fitch-kit", flavor: "official", lane: "official", host: { version: "0.86.1", provenance: { version: "0.86.1" } },
   platform: "linux", node: "v24.21.0", source: "a".repeat(40), result: "passed" };
@@ -28,14 +28,29 @@ test("one repository report keeps every host, Node and platform result together"
   assert.equal(failureReports([{ ...pass, host: { version: "0.87.0", provenance: { version: "0.87.0" } }, result: "failed" }], `${run}4`, inventory)[0].key, reports[0].key);
 });
 
-test("only complete required evidence can close a report", () => {
-  assert.equal(requiredLaneCount(inventory[0]), 2);
-  assert.equal(requiredLaneCount({ repo: "cli", kind: "cli", nodes: ["24", "26"] }), 2);
+test("only evidence for every required host, platform and Node major can close a report", () => {
+  const complete = (results) => failureReports(results, run, inventory)[0].complete;
+  assert.equal(complete([pass, fork]), true);
   const [partial] = failureReports([pass], run, inventory);
   assert.equal(partial.failed, false);
   assert.equal(partial.complete, false);
+  assert.equal(complete([pass, { ...pass, node: "v24.22.0" }]), false);
+  assert.equal(complete([pass, { ...fork, platform: "darwin" }]), false);
+  assert.equal(complete([pass, { ...fork, node: "v26.13.1" }]), false);
   const [unknown] = failureReports([{ ...pass, repo: "retired" }], run, inventory);
   assert.equal(unknown.complete, false);
+});
+
+test("standalone CLI reports match host-free lanes on each required Node major", () => {
+  const cli = { ...pass, repo: "cli", flavor: "none", lane: "cli", host: undefined, platform: "darwin" };
+  const entries = [{ repo: "cli", kind: "cli", os: "macos-latest", nodes: ["24", "26"] }];
+  assert.equal(failureReports([cli], run, entries)[0].complete, false);
+  assert.equal(failureReports([cli, { ...cli, node: "v26.13.1" }], run, entries)[0].complete, true);
+});
+
+test("published npm failures replay the published consumer check", () => {
+  const [report] = failureReports([{ ...pass, repo: "pi-oracle", result: "failed", phase: "published-npm" }], run);
+  assert.match(report.body, /^node scripts\/qualify\.mjs .* --published\b/m);
 });
 
 test("retirement requires an open automation marker for a repository absent from the fleet", () => {
