@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { fleetLanes, readJson } from "./common.mjs";
+import { fleetLanes, readJson, runnerPlatform } from "./common.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
 const fleet = readJson(new URL("../fleet.json", import.meta.url));
@@ -10,11 +10,6 @@ export const reportKey = (repo) => `<!-- pi-compatibility:${repo} -->`;
 // Earlier reports opened one issue per repository, host flavor and exact host identity.
 const legacyKeyPrefix = (repo) => `<!-- pi-compatibility:${repo}:`;
 const identity = (result) => result.host?.provenance.ref ?? result.host?.version ?? result.target ?? "unresolved";
-
-// Required lanes a complete canary run produces for one fleet entry.
-export function requiredLaneCount(entry) {
-  return fleetLanes(entry, "both").length;
-}
 
 // One report per repository: the latest run's lanes across both hosts. Only required lanes keep it failing,
 // and only complete required evidence may close it (a failed runner can omit an artifact).
@@ -27,7 +22,8 @@ export function failureReports(qualifications, runUrl, inventory = fleet) {
     results.sort((a, b) => `${a.flavor}/${a.platform}/${a.node}`.localeCompare(`${b.flavor}/${b.platform}/${b.node}`));
     const failures = results.filter((result) => result.result !== "passed");
     const entry = inventory.find((item) => item.repo === repo);
-    const complete = Boolean(entry) && results.length >= requiredLaneCount(entry);
+    const complete = Boolean(entry) && fleetLanes(entry).every(({ host, os, node }) =>
+      results.some((result) => result.flavor === host && result.platform === runnerPlatform(os) && result.node?.startsWith(`v${node}.`)));
     const hosts = [...new Set(results.map((result) => `${result.flavor} ${identity(result)}`))];
     const body = [reportKey(repo), `Latest qualification: ${runUrl}`, "",
       `Repository: fitchmultz/${repo}. Hosts: ${hosts.join(", ")}.`, "",
@@ -36,8 +32,8 @@ export function failureReports(qualifications, runUrl, inventory = fleet) {
         "```text", String(result.error ?? "See the failing job log").slice(0, 5000), "```", ""]),
       "Reproduce by checking out the recorded source commit and this run's automation revision, then running:", "",
       "```sh", ...[...new Set((failures.length ? failures : results).map((result) =>
-        `node scripts/qualify.mjs --repo ${repo} --source /path/to/checkout --host ${result.flavor} --target ${result.flavor === "fork" ? "/path/to/downloaded/fork-host-artifact" : identity(result)} --output /tmp/pi-qualification`))], "```", "",
-      "This single issue tracks the repository across official and fork hosts; each canary run updates it and closes it once every required lane passes. Supported and tested platforms are Apple Silicon macOS and Linux. The run's qualification artifacts include the selected SDK/CLI paths and hashes, host provenance, packed npm artifact, and native probe output. Published-package failures are checked by adding --published. Repair through the repository's normal PR and compatibility checks; this canary never creates a repair PR or promotes a release.",
+        `node scripts/qualify.mjs --repo ${repo} --source /path/to/checkout --host ${result.flavor} --target ${result.flavor === "fork" ? "/path/to/downloaded/fork-host-artifact" : identity(result)} --output /tmp/pi-qualification --published`))], "```", "",
+      "This single issue tracks the repository across official and fork hosts; each canary run updates it and closes it once every required lane passes. Supported and tested platforms are Apple Silicon macOS and Linux. The run's qualification artifacts include the selected SDK/CLI paths and hashes, host provenance, packed npm artifact, and native probe output. Repair through the repository's normal PR and compatibility checks; this canary never creates a repair PR or promotes a release.",
     ].join("\n");
     return { key: reportKey(repo), repo, failed: failures.length > 0, complete, title: `Pi compatibility: ${repo}`, body };
   });
