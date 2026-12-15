@@ -1,5 +1,36 @@
 # Shared Pi automation
 
-Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B record in [`docs/code-quality.md`](docs/code-quality.md)). Run `npm test`, `npm run check:quality`, and `npm run check:renovate` before finishing. `scripts/check-quality.mjs` enforces strict TypeScript, type-aware Oxlint (with zero disable or `@ts-*` suppression comments), and Oxfmt across the host-selection and quality-tooling scope.
+## Overview
+
+This repository owns reusable GitHub Actions for official Pi and Fitch Pi, daily compatibility reports, npm releases and the Renovate preset. `fitchmultz-pi-automation` is private tooling, not an installable Pi extension. Use Node `^24.24.0` or `^26.15.0`.
 
 CI qualification runs on Apple Silicon macOS and Linux only (never add Windows or Intel macOS CI lanes). Public cross-platform Pi extensions include best-effort Windows (`win32`) support without CI or VM testing; private packages do not target Windows.
+
+## Architecture and code map
+
+Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm ownership and release requirements. Workflow names below are relative to `.github/workflows/`.
+
+1. `resolve-hosts.yml` → `scripts/resolve-hosts.mjs` and `scripts/hosts.mjs` freeze official and fork versions. See `test/hosts.test.mjs`.
+2. `pi-compatibility.yml` → `scripts/resolve-matrix.mjs`, `scripts/pack-fork.mjs` and `scripts/qualify.mjs` select jobs, prepare Pi and run package checks and consumer installs. See `test/resolve-matrix.test.mjs`, `test/pack-fork.test.mjs` and `test/qualify-cli.test.mjs`.
+3. `pi-canary.yml` reuses compatibility checks and passes results to `scripts/report-canary.mjs`. See `test/reports.test.mjs`.
+4. `npm-release-bump.yml` → `scripts/npm-version.mjs` for version reconciliation. `npm-release.yml`, `npm-release-plan.yml`, `npm-release-prepare.yml` and `npm-release-qualified.yml` coordinate `scripts/npm-release.mjs` and `.github/actions/npm-publish/action.yml`. See `test/npm-version*.test.mjs` and `test/npm-release.test.mjs`.
+5. `ci.yml` → `scripts/ci.mjs` determines which repositories to recheck for changes here. See `test/ci.test.mjs`.
+
+## Documentation map
+
+- Human: [README](README.md) for the workflow overview; [integration](docs/integration.md) for downstream setup and Dependabot.
+- Agent (contributor/explorer): [qualification](docs/qualification.md) for hosts, jobs and canary evidence; [npm releases](docs/npm-releases.md) for publishing and recovery.
+- Agent (contributor/explorer): [development](docs/development.md) for local reproduction and CI scope; [quality record](docs/code-quality.md) for the strict tooling scope.
+
+## Invariants and gotchas
+
+- Change shared behavior here. Caller workflows, package manifests, lockfiles, `check:compat`, live release checks and repository settings belong downstream. `pi-extensions.json` disables Renovate; it doesn't enable Dependabot.
+- Reuse resolved host identities across jobs. Missing evidence cannot count as a pass. Only default-branch canary runs may retire removed repositories' trackers. Keep publication limited to configured packages and never overwrite published bytes.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B record in [`docs/code-quality.md`](docs/code-quality.md)). `scripts/check-quality.mjs` enforces strict TypeScript, type-aware Oxlint (with zero disable or `@ts-*` suppression comments), and Oxfmt across the host-selection and quality-tooling scope.
+- `scripts/check-quality.mjs` includes `AGENTS.md`, `docs/code-quality.md` and `docs/development.md` in Oxfmt. `scripts/ci.mjs` skips fleet checks for documentation-only edits.
+
+## Verification
+
+- Docs: `npx --no-install oxfmt --check AGENTS.md docs/code-quality.md docs/development.md`. No live package or release runs.
+- Full local checks: run `npm test`, `npm run check:quality` and `npm run check:renovate` before finishing. Run `actionlint` for workflow changes.
+- Native CLI changes: `PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native`. See the development guide for isolated package checks.
