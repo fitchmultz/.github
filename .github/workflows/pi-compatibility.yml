@@ -74,7 +74,7 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ inputs.automation-ref || job.workflow_sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           check-latest: true
@@ -123,7 +123,7 @@ jobs:
           ref: ${{ matrix.ref }}
           path: extension
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           check-latest: true
@@ -217,7 +217,7 @@ jobs:
         run: |
           jq -n '{repo:env.REPO, source:env.SOURCE, lane:"static", phase:"static",
             result:(if env.RESULT == "success" then "passed" else "failed" end)}' > qualification.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && inputs.check-published }}
         with:
           name: qualification-${{ matrix.repo }}-static
@@ -250,7 +250,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.fork-ref }}
           path: fork
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: node
         with:
           node-version: '24'
@@ -262,7 +262,7 @@ jobs:
           PM="$(node -p 'require("./automation/package.json").packageManager')"
           # Install with the target npm itself: an older npm cannot replace itself across majors in place.
           npm exec --yes --package="$PM" -- npm install --global "$PM"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.fork-source-artifact != ''
         with:
           name: ${{ inputs.fork-source-artifact }}
@@ -293,7 +293,7 @@ jobs:
           npm run build:offline
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$FORK_REF"
           git diff --exit-code
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fork-host-${{ needs.resolve.outputs.fork-ref }}
           path: ${{ runner.temp }}/fork-package
@@ -321,7 +321,7 @@ jobs:
     steps:
       - *checkout-automation
       - *checkout-extension
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           check-latest: true
@@ -335,7 +335,7 @@ jobs:
           PM="$(node -p 'require("./automation/package.json").packageManager')"
           # Install with the target npm itself: an older npm cannot replace itself across majors in place.
           npm exec --yes --package="$PM" -- npm install --global "$PM"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.host == 'fork'
         with:
           name: ${{ inputs.fork-artifact || format('fork-host-{0}', needs.resolve.outputs.fork-ref) }}
@@ -391,7 +391,7 @@ jobs:
           node automation/scripts/qualify.mjs --repo "$REPO" --source "$GITHUB_WORKSPACE/extension" \
             --host "$HOST" --target "$target" --output "$GITHUB_WORKSPACE/evidence" "${extra[@]}" \
             2>&1 | tee "$GITHUB_WORKSPACE/evidence/qualification.log"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: qualification-${{ matrix.repo }}-${{ matrix.label }}-${{ matrix.os }}-${{ matrix.node }}
@@ -447,7 +447,7 @@ jobs:
           jq '{testedSha:.include[0].ref, testedTree:env.TESTED_TREE, prHead:env.PR_HEAD, prBase:env.PR_BASE,
             officialVersion:env.OFFICIAL_VERSION, forkRef:env.FORK_REF, automationRef:env.AUTOMATION_REF,
             lanes:[.include[] | {os,host,node}], extra:{}}' <<< "$MATRIX" > qualification-receipt.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.receipt.outcome == 'success' }}
         with:
           name: qualification-receipt
