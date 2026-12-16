@@ -30,7 +30,7 @@ test("the real release verifier reads a retained candidate from a native absolut
       cohort, companions: { typebox: "1.0.0" }, provenance };
   };
   const candidate = { repository: "fitchmultz/pi-oracle", source, releaseSource: source,
-    name: manifest.name, version: manifest.version, approval: false, filename: "candidate.tgz", sha256, integrity,
+    name: manifest.name, version: manifest.version, filename: "candidate.tgz", sha256, integrity,
     notes: "Native release verifier test.", hosts: {
       official: host("official", { version: "1.4.0", cohort }),
       fork: host("fork", { ref: forkRef }),

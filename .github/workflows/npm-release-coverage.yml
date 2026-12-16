@@ -1,0 +1,86 @@
+name: npm release coverage
+
+on:
+  workflow_call:
+    inputs:
+      automation-ref:
+        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
+        required: false
+        default: ''
+        type: string
+      source-ref:
+        description: Exact caller commit to prepare
+        required: true
+        type: string
+      release-source:
+        description: Original main commit covered by this version
+        required: true
+        type: string
+      official-version:
+        description: Official version resolved by the caller's planner
+        required: true
+        type: string
+      fork-ref:
+        description: Maintained fork SHA resolved by the caller's planner
+        required: true
+        type: string
+      workflow-path:
+        type: string
+        default: '.github/workflows/pi-compatibility.yml'
+      required-lanes:
+        type: string
+        default: ''
+      receipt-name:
+        type: string
+        default: qualification-receipt
+      extra-json:
+        type: string
+        default: '{}'
+    outputs:
+      covered:
+        value: ${{ jobs.coverage.outputs.covered }}
+      reason:
+        value: ${{ jobs.coverage.outputs.reason }}
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    outputs:
+      covered: ${{ steps.evidence.outputs.covered }}
+      reason: ${{ steps.evidence.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.automation-ref || job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-ref }}
+          path: extension
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          check-latest: true
+          package-manager-cache: false
+      - id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ inputs.source-ref }}
+          RELEASE_SOURCE: ${{ inputs.release-source }}
+          OFFICIAL_VERSION: ${{ inputs.official-version }}
+          FORK_REF: ${{ inputs.fork-ref }}
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+          WORKFLOW_PATH: ${{ inputs.workflow-path }}
+          REQUIRED_LANES: ${{ inputs.required-lanes }}
+          RECEIPT_NAME: ${{ inputs.receipt-name }}
+          EXTRA_JSON: ${{ inputs.extra-json }}
+        run: node automation/scripts/release-coverage.mjs

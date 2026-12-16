@@ -10,8 +10,10 @@ const api = fileURLToPath(new URL("./npm-version-api.mjs", import.meta.url));
 const repository = "fitchmultz/pi-oracle";
 const marker = (sha) => `<!-- pi-npm-source: ${sha} -->`;
 
+const gitConfig = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
 function command(executable, args, cwd, options = {}) {
-  const result = spawnSync(executable, args, { cwd, encoding: "utf8", ...options });
+  const result = spawnSync(executable, args, { cwd, encoding: "utf8", env: { ...process.env, ...gitConfig }, ...options });
   assert.equal(result.status, 0, `${executable} ${args.join(" ")}: ${result.stderr}`);
   return result.stdout.trim();
 }
@@ -116,8 +118,7 @@ writeFileSync(receipt, JSON.stringify({ status: "passed" }));
   const env = {
     ...process.env,
     NODE_OPTIONS: `--import=${api}`,
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_NOSYSTEM: "1",
+    ...gitConfig,
     GITHUB_ACTIONS: "true",
     GITHUB_REF: "refs/heads/main",
     GITHUB_REPOSITORY: repo,

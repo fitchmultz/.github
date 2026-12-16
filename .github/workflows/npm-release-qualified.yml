@@ -1,4 +1,7 @@
 name: Qualified npm release
+# The downstream publish job calling this workflow must use !cancelled() and
+# explicitly require successful plan and qualification jobs when checks can skip.
+# Otherwise a skipped checks ancestor also skips publication (see docs/npm-releases.md).
 
 on:
   workflow_call:
@@ -13,8 +16,8 @@ on:
         required: true
         type: string
       release-source:
-        description: Original main commit covered by this version; defaults to source-ref
-        required: false
+        description: Original main commit covered by this version
+        required: true
         type: string
       official-version:
         description: Official version resolved and qualified in the caller
@@ -64,7 +67,7 @@ jobs:
       - uses: ./automation/.github/actions/npm-publish
         with:
           source-ref: ${{ inputs.source-ref }}
-          release-source: ${{ inputs.release-source || inputs.source-ref }}
+          release-source: ${{ inputs.release-source }}
           official-version: ${{ inputs.official-version }}
           fork-ref: ${{ inputs.fork-ref }}
           qualified: 'true'

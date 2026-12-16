@@ -27,7 +27,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
  */
 
 /**
- * @typedef {{ os: string, node: string, host: "official" | "fork" | "none", label: "official" | "fork" | "cli" }} FleetLane
+ * @typedef {{ os: string, node: string, host: "official" | "fork", label: "official" | "fork" }} FleetLane
  */
 
 /** @typedef {Omit<SpawnSyncOptions, "encoding"> & { quiet?: boolean }} RunOptions */
@@ -89,16 +89,6 @@ function diagonalLanes(os, hostMode) {
  */
 export function fleetLanes(entry, hostMode = "both") {
   const primaryOs = entry.os ?? "ubuntu-latest";
-  if (entry.kind === "cli") {
-    return hostMode === "fork"
-      ? []
-      : (entry.nodes ?? [defaultForkNode]).map((node) => ({
-          os: primaryOs,
-          node,
-          host: "none",
-          label: "cli",
-        }));
-  }
   const primary =
     entry.nodes === undefined
       ? diagonalLanes(primaryOs, hostMode)
@@ -138,7 +128,7 @@ export const awaitsFirstPublication = (entry, name = entry?.npmPackage) =>
   entry?.npmPackage !== undefined &&
   name === entry.npmPackage &&
   name === `@fitchmultz/${entry.repo}` &&
-  (entry.npmRelease === "automatic" || entry.npmRelease === "approval");
+  entry.npmRelease === "automatic";
 /**
  * @param {string} file
  * @returns {unknown}

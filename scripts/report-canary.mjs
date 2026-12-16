@@ -7,32 +7,32 @@ import { releaseFetch } from "./release-fetch.mjs";
 
 const fleet = readJson(new URL("../fleet.json", import.meta.url));
 export const reportKey = (repo) => `<!-- pi-compatibility:${repo} -->`;
-// Earlier reports opened one issue per repository, host flavor and exact host identity.
-const legacyKeyPrefix = (repo) => `<!-- pi-compatibility:${repo}:`;
 const identity = (result) => result.host?.provenance.ref ?? result.host?.version ?? result.target ?? "unresolved";
 
 // One report per repository: the latest run's lanes across both hosts. Only required lanes keep it failing,
 // and only complete required evidence may close it (a failed runner can omit an artifact).
 export function failureReports(qualifications, runUrl, inventory = fleet) {
-  const groups = Map.groupBy(
-    qualifications.filter((result) => result.lane !== "baseline"),
-    (result) => result.repo,
-  );
+  const groups = Map.groupBy(qualifications, (result) => result.repo);
   return [...groups].map(([repo, results]) => {
     results.sort((a, b) => `${a.flavor}/${a.platform}/${a.node}`.localeCompare(`${b.flavor}/${b.platform}/${b.node}`));
     const failures = results.filter((result) => result.result !== "passed");
     const entry = inventory.find((item) => item.repo === repo);
-    const complete = Boolean(entry) && fleetLanes(entry).every(({ host, os, node }) =>
+    const staticComplete = results.every((lane) => !lane.runtimeOnly ||
+      results.some((result) => result.lane === "static" && result.source === lane.source));
+    const complete = Boolean(entry) && staticComplete && fleetLanes(entry).every(({ host, os, node }) =>
       results.some((result) => result.flavor === host && result.platform === runnerPlatform(os) && result.node?.startsWith(`v${node}.`)));
-    const hosts = [...new Set(results.map((result) => `${result.flavor} ${identity(result)}`))];
+    const hosts = [...new Set(results.filter((result) => result.flavor).map((result) => `${result.flavor} ${identity(result)}`))];
+    const label = (result) => result.lane === "static" ? "static" :
+      `${result.flavor} ${identity(result)} / ${result.platform} / ${result.node}`;
     const body = [reportKey(repo), `Latest qualification: ${runUrl}`, "",
-      `Repository: fitchmultz/${repo}. Hosts: ${hosts.join(", ")}.`, "",
-      ...results.map((result) => `- ${result.flavor} ${identity(result)} / ${result.platform} / ${result.node}: **${result.result}**${result.phase ? ` (${result.phase})` : ""}; source \`${result.source}\`.`), "",
-      ...failures.flatMap((result) => [`${result.flavor} ${identity(result)} / ${result.platform} / ${result.node}:`,
+      `Repository: fitchmultz/${repo}. Hosts: ${hosts.join(", ") || "not yet available"}.`, "",
+      ...results.map((result) => `- ${label(result)}: **${result.result}**${result.phase ? ` (${result.phase})` : ""}; source \`${result.source}\`.`), "",
+      ...failures.flatMap((result) => [`${label(result)}:`,
         "```text", String(result.error ?? "See the failing job log").slice(0, 5000), "```", ""]),
       "Reproduce by checking out the recorded source commit and this run's automation revision, then running:", "",
-      "```sh", ...[...new Set((failures.length ? failures : results).map((result) =>
-        `node scripts/qualify.mjs --repo ${repo} --source /path/to/checkout --host ${result.flavor} --target ${result.flavor === "fork" ? "/path/to/downloaded/fork-host-artifact" : identity(result)} --output /tmp/pi-qualification --published`))], "```", "",
+      "```sh", ...[...new Set((failures.length ? failures : results).map((result) => result.lane === "static"
+        ? "npm ci --ignore-scripts && npm run check:static"
+        : `node scripts/qualify.mjs --repo ${repo} --source /path/to/checkout --host ${result.flavor} --target ${result.flavor === "fork" ? "/path/to/downloaded/fork-host-artifact" : identity(result)} --output /tmp/pi-qualification --published${result.runtimeOnly ? " --runtime-only" : ""}`))], "```", "",
       "This single issue tracks the repository across official and fork hosts; each canary run updates it and closes it once every required lane passes. Supported and tested platforms are Apple Silicon macOS and Linux. The run's qualification artifacts include the selected SDK/CLI paths and hashes, host provenance, packed npm artifact, and native probe output. Repair through the repository's normal PR and compatibility checks; this canary never creates a repair PR or promotes a release.",
     ].join("\n");
     return { key: reportKey(repo), repo, failed: failures.length > 0, complete, title: `Pi compatibility: ${repo}`, body };
@@ -41,10 +41,9 @@ export function failureReports(qualifications, runUrl, inventory = fleet) {
 
 // Choose the issue that carries a repository's report and every older duplicate that it supersedes.
 export function matchIssues(issues, report) {
-  const related = issues.filter((issue) => issue.body?.includes(report.key) || (report.repo && issue.body?.includes(legacyKeyPrefix(report.repo))))
+  const related = issues.filter((issue) => issue.body?.includes(report.key))
     .sort((a, b) => Date.parse(b.updated_at ?? 0) - Date.parse(a.updated_at ?? 0));
-  const current = related.filter((issue) => issue.body?.includes(report.key));
-  const canonical = current.find((issue) => issue.state === "open") ?? related.find((issue) => issue.state === "open") ?? current[0];
+  const canonical = related.find((issue) => issue.state === "open") ?? related[0];
   return { canonical, duplicates: related.filter((issue) => issue !== canonical && issue.state === "open") };
 }
 
@@ -54,7 +53,7 @@ export function retiredIssues(issues, inventory = fleet) {
   const active = new Set(inventory.map((entry) => entry.repo));
   return issues.flatMap((issue) => {
     if (issue.state !== "open" || issue.pull_request) return [];
-    const repo = issue.body?.match(/^<!-- pi-compatibility:([A-Za-z0-9_.-]+)(?::[^>\r\n]+)? -->$/m)?.[1];
+    const repo = issue.body?.match(/^<!-- pi-compatibility:([A-Za-z0-9_.-]+) -->$/m)?.[1];
     return repo && repo !== "infrastructure" && !active.has(repo) ? [{ repo, issue }] : [];
   });
 }
@@ -99,7 +98,6 @@ async function main() {
         await github("issues", "POST", { title: report.title, body: report.body });
       }
     }
-    // Incomplete evidence never closes the tracking issue, but older per-host duplicates are always folded into it.
     for (const duplicate of duplicates) {
       await github(`issues/${duplicate.number}/comments`, "POST", { body: `Superseded by ${canonical ? `#${canonical.number}` : "the repository's single compatibility issue"}, which now tracks ${report.repo ?? "this report"} across all hosts. Latest run: ${runUrl}` });
       await github(`issues/${duplicate.number}`, "PATCH", { state: "closed", state_reason: "not_planned" });

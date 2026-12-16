@@ -41,11 +41,17 @@ test("only evidence for every required host, platform and Node major can close a
   assert.equal(unknown.complete, false);
 });
 
-test("standalone CLI reports match host-free lanes on each required Node major", () => {
-  const cli = { ...pass, repo: "cli", flavor: "none", lane: "cli", host: undefined, platform: "darwin" };
-  const entries = [{ repo: "cli", kind: "cli", os: "macos-latest", nodes: ["24", "26"] }];
-  assert.equal(failureReports([cli], run, entries)[0].complete, false);
-  assert.equal(failureReports([cli, { ...cli, node: "v26.13.1" }], run, entries)[0].complete, true);
+test("split contracts need static evidence from the tested source before closing", () => {
+  const runtime = [pass, fork].map((result) => ({ ...result, runtimeOnly: true }));
+  const evidence = { repo: pass.repo, lane: "static", source: pass.source, result: "passed" };
+  const report = (...extra) => failureReports([...runtime, ...extra], run, inventory)[0];
+  assert.equal(report().complete, false);
+  assert.equal(report({ ...evidence, source: "another" }).complete, false);
+  assert.equal(report(evidence).complete, true);
+  const failed = report({ ...evidence, result: "failed" });
+  assert.equal(failed.failed, true);
+  assert.match(failed.body, /npm run check:static/);
+  assert.doesNotMatch(failed.body, /undefined/);
 });
 
 test("published npm failures replay the published consumer check", () => {
@@ -62,13 +68,12 @@ test("retirement requires an open automation marker for a repository absent from
     issue(2, "pi-local-agents-only", { state: "closed" }),
     issue(3, "infrastructure"),
     issue(4, "pi-local-agents-only", { pull_request: {} }),
-    issue(5, "retired-legacy", { body: "<!-- pi-compatibility:retired-legacy:fork:abc -->\nOld evidence" }),
     issue(6, "x", { title: "Pi compatibility: retired", body: "Not an automation-owned issue" }),
     issue(7, "x", { body: "<!-- pi-compatibility:pi-fitch-kit-extra -->" }),
     issue(8, "x", { body: "<!-- pi-compatibility:broken marker -->" }),
   ];
   assert.deepEqual(retiredIssues(issues, inventory).map(({ repo, issue }) => [repo, issue.number]), [
-    ["pi-local-agents-only", 96], ["pi-edit-session-in-place", 97], ["retired-legacy", 5], ["pi-fitch-kit-extra", 7],
+    ["pi-local-agents-only", 96], ["pi-edit-session-in-place", 97], ["pi-fitch-kit-extra", 7],
   ]);
   assert.equal(retiredIssues([issues[0]], [{ repo: "pi-local-agents-only" }]).length, 0, "a re-enrolled repository remains active");
 });
@@ -143,24 +148,10 @@ test("an installation failure retains the requested host before provenance is av
   assert.match(report.body, /host-install/);
 });
 
-test("legacy per-host issues fold into one canonical repository issue", () => {
-  const report = { key: reportKey("pi-fitch-kit"), repo: "pi-fitch-kit" };
-  const issue = (number, key, state, updated) => ({ number, state, updated_at: updated, body: `${key}\nLatest qualification: x` });
-  const issues = [
-    issue(1, "<!-- pi-compatibility:pi-fitch-kit:official:0.87.1 -->", "open", "2026-09-01T00:00:00Z"),
-    issue(2, "<!-- pi-compatibility:pi-fitch-kit:fork:abc -->", "open", "2026-10-01T00:00:00Z"),
-    issue(3, "<!-- pi-compatibility:pi-fitch-kit-extra:fork:abc -->", "open", "2026-10-02T00:00:00Z"),
-    issue(4, "<!-- pi-compatibility:pi-fitch-kit:official:0.80.0 -->", "closed", "2026-08-01T00:00:00Z"),
-  ];
-  let { canonical, duplicates } = matchIssues(issues, report);
-  assert.equal(canonical.number, 2);
-  assert.deepEqual(duplicates.map((item) => item.number), [1]);
-  ({ canonical, duplicates } = matchIssues([...issues, issue(5, reportKey("pi-fitch-kit"), "closed", "2026-07-01T00:00:00Z")], report));
-  assert.equal(canonical.number, 2, "an open legacy issue is preferred over reopening a closed one");
-  ({ canonical, duplicates } = matchIssues([...issues, issue(6, reportKey("pi-fitch-kit"), "open", "2026-07-01T00:00:00Z")], report));
-  assert.equal(canonical.number, 6);
-  assert.deepEqual(duplicates.map((item) => item.number), [2, 1]);
-  ({ canonical, duplicates } = matchIssues([issue(5, reportKey("pi-fitch-kit"), "closed", "2026-07-01T00:00:00Z")], report));
-  assert.equal(canonical.number, 5);
-  assert.deepEqual(duplicates, []);
+test("one open repository issue takes precedence over a closed tracker", () => {
+  const report = { key: reportKey("pi-fitch-kit") };
+  const closed = { body: report.key, state: "closed" };
+  const open = { body: report.key, state: "open" };
+  assert.deepEqual(matchIssues([closed, open], report), { canonical: open, duplicates: [] });
+  assert.equal(matchIssues([closed], report).canonical, closed);
 });

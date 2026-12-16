@@ -20,6 +20,22 @@ Publishes packages in [`fleet.json`](../fleet.json) with `npmRelease: "automatic
      Packages without `releaseQualification` (`pi-apply-edits`) publish directly via `npm-release.yml`.
 5. **OIDC publication:** Rechecks ownership, source ancestry, tag, and tarball digests; creates an annotated tag and draft GitHub Release; publishes with `--ignore-scripts` via npm trusted publishing (OIDC); verifies npm registry visibility/integrity (up to 15m); finalizes the GitHub Release; and wakes `npm-version.yml` so queued merges advance.
 
+## Reuse PR qualification
+
+Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main` alongside preparation with `actions: read`, `contents: read` and `pull-requests: read`. Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref` and `automation-ref` unchanged (automation defaults to the called workflow SHA). Pass the same pins to preparation, checks and publishing. All release stages after planning require the original `release-source`.
+
+The default PR workflow is `.github/workflows/pi-compatibility.yml`. Its successful aggregate uploads `qualification-receipt.json` in `qualification-receipt` with `testedSha`, `testedTree`, `prHead`, `prBase`, `officialVersion`, `forkRef`, `automationRef`, `lanes` (objects with string `os`, `host`, `node`) and `extra` (default `{}`). Custom PR workflows can emit the same receipt, set `workflow-path` and `receipt-name`, provide a JSON array in `required-lanes` instead of the fleet matrix, and bind additional inputs such as an editor commit via `extra-json`.
+
+Only a verified Bot version bump can reuse a successful pull request run. The tested tree must match the bump's **actual parent**, even when the release marker names an earlier merged change. The PR head, both hosts, automation revision, required lanes and extra inputs must match. Missing, expired or mismatched evidence returns `covered=false` with a `reason`: run the full matrix, reusing `fork-artifact: npm-fork-host-${{ needs.plan.outputs.source }}` from preparation. When covered, skip only the matrix; still exercise the retained tarball and bind the same-run candidate proof in **Release qualification**.
+
+A skipped ancestor can silently skip publication. Use `!cancelled()` on **both** qualification and the downstream `publish` job. Require successful preparation, coverage and candidate checks; accept skipped matrix checks only when covered. For example, with `needs: [plan, qualification]` on publish:
+
+```yaml
+if: >-
+  !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true' &&
+  needs.qualification.result == 'success'
+```
+
 ## Recovery and superseding a failed version
 
 Idempotent `GET`/`HEAD` calls retry transient `502`/`503`/`504` and transport errors (logging only sanitized method + public endpoint, never headers/tokens). Scheduled and manual `main` runs reconcile unfinished releases without overwriting published npm bytes (if npm already serves matching tarball bytes while the GitHub Release is still draft, `workflow_run` automatically requests up to two `rerun-failed-jobs` attempts while artifacts remain live).

@@ -92,6 +92,8 @@ test("non-compatibility changes intentionally skip the fleet through the real CL
     "scripts/npm-version.mjs",
     "scripts/npm-release.mjs",
     ".github/workflows/npm-release-bump.yml",
+    ".github/workflows/npm-release-coverage.yml",
+    "scripts/release-coverage.mjs",
     ".github/workflows/npm-release.yml",
     ".github/workflows/pi-canary.yml",
     "test/hosts.test.mjs",

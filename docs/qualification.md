@@ -9,8 +9,12 @@ Every package PR, fleet run, canary, and npm release qualifies **latest stable o
 The `host` input accepts `both` (default) or `fork` (used by `fitchmultz/pi` reverse-dependency qualification with `repository: all` and `fork-source-artifact`, skipping official npm queries so unrelated upstream issues never block fork work).
 
 - **Official host:** Installed via `npm ci --ignore-scripts --omit=dev --include=optional` from the verified release lock.
-- **Fitch Pi host:** Built once per workflow and packed via `produceArtifactSet(..., { build: false })` + `wireConsumer`, shared across all fork lanes with SHA-256/SHA-512 receipts.
-- **Consumer & CLI probes:** Development checks link the selected host cohort via `--install-links=false` after `npm ci --dry-run --ignore-scripts` and restore `package.json`/`package-lock.json` byte-for-byte before packing. Each lane also installs a fresh production Git checkout (plus packed tarball for npm packages), selects an inert observer model with empty profiles, compares registered/active tools, commands, and providers through the real Pi CLI, and validates shipped themes via `DefaultResourceLoader`.
+- **Fitch Pi host:** Built once per workflow and packed via `produceArtifactSet(..., { build: false })` + `wireConsumer`, shared across all fork lanes with SHA-256/SHA-512 receipts. Pass `fork-artifact` and the matching `fork-ref` to reuse a prepared host from the same run. Otherwise compatibility and release preparation look up the same cache before installing dependencies. The key binds OS, architecture, Node, fork commit, automation revision, lockfile, tracked catalog snapshot and any supplied provider JSON. Cache misses hydrate from the fork's snapshot unless a native source artifact already supplied the data.
+- **Consumer & CLI probes:** Development checks link the selected host cohort via `--install-links=false` after source-lock validation and restore `package.json`/`package-lock.json` byte-for-byte before packing. Each lane also installs a fresh production Git checkout (plus packed tarball for npm packages), selects an inert observer model with empty profiles, compares registered/active tools, commands, and providers through the real Pi CLI, and validates shipped themes via `DefaultResourceLoader`.
+
+## Package checks
+
+The resolver reads each manifest at the exact commit being tested. When both `check:static` and `check:runtime` are present, one Node 24 job per repository runs `npm ci --ignore-scripts` and `npm run check:static` alongside fork preparation (Linux, or macOS for macOS-only packages). Each host lane uses `qualify.mjs --runtime-only` to run `check:runtime` with the selected SDK instead of repeating static checks. Keep host-dependent builds and tests there. Without the pair, lanes validate the lockfile with `npm ci --dry-run --ignore-scripts` and run `check:compat`. Consumer probes run in either case.
 
 ## Platforms, runner setup, and lane matrix
 
@@ -23,6 +27,6 @@ CI qualification runs on Apple Silicon macOS and Linux across the active reposit
 
 ## Aggregate check and release canary
 
-`compatibility` requires host resolution, any fork artifact, and every matrix lane to succeed (retaining `qualification-*` provenance and logs).
+`compatibility` requires host resolution, static checks when selected, a prepared or built fork, and every matrix lane to succeed. A green single-package caller PR uploads [qualification evidence for release coverage](npm-releases.md#reuse-pr-qualification) as `qualification-receipt`. The canary retains separate static results for split packages and requires evidence from the same source before closing a tracker.
 
 The daily `Pi release canary` checks fleet default branches and published npm packages against current Official and Fitch Pi, maintaining at most one GitHub issue per affected repository (closing it only when all required lanes pass with complete evidence, and retiring removed `fleet.json` trackers only when running on `fitchmultz/.github`'s default branch).

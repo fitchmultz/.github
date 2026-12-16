@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 
 const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 const RETRY_DELAYS_MS = [200, 600];
@@ -19,7 +19,7 @@ export async function releaseFetch(service, input, options = {}) {
     } catch (cause) {
       if (attempt < delays.length && !options.signal?.aborted) {
         try {
-          await delay(delays[attempt], undefined, { signal: options.signal });
+          await timers.setTimeout(delays[attempt], undefined, { signal: options.signal });
           continue;
         } catch {
           // Caller signal aborted while waiting; fall through and report the transport failure.
@@ -30,7 +30,7 @@ export async function releaseFetch(service, input, options = {}) {
     if (TRANSIENT_STATUSES.has(response.status) && attempt < delays.length && !options.signal?.aborted) {
       await response.body?.cancel().catch(() => {});
       try {
-        await delay(delays[attempt], undefined, { signal: options.signal });
+        await timers.setTimeout(delays[attempt], undefined, { signal: options.signal });
         continue;
       } catch {
         return response;

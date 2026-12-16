@@ -7,12 +7,10 @@ import { readJson, writeJson } from "./common.mjs";
 import { assertHostProvidedPackages } from "./hosts.mjs";
 import { probeModel } from "./probe-model.mjs";
 
-export function checkResources(packageDir, { checkHostProvided = true } = {}) {
+export function checkResources(packageDir) {
   const manifestPath = join(packageDir, "package.json");
   const manifest = readJson(manifestPath);
-  if (checkHostProvided) {
-    assertHostProvidedPackages(manifest, manifestPath);
-  }
+  assertHostProvidedPackages(manifest, manifestPath);
   for (const kind of ["extensions", "skills", "prompts", "themes"]) {
     const patterns = manifest.pi?.[kind] ?? [];
     const exclude = patterns.filter((p) => p.startsWith("!")).map((p) => p.slice(1));

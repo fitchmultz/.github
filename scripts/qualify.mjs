@@ -9,13 +9,14 @@ import { prepareHost, selectDevelopmentHost } from "./hosts.mjs";
 const { values } = parseArgs({ options: {
   repo: { type: "string" }, source: { type: "string" }, host: { type: "string" },
   target: { type: "string" }, output: { type: "string" }, published: { type: "boolean", default: false },
+  "runtime-only": { type: "boolean", default: false },
   help: { type: "boolean", short: "h" },
 } });
 if (values.help) {
-  console.log(`Usage: node scripts/qualify.mjs --repo NAME --source PATH --host official|fork|none --output PATH [options]\n\nOptions:\n  --target VERSION|PATH  Official latest (default), a resolved per-run version, or a verified fork artifact\n  --published            Also verify the existing owned npm release\n  -h, --help             Show this help\n\nExamples:\n  node scripts/qualify.mjs --repo pi-oracle --source ../extension --host official --target latest --output /tmp/evidence\n  node scripts/qualify.mjs --repo pi-oracle --source ../extension --host fork --target /tmp/fork-package --output /tmp/fork-evidence\n\nRoutine qualification resolves latest; exact versions replay recorded evidence.\nExit codes: 0 = all gates passed, 1 = invalid input or failed qualification.`);
+  console.log(`Usage: node scripts/qualify.mjs --repo NAME --source PATH --host official|fork --output PATH [options]\n\nOptions:\n  --target VERSION|PATH  Official latest (default), a resolved per-run version, or a verified fork artifact\n  --runtime-only         Run check:runtime after the shared static job passed\n  --published            Also verify the existing owned npm release\n  -h, --help             Show this help\n\nExamples:\n  node scripts/qualify.mjs --repo pi-oracle --source ../extension --host official --target latest --output /tmp/evidence\n  node scripts/qualify.mjs --repo pi-oracle --source ../extension --host fork --target /tmp/fork-package --output /tmp/fork-evidence\n\nRoutine qualification resolves latest; exact versions replay recorded evidence.\nExit codes: 0 = all gates passed, 1 = invalid input or failed qualification.`);
   process.exit(0);
 }
-assert.ok(values.repo && values.source && values.host && values.output, "Required: --repo NAME --source PATH --host official|fork|none --output PATH [--target VERSION|FORK_ARTIFACT]");
+assert.ok(values.repo && values.source && values.host && values.output, "Required: --repo NAME --source PATH --host official|fork --output PATH [--target VERSION|FORK_ARTIFACT]");
 assert.ok(
   process.platform === "linux" || (process.platform === "darwin" && process.arch === "arm64"),
   `Unsupported qualification platform: ${process.platform}/${process.arch}`,
@@ -24,8 +25,7 @@ const source = resolve(values.source);
 const entry = readJson(new URL("../fleet.json", import.meta.url)).find((item) => item.repo === values.repo)
   ?? entryFromManifest(values.repo, readJson(join(source, "package.json")));
 const contractTimeoutMs = entry.contractTimeoutMs?.[process.platform] ?? 600_000;
-assert.ok(["official", "fork", "none"].includes(values.host));
-assert.equal(values.host === "none", entry.kind === "cli", "Only standalone CLIs use the host-free lane");
+assert.ok(["official", "fork"].includes(values.host));
 const output = resolve(values.output);
 mkdirSync(output, { recursive: true });
 // Browser/Intercom fixtures use Unix sockets; Darwin's socket pathname limit is 103 bytes.
@@ -36,6 +36,7 @@ if (process.getgid) chownSync(root, process.getuid(), process.getgid());
 const env = isolatedEnvironment(root);
 const report = { repo: values.repo, flavor: values.host, lane: process.env.PI_COMPAT_LANE_LABEL ?? values.host, node: process.version, npm: run("npm", ["--version"], { env, quiet: true }).trim(), platform: process.platform,
   source: run("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim(),
+  runtimeOnly: values["runtime-only"],
   sourceDirty: run("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim() !== "",
   target: values.host === "fork" ? process.env.PI_COMPAT_FORK_REF : values.target, contractTimeoutMs, checks: {} };
 function recordFinalizationFailure(phase, error) {
@@ -56,46 +57,40 @@ try {
   stageSource(source, development);
   const manifest = readJson(join(development, "package.json"));
   if (entry.npmPackage) assert.equal(manifest.name, entry.npmPackage, "Owned npm channel differs from the source manifest");
-  assert.ok(manifest.scripts?.["check:compat"], "Repository must supply its package-specific check:compat contract");
-  let host;
-  if (values.host !== "none") {
-    // Keep native source-lock validation without installing the old development host first.
-    if (existsSync(join(development, "package-lock.json"))) run("npm", ["ci", "--ignore-scripts", "--dry-run"], { cwd: development, env });
-    phase = "host-install";
-    const target = values.target ?? "latest";
-    assert.ok(values.host !== "fork" || values.target, "Fork lane requires the built artifact directory");
-    host = await prepareHost(join(root, "host"), values.host, target, env);
-    report.host = host;
-    phase = "development-host-selection";
-    const selected = selectDevelopmentHost(development, host, env);
-    report.developmentHost = selected;
-    phase = "package-contracts";
-    run("npm", ["run", "check:compat"], { cwd: development, timeout: contractTimeoutMs, env: {
-      ...env, PI_COMPAT_HOST: values.host, PI_COMPAT_EXPECTED_VERSION: host.version,
-      PI_COMPAT_EXPECTED_PACKAGE_DIR: selected.packageDir, PI_PACKAGE_DIR: selected.packageDir,
-      PI_HOST_INDEX: selected.index, PI_HOST_CLI: selected.cli,
-      PI_COMPAT_EVIDENCE_DIR: join(root, "probes", "contracts"),
-    } });
-    report.checks.contracts = "passed";
-  } else {
-    phase = "standalone-cli-contracts";
-    run("npm", [existsSync(join(development, "package-lock.json")) ? "ci" : "install", "--ignore-scripts"], { cwd: development, env });
-    run("npm", ["run", "check:compat"], { cwd: development, env, timeout: contractTimeoutMs });
-    report.checks.contracts = "passed";
-  }
+  const contract = values["runtime-only"] ? "check:runtime" : "check:compat";
+  assert.ok(manifest.scripts?.[contract], `Repository must supply its package-specific ${contract} contract`);
+  // Keep native source-lock validation without installing the old development host first.
+  if (!values["runtime-only"] && existsSync(join(development, "package-lock.json"))) run("npm", ["ci", "--ignore-scripts", "--dry-run"], { cwd: development, env });
+  phase = "host-install";
+  const target = values.target ?? "latest";
+  assert.ok(values.host !== "fork" || values.target, "Fork lane requires the built artifact directory");
+  const host = await prepareHost(join(root, "host"), values.host, target, env);
+  if (values.host === "fork" && report.target) assert.equal(host.provenance.ref, report.target, "Unexpected fork artifact commit");
+  report.host = host;
+  phase = "development-host-selection";
+  const selected = selectDevelopmentHost(development, host, env);
+  report.developmentHost = selected;
+  phase = "package-contracts";
+  run("npm", ["run", contract], { cwd: development, timeout: contractTimeoutMs, env: {
+    ...env, PI_COMPAT_HOST: values.host, PI_COMPAT_EXPECTED_VERSION: host.version,
+    PI_COMPAT_EXPECTED_PACKAGE_DIR: selected.packageDir, PI_PACKAGE_DIR: selected.packageDir,
+    PI_HOST_INDEX: selected.index, PI_HOST_CLI: selected.cli,
+    PI_COMPAT_EVIDENCE_DIR: join(root, "probes", "contracts"),
+  } });
+  report.checks.contracts = "passed";
 
   phase = "git-consumer-install";
   const gitConsumer = join(root, "git-consumer");
   stageSource(source, gitConsumer);
   run("npm", ["install", "--omit=dev"], { cwd: gitConsumer, env });
-  checkResources(gitConsumer, { checkHostProvided: entry.kind !== "cli" });
+  checkResources(gitConsumer);
   report.checks.gitInstall = "passed (fresh checkout, production dependencies and native lifecycle)";
   if (entry.kind === "extension") {
     phase = "git-consumer-cli";
     report.checks.gitCli = probeCli(host, gitConsumer, join(root, "probes", "git"), env);
   }
 
-  if (entry.npmPackage || entry.kind === "cli") {
+  if (entry.npmPackage) {
     phase = "npm-pack";
     const packedJson = JSON.parse(run("npm", ["pack", "--json", "--pack-destination", output], { cwd: development, env, quiet: true }));
     const packed = Array.isArray(packedJson) ? packedJson[0] : Object.values(packedJson)[0];
@@ -108,7 +103,7 @@ try {
     run("npm", ["install", "--omit=dev"], { cwd: consumer, env });
     const installed = join(consumer, "node_modules", manifest.name);
     assert.equal(readJson(join(installed, "package.json")).version, manifest.version);
-    checkResources(installed, { checkHostProvided: entry.kind !== "cli" });
+    checkResources(installed);
     report.checks.npmInstall = "passed";
     if (entry.kind === "extension") {
       phase = "npm-consumer-cli";
@@ -139,7 +134,7 @@ try {
       run("npm", ["install", "--omit=dev"], { cwd: consumer, env });
       assert.equal(readJson(join(consumer, "package-lock.json")).packages[`node_modules/${entry.npmPackage}`].integrity, metadata.dist.integrity);
       const installed = join(consumer, "node_modules", entry.npmPackage);
-      checkResources(installed, { checkHostProvided: entry.kind !== "cli" });
+      checkResources(installed);
       report.published = { name: entry.npmPackage, version: metadata.version, integrity: metadata.dist.integrity, gitHead: metadata.gitHead };
       report.checks.publishedCli = probeCli(host, installed, join(root, "probes", "published"), env);
     }
@@ -170,7 +165,7 @@ try {
   writeJson(join(output, "qualification.json"), report);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-      `### ${report.repo} / ${report.lane} / ${report.node}\n\n${report.result}. Source: \`${report.source}\`. Host: \`${report.host?.provenance.ref ?? report.host?.version ?? "standalone"}\`.\n\n${report.phase ? `Failed phase: **${report.phase}**. ` : ""}See the qualification artifact for exact SDK/CLI hashes, installation provenance, errors and reproduction inputs.\n`);
+      `### ${report.repo} / ${report.lane} / ${report.node}\n\n${report.result}. Source: \`${report.source}\`. Host: \`${report.host?.provenance.ref ?? report.host?.version ?? "unresolved"}\`.\n\n${report.phase ? `Failed phase: **${report.phase}**. ` : ""}See the qualification artifact for exact SDK/CLI hashes, installation provenance, errors and reproduction inputs.\n`);
   }
   console.log(`${report.repo}: ${report.result} (${report.phase ?? "complete"}); evidence: ${output}`);
 }

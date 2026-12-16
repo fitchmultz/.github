@@ -63,7 +63,6 @@ const unscoped = { repo: "pi-oracle", npmPackage: "pi-oracle", npmRelease: "auto
 
 test("only an enabled owned scoped channel may await its first publication", () => {
   assert.equal(awaitsFirstPublication(scoped), true);
-  assert.equal(awaitsFirstPublication({ ...scoped, npmRelease: "approval" }), true);
   assert.equal(awaitsFirstPublication({ ...scoped, npmRelease: undefined }), false);
   assert.equal(awaitsFirstPublication(unscoped), false);
   assert.equal(awaitsFirstPublication({ ...scoped, npmPackage: "@someone/pi-mcp-adapter" }), false);

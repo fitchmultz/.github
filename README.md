@@ -6,7 +6,7 @@ This repository hosts the GitHub Actions that test and publish Mitch's Pi packag
 
 ## Connect a package
 
-Keep the source, lockfile and `npm run check:compat` script in your package repository. Follow the [setup guide](docs/integration.md) to add the shared workflow and enable Dependabot security updates. Open a pull request and look for the **compatibility** check.
+Keep the source, lockfile and package checks in your repository. Provide `check:compat` for every lane, or split out `check:static` (once per source) and `check:runtime` (per host, Node and platform). Follow the [setup guide](docs/integration.md) to connect the shared workflow and enable Dependabot security updates. Look for the **compatibility** check on pull requests.
 
 Dependabot opens security fixes for review. Renovate is disabled, and ordinary dependency updates are manual.
 
@@ -21,7 +21,7 @@ If a check fails, download the `qualification-*` artifacts from the Actions run 
 
 For packages configured for automatic releases, a merge to `main` triggers a comparison with the latest published package. If the files users install changed, the release app commits a patch version, lockfile update and changelog entry. Changes confined to tests or CI usually wait for the next release.
 
-The workflow tests one candidate package against both Pi hosts before publishing to npm and GitHub. Package-specific release checks still apply.
+The workflow tests one candidate package against both Pi hosts before publishing to npm and GitHub. [Release coverage](docs/npm-releases.md#reuse-pr-qualification) can reuse a green pull request's matrix when the version bump preserves the tested source and inputs. Package-specific candidate checks still apply.
 
 ## Compatibility and limits
 
