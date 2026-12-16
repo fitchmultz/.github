@@ -405,7 +405,10 @@ jobs:
           if [[ "$STATIC_REQUIRED" == true ]]; then test "$STATIC" = success; else test "$STATIC" = skipped; fi
           if [[ -z "$FORK_ARTIFACT" ]]; then test "$FORK" = success; else test "$FORK" = skipped; fi
       - name: Record the qualified pull request tree and resolved hosts
-        if: ${{ !cancelled() && steps.gate.outcome == 'success' && github.event_name == 'pull_request' && inputs.repository == '' }}
+        if: >-
+          ${{ !cancelled() && steps.gate.outcome == 'success' &&
+          github.event_name == 'pull_request' && inputs.repository == '' &&
+          inputs.fork-source-artifact == '' && inputs.fork-artifact == '' }}
         id: receipt
         env:
           MATRIX: ${{ needs.resolve.outputs.matrix }}

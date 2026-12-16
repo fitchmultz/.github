@@ -27,6 +27,6 @@ CI qualification runs on Apple Silicon macOS and Linux across the active reposit
 
 ## Aggregate check and release canary
 
-`compatibility` requires host resolution, static checks when selected, a prepared or built fork, and every matrix lane to succeed. A green single-package caller PR uploads [qualification evidence for release coverage](npm-releases.md#reuse-pr-qualification) as `qualification-receipt`. The canary retains separate static results for split packages and requires evidence from the same source before closing a tracker.
+`compatibility` requires host resolution, static checks when selected, a prepared or built fork, and every matrix lane to succeed. A green single-package caller PR uploads [qualification evidence for release coverage](npm-releases.md#reuse-pr-qualification) as `qualification-receipt` only when it uses the fork's pinned catalog snapshot. Supplying `fork-source-artifact` or `fork-artifact` skips this receipt because the model data can differ at the same fork commit. The canary retains separate static results for split packages and requires evidence from the same source before closing a tracker.
 
 The daily `Pi release canary` checks fleet default branches and published npm packages against current Official and Fitch Pi, maintaining at most one GitHub issue per affected repository (closing it only when all required lanes pass with complete evidence, and retiring removed `fleet.json` trackers only when running on `fitchmultz/.github`'s default branch).
