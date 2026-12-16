@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { hash as digestBytes } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -9,7 +9,7 @@ import { awaitsFirstPublication, isolatedEnvironment, readJson, run, sha256, wri
 import { prepareHost, resolveHostTargets, verifyForkArtifact } from "./hosts.mjs";
 import { buildPackage, packPackage } from "./npm-package.mjs";
 import { identity as assertIdentity, markedSource, newer, registry, sourceMarker, versionParts } from "./npm-release-core.mjs";
-import { history, versionCommit } from "./npm-version.mjs";
+import { history, isVersionCommit } from "./npm-version.mjs";
 
 const identity = (manifest) => assertIdentity(entry, repository, manifest);
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -61,8 +61,7 @@ function nativeStagingLatest(data) {
 
 async function metadata(name, deadline) {
   const response = await visibilityFetch(`${registry}${encodeURIComponent(name)}`, deadline);
-  if (response.status === 404 && (deadline !== undefined || (name === entry?.npmPackage && name === `@fitchmultz/${entry.repo}`
-    && ["automatic", "approval"].includes(entry.npmRelease)))) return null;
+  if (response.status === 404 && (deadline !== undefined || awaitsFirstPublication(entry, name))) return null;
   assert.ok(response.ok, `Owned npm package metadata: HTTP ${response.status}`);
   const data = await response.json();
   assert.equal(data.name, name);
@@ -165,25 +164,18 @@ async function plan() {
   const draftMarker = /<!-- pi-npm-release: ([a-f0-9]{40}) (sha512-[^\s]+) -->/.exec(draft?.body ?? "");
   const matchingDraft = draft?.draft === true && draftMarker?.[1] === ref
     && (!existing || draftMarker[2] === existing.dist?.integrity);
-  const automatic = existsSync(join(source, ".github/workflows/npm-version.yml"));
-  const bump = automatic ? await versionCommit(history(source), (sha) => github(`commits/${sha}`), source) : null;
-  const bumpVersion = bump && JSON.parse(run("git", ["show", `${bump.sha}:package.json`], { cwd: source, quiet: true })).version;
-  const reviewedSource = !automatic || Boolean(bump && bump.sha === ref && bumpVersion === manifest.version);
-  const release = reviewedSource && (matchingDraft || (!existing && !draft));
+  const [head, parent] = history(source);
+  const bump = await isVersionCommit(head, parent?.sha, (sha) => github(`commits/${sha}`), source);
+  const release = Boolean(bump && (matchingDraft || (!existing && !draft)));
   let hosts;
   if (release) {
     if (!existing && data) assert.ok(newer(manifest.version, data["dist-tags"].latest), "Refusing to move latest backwards");
     releaseNotes(source, manifest.version);
-    if (!automatic) {
-      const pulls = await github(`commits/${ref}/pulls?per_page=100`);
-      assert.ok(pulls.some((pull) => pull.merged_at && pull.base?.ref === "main" && pull.merge_commit_sha === ref),
-        "Release candidate must come from a merged PR to main, not a direct push");
-    }
     hosts = await resolveHostTargets();
   }
   output({ release: String(release), source: ref, version: manifest.version,
-    ...(release ? { "release-source": bump?.source ?? ref, "official-version": hosts.officialVersion, "fork-ref": hosts.forkRef } : {}) });
-  console.log(release ? `${manifest.name}@${manifest.version}: ${matchingDraft ? "unfinished GitHub release" : `${automatic ? "automatic" : "manual"} version candidate`} ${ref}`
+    ...(release ? { "release-source": bump.source, "official-version": hosts.officialVersion, "fork-ref": hosts.forkRef } : {}) });
+  console.log(release ? `${manifest.name}@${manifest.version}: ${matchingDraft ? "unfinished GitHub release" : "automatic version candidate"} ${ref}`
     : `${manifest.name}@${manifest.version}: no release candidate at ${ref}`);
 }
 
@@ -191,7 +183,6 @@ async function select() {
   assert.ok(values.source && values.output && values["source-ref"], "select requires --source, --source-ref and --output");
   const source = resolve(values.source);
   const { manifest, ref } = sourceIdentity(source);
-  values["release-source"] ||= ref;
   assert.match(values["release-source"], /^[a-f0-9]{40}$/, "select requires an exact --release-source");
   run("git", ["merge-base", "--is-ancestor", values["release-source"], ref], { cwd: source, quiet: true });
   const notes = releaseNotes(source, manifest.version);
@@ -231,7 +222,6 @@ async function prepare() {
   const source = resolve(values.source);
   const destination = resolve(values.output);
   const { manifest, ref } = sourceIdentity(source);
-  values["release-source"] ||= values["source-ref"] || ref;
   const releaseSource = values["release-source"];
   assert.match(releaseSource, /^[a-f0-9]{40}$/, "prepare requires an exact release source");
   run("git", ["merge-base", "--is-ancestor", releaseSource, ref], { cwd: source, quiet: true });
@@ -284,7 +274,7 @@ async function prepare() {
     }
     assert.equal(sha256(tarball), hash, "Release tarball changed during consumer verification");
     writeJson(join(destination, "release.json"), { repository, source: ref, releaseSource, name: manifest.name, version: manifest.version,
-      approval: entry.npmRelease === "approval", filename, sha256: hash, integrity, notes, hosts });
+      filename, sha256: hash, integrity, notes, hosts });
     writeFileSync(join(destination, "release-notes.md"), `${notes}\n`);
     output({ sha256: hash, "receipt-sha256": sha256(join(destination, "release.json")) });
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,
@@ -302,9 +292,8 @@ function verifyArtifact(directory, env, currentHosts = true, legacy = false) {
   assert.match(candidate.source, /^[a-f0-9]{40}$/);
   assert.equal(candidate.source, values["source-ref"], "Artifact came from a different source commit");
   if (!legacy || candidate.releaseSource !== undefined) {
-    assert.equal(candidate.releaseSource ?? candidate.source, values["release-source"] || values["source-ref"], "Artifact came from a different release source");
+    assert.equal(candidate.releaseSource, values["release-source"], "Artifact came from a different release source");
   }
-  assert.equal(candidate.approval, entry.npmRelease === "approval", "Artifact approval policy changed");
   assert.equal(basename(candidate.filename), candidate.filename);
   const tarball = join(directory, candidate.filename);
   assert.equal(sha256(tarball), candidate.sha256, "Release tarball checksum changed");
@@ -429,7 +418,6 @@ async function publish() {
   assert.ok(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN && process.env.ACTIONS_ID_TOKEN_REQUEST_URL, "OIDC permission is missing");
   assert.match(process.env.GITHUB_RUN_ID ?? "", /^\d+$/, "Missing GitHub run identity");
   assert.match(process.env.GITHUB_RUN_ATTEMPT ?? "", /^\d+$/, "Missing GitHub run attempt");
-  values["release-source"] ||= values["source-ref"];
   assert.ok(values.artifact && values.fork && values["source-ref"] && values["release-source"], "publish requires --artifact, --fork, --source-ref and --release-source");
   assert.match(values["official-version"] ?? "", /^\d+\.\d+\.\d+$/, "publish requires exact --official-version from this run's planner");
   assert.match(values["fork-ref"] ?? "", /^[a-f0-9]{40}$/, "publish requires exact --fork-ref from this run's planner");
@@ -453,9 +441,6 @@ async function publish() {
     assert.equal(environment.deployment_branch_policy?.custom_branch_policies, true, "npm environment must restrict publication to main");
     const branches = api("environments/npm/deployment-branch-policies").branch_policies;
     assert.deepEqual(branches.map(({ name, type }) => ({ name, type })), [{ name: "main", type: "branch" }], "npm environment permits an unexpected branch or tag");
-    if (candidate.approval) {
-      assert.ok(environment.protection_rules.some((rule) => rule.type === "required_reviewers" && rule.reviewers.some((reviewer) => reviewer.reviewer.login === "fitchmultz")), "Required maintainer release approval was removed");
-    }
     const tag = `v${candidate.version}`;
     const releases = JSON.parse(gh(["api", `repos/${repository}/releases?per_page=100`, "--paginate", "--slurp"])).flat();
     let release = releases.find((item) => item.tag_name === tag);
@@ -530,7 +515,7 @@ Options:
   --repository OWNER/REPO    Owned channel (defaults to GITHUB_REPOSITORY)
   --source PATH              Clean source checkout for plan/select/prepare
   --source-ref SHA           Exact caller commit
-  --release-source SHA       Original main commit covered by the version (defaults to source-ref)
+  --release-source SHA       Original main commit covered by the version
   --fork PATH                Verified fork host artifact directory
   --official-version X.Y.Z   Frozen official host identity
   --fork-ref SHA             Frozen fork host identity
@@ -547,7 +532,7 @@ Exit codes: 0 = success, 1 = invalid input, failed gate, or release failure.`);
   } else {
     assert.equal(positionals.length, 1, "Choose plan, select, prepare, verify, qualify, or publish; use --help");
     assert.ok(entry?.npmRelease, "Repository has no enabled npm release channel");
-    values["release-source"] ||= values["source-ref"];
+    if (command === "verify") assert.match(values["release-source"] ?? "", /^[a-f0-9]{40}$/, "verify requires exact --release-source");
     if (command === "plan") await plan();
     else if (command === "select") await select();
     else if (command === "prepare") await prepare();

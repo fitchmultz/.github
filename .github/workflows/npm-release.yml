@@ -13,8 +13,8 @@ on:
         required: true
         type: string
       release-source:
-        description: Original main commit covered by this version; defaults to source-ref
-        required: false
+        description: Original main commit covered by this version
+        required: true
         type: string
       official-version:
         description: Official version resolved by the caller's planner
@@ -43,7 +43,7 @@ jobs:
     with:
       automation-ref: ${{ inputs.automation-ref }}
       source-ref: ${{ inputs.source-ref }}
-      release-source: ${{ inputs.release-source || inputs.source-ref }}
+      release-source: ${{ inputs.release-source }}
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
@@ -75,7 +75,7 @@ jobs:
       - uses: ./automation/.github/actions/npm-publish
         with:
           source-ref: ${{ inputs.source-ref }}
-          release-source: ${{ inputs.release-source || inputs.source-ref }}
+          release-source: ${{ inputs.release-source }}
           official-version: ${{ inputs.official-version }}
           fork-ref: ${{ inputs.fork-ref }}
           qualified: 'false'

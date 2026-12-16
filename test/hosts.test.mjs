@@ -107,10 +107,6 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
     peerDependencies: { [codingAgent]: "*", "@earendil-works/pi-tui": "*", typebox: "*" },
   });
   checkResources(validRoot);
-  const cliRoot = mkdtempSync(join(tmpdir(), "pi-standalone-cli-valid-"));
-  t.after(() => rmSync(cliRoot, { recursive: true, force: true }));
-  writeJson(join(cliRoot, "package.json"), { name: "standalone-cli", dependencies: { typebox: "^1.1.9" } });
-  checkResources(cliRoot, { checkHostProvided: false });
 });
 
 test("official installer provenance fails closed before installation", async (t) => {

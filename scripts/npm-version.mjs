@@ -158,7 +158,7 @@ export function history(source, ref = "HEAD") {
   return commits;
 }
 
-async function isVersionCommit(commit, parent, inspectCommit, source) {
+export async function isVersionCommit(commit, parent, inspectCommit, source) {
   const marked = markedSource(commit.message);
   if (!marked || !releaseSubject.test(commit.message)) return null;
   if (source && parent && !versionOnly(source, parent, commit.sha)) return null;

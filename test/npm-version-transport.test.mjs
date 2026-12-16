@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import timers from "node:timers/promises";
 import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -78,6 +79,8 @@ test("GitHub request keeps the original native cause without logging headers, bo
 });
 
 test("releaseFetch retries transient GET socket drops and 5xx gateway errors, but never retries POST", async (t) => {
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (delay) => { delays.push(delay); });
   let getSocketCalls = 0;
   let getStatusCalls = 0;
   let postSocketCalls = 0;
@@ -143,6 +146,7 @@ test("releaseFetch retries transient GET socket drops and 5xx gateway errors, bu
   const postGateway = await releaseFetch("GitHub", `${base}/gateway-post`, { method: "POST", body: "{}" });
   assert.equal(postGateway.status, 502);
   assert.equal(postStatusCalls, 1);
+  assert.deepEqual(delays, [200, 600, 200, 600, 200, 600]);
 });
 
 test("GitHub request diagnostics do not echo invalid URLs or URL credentials rejected by native fetch", () => {

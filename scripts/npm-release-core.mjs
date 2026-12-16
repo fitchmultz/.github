@@ -19,7 +19,7 @@ export function newer(candidate, latest) {
 }
 
 export function identity(entry, repository, manifest) {
-  assert.ok(entry?.npmPackage && ["automatic", "approval"].includes(entry.npmRelease), "Repository has no enabled, owned npm release channel");
+  assert.ok(entry?.npmPackage && entry.npmRelease === "automatic", "Repository has no enabled, owned npm release channel");
   assert.equal(manifest.name, entry.npmPackage, "Package name differs from the owned npm channel");
   assert.notEqual(manifest.private, true, "Private packages cannot be released");
   versionParts(manifest.version);

@@ -57,7 +57,7 @@ function metadata(latest = "4.0.0") {
 
 // Execute the real CLI entry point, including Git cleanliness, HTTP response handling and workflow outputs.
 // HTTP and publication subprocess boundaries are replaced; this is not real host/OIDC qualification.
-async function invoke(t, fixture, command, { data = metadata(), pulls, commitRecord, draft, releasePages, releaseStatus = 200, status = 200, args = [], environment = {}, published, publishedStatus = 200 } = {}) {
+async function invoke(t, fixture, command, { data = metadata(), commitRecord, draft, releasePages, releaseStatus = 200, status = 200, args = [], environment = {}, published, publishedStatus = 200 } = {}) {
   const { repository, name } = fixture;
   const argv = process.argv;
   const exitCode = process.exitCode;
@@ -92,9 +92,7 @@ async function invoke(t, fixture, command, { data = metadata(), pulls, commitRec
         commit: { verification: { verified: true, reason: "valid" } },
       });
     }
-    assert.equal(String(url), `https://api.github.com/repos/${repository}/commits/${versionRef}/pulls?per_page=100`);
-    return Response.json(pulls ?? [{ merged_at: "2026-10-04T12:00:00Z", base: { ref: "main" }, merge_commit_sha: versionRef,
-      head: { ref: `npm-version/${fixture.trigger}`, repo: { full_name: repository } }, user: { type: "Bot" } }]);
+    assert.fail(`Unexpected GitHub request: ${url}`);
   });
   const logs = [];
   const log = t.mock.method(console, "log", (value) => logs.push(String(value)));
@@ -201,24 +199,18 @@ test("an automatic version's exact reviewed commit can resume its saved draft", 
     "official-version": "9.8.7", "fork-ref": forkRef });
 });
 
-test("a legacy caller can still release a manually versioned merged PR without a release-source input", async (t) => {
+test("manual changes do not authorize release and verification requires the planned release source", async (t) => {
   const f = fixture(t);
-  const result = await invoke(t, f, "plan", { args: ["--source-ref", f.ref] });
+  const result = await invoke(t, f, "plan");
   assert.equal(result.failed, false, result.errors);
-  assert.deepEqual(result.outputs, { release: "true", source: f.ref, version: "4.0.1", "release-source": f.ref,
-    "official-version": "9.8.7", "fork-ref": forkRef });
-  const { directory, candidate } = artifact(f);
-  writeJson(join(directory, "release.json"), candidate);
-  writeFileSync(join(directory, "release-notes.md"), `${candidate.notes}\n`);
-  const verified = await invoke(t, f, "verify", { args: ["--artifact", directory, "--source-ref", f.ref] });
-  assert.equal(verified.failed, false, verified.errors);
-  const invalid = fixture(t);
-  refused(await invoke(t, invalid, "plan", { pulls: [] }), /merged PR to main/);
+  assert.equal(result.outputs.release, "false");
+  rmSync(f.output);
+  refused(await invoke(t, f, "verify", { args: ["--artifact", f.root, "--source-ref", f.ref] }), /requires exact --release-source/);
 });
 
 test("only this automation's exact-commit draft is resumed after npm publication succeeds", async (t) => {
   for (const kind of ["matching", "later-page", "other-source", "unrecognized", "finished", "forbidden"]) {
-    const f = fixture(t);
+    const f = versionCommit(fixture(t));
     const data = metadata("4.0.1");
     data.versions["4.0.1"].dist = { integrity: "sha512-published-candidate" };
     const draft = { draft: kind !== "finished", body: kind === "unrecognized" ? "A maintainer's unrelated draft."
@@ -353,7 +345,7 @@ function artifact(f) {
     return { flavor, ...identity, runtimeLockSha256: "c".repeat(64), runtimeGraphSha256: "d".repeat(64),
       cohort, companions: { typebox: "1.0.0" }, provenance, observation: identity };
   };
-  const candidate = { repository: f.repository, source: f.ref, releaseSource: f.ref, name: f.name, version: f.version, approval: false, filename: packed.filename,
+  const candidate = { repository: f.repository, source: f.ref, releaseSource: f.ref, name: f.name, version: f.version, filename: packed.filename,
     sha256: createHash("sha256").update(readFileSync(tarball)).digest("hex"), integrity: packed.integrity,
     notes: "Fix copying a selected message.", hosts: { official: host("official", { version: "9.8.7", cohort }),
       fork: host("fork", forkReceipt) } };
@@ -612,7 +604,6 @@ test("first-publication npm child alone gets bootstrap auth; a package appearing
   for (const mode of ["existing", "bootstrap", "later", "recovery", "foreign", "integrity"]) {
     await t.test(mode, async (t) => {
       const f = publicationFixture(t, mode === "existing");
-      if (mode === "existing") f.args.splice(f.args.indexOf("--release-source"), 2);
       if (mode === "later") {
         const plan = await invoke(t, f, "plan", { status: 404, data: null });
         assert.equal(plan.failed, false, plan.errors);
@@ -673,14 +664,16 @@ test("successful publication and exact-source recovery wait for several-minute r
 });
 
 test("post-publication verification fails closed on HTTP, identity, integrity and shared visibility expiry", async (t) => {
+  // These failure paths never mutate the retained artifacts. Share only those bytes, not publication state.
+  const existing = publicationFixture(t, true);
+  const scoped = publicationFixture(t);
   for (const kind of ["exact-403", "metadata-503", "network", "identity", "maintainer", "exact-integrity", "metadata-integrity", "exact-expiry", "exact-timeout-expiry", "metadata-expiry",
     "stage-name", "stage-missing-name", "stage-stub", "stage-version", "stage-tag", "stage-integrity", "stage-expiry"]) {
     await t.test(kind, async (t) => {
-      const f = publicationFixture(t, !kind.startsWith("stage-"));
+      const f = kind.startsWith("stage-") ? scoped : existing;
       const boundary = publicationBoundary(t, f);
-      let elapsed = 0;
-      t.mock.method(Date, "now", () => elapsed);
-      t.mock.method(globalThis, "setTimeout", (callback, delay) => { elapsed += delay; callback(); });
+      t.mock.timers.enable({ apis: ["Date"], now: 0 });
+      t.mock.method(globalThis, "setTimeout", (callback, delay) => { t.mock.timers.tick(delay); callback(); });
       let exactRequests = 0;
       let packageRequests = 0;
       const result = await invoke(t, f, "publish", { args: [...f.args, "--qualification", f.qualification], environment: f.environment,
@@ -688,7 +681,7 @@ test("post-publication verification fails closed on HTTP, identity, integrity an
           exactRequests++;
           if (kind === "network") throw new TypeError("fixture network failure");
           if (kind === "exact-timeout-expiry") {
-            elapsed = 900_000;
+            t.mock.timers.tick(900_000);
             const timeoutError = new DOMException("The operation was aborted due to timeout", "TimeoutError");
             throw timeoutError;
           }
@@ -697,7 +690,7 @@ test("post-publication verification fails closed on HTTP, identity, integrity an
           return f.published;
         },
         publishedStatus: () => kind === "exact-403" ? 403
-          : kind === "exact-expiry" || kind === "metadata-expiry" && elapsed < 850_000 ? 404 : 200,
+          : kind === "exact-expiry" || kind === "metadata-expiry" && Date.now() < 850_000 ? 404 : 200,
         status: () => boundary.published && kind === "metadata-503" ? 503 : 200,
         data: () => {
           packageRequests++;
@@ -722,6 +715,7 @@ test("post-publication verification fails closed on HTTP, identity, integrity an
         "stage-version": /stable x.y.z/, "stage-tag": /stable x.y.z/, "stage-integrity": /Published bytes differ/,
         "stage-expiry": /visibility timed out/ };
       refused(result, reasons[kind]);
+      const elapsed = Date.now();
       if (kind === "exact-timeout-expiry") {
         assert.equal(elapsed, 900_000);
         assert.equal(exactRequests, 1);

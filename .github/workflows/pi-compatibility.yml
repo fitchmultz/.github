@@ -31,6 +31,10 @@ on:
         description: Optional native fork-source artifact from this same workflow run
         default: ''
         type: string
+      fork-artifact:
+        description: Prepared fork package from this workflow run, instead of building it again
+        default: ''
+        type: string
       check-published:
         default: false
         type: boolean
@@ -61,7 +65,9 @@ jobs:
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
       fork-ref: ${{ steps.targets.outputs.forkRef }}
-      needs-fork: ${{ steps.targets.outputs.needsFork }}
+      static-matrix: ${{ steps.targets.outputs.static-matrix }}
+      tested-tree: ${{ steps.targets.outputs.testedTree }}
+      official-version: ${{ steps.targets.outputs.officialVersion }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,10 +90,145 @@ jobs:
           FORK_REF: ${{ inputs.fork-ref }}
         run: node scripts/resolve-matrix.mjs
 
+  static:
+    needs: resolve
+    if: >-
+      ${{ needs.resolve.outputs.static-matrix != '{"include":[]}' && (
+        toJSON(github.event.repository.private) == 'false' || (
+          vars.SELF_HOSTED_RUNNERS == 'true' &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+        )
+      ) }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.static-matrix) }}
+    name: ${{ matrix.repo }} / static
+    runs-on: &package-runner >-
+      ${{ toJSON(github.event.repository.private) == 'false' && matrix.os || (
+        startsWith(matrix.os, 'macos-') && fromJSON('["self-hosted","macOS","ARM64"]') ||
+        fromJSON('["self-hosted","Linux","home-linux-isolated"]')
+      ) }}
+    steps:
+      - &checkout-automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ inputs.automation-ref || job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - &checkout-extension
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: extension
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          check-latest: true
+          cache: npm
+          cache-dependency-path: |
+            extension/package-lock.json
+            extension/package.json
+      - &linux-setup
+        name: Configure Linux runner
+        if: runner.os == 'Linux'
+        run: |
+          # Isolated self-hosted VMs block direct UDP DNS (apt/HTTPS use the host proxy) and need overcommit for Oxlint's sparse virtual arenas.
+          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
+            bash automation/scripts/setup-linux-dns.sh
+          else
+            sudo sysctl -w vm.overcommit_memory=1
+          fi
+      - &apt-installer
+        name: Check out the workflow's APT installer for pinned automation
+        id: apt-installer
+        if: runner.os == 'Linux' && inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: /scripts/apt-install.sh
+          sparse-checkout-cone-mode: false
+      - name: Install native skills packages
+        if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
+        timeout-minutes: 5
+        env:
+          APT_INSTALL_ROOT: ${{ steps.apt-installer.outcome == 'success' && 'workflow-source' || 'automation' }}
+        run: bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" jq librsvg2-bin
+      - &skills-d2
+        name: Install D2 for real skills renderer checks
+        if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
+        run: |
+          curl -fsSL https://github.com/d2lang/d2/releases/download/v0.9.0/d2-v0.9.0-linux-amd64.tar.gz -o "$RUNNER_TEMP/d2.tar.gz"
+          printf '%s  %s\n' 5669ddc46b99e942cc96078f4a4e36d5e62103348f4c05179ede27802fdd87a9 "$RUNNER_TEMP/d2.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/d2"
+          tar -xzf "$RUNNER_TEMP/d2.tar.gz" -C "$RUNNER_TEMP/d2"
+          sudo install -m 755 "$(find "$RUNNER_TEMP/d2" -type f -name d2 -print -quit)" /usr/local/bin/d2
+      - &skills-uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
+      - &skills-pmd
+        name: Install PMD for real code-smell helper checks
+        if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/code-smells-pmd"
+          mkdir "$dir"
+          gh api repos/pmd/pmd/releases/latest > "$dir/release.json"
+          jq -e '[.assets[] | select(.name | startswith("pmd-dist-")) | select(.name | endswith("-bin.zip"))] |
+            if length == 1 then .[0] else error("Expected one PMD binary distribution") end' \
+            "$dir/release.json" > "$dir/asset.json"
+          url="$(jq -r .browser_download_url "$dir/asset.json")"
+          digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$dir/asset.json")"
+          curl -fL --retry 1 "$url" -o "$dir/pmd.zip"
+          printf '%s  %s\n' "${digest#sha256:}" "$dir/pmd.zip" | sha256sum -c -
+          unzip -q "$dir/pmd.zip" -d "$dir"
+          bin="$(find "$dir" -type f -path '*/bin/pmd' -print -quit)"
+          "$bin" --version
+          dirname "$bin" >> "$GITHUB_PATH"
+      - &verify-skills
+        name: Verify native skills tools before qualification
+        if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
+        run: |
+          for tool in uv pmd java d2 rsvg-convert jq; do
+            command -v "$tool" || { echo "::error::Missing required pi-agent-skills test tool: $tool"; exit 1; }
+          done
+          uv --version
+          pmd --version
+          java -version
+          d2 --version
+          rsvg-convert --version
+          jq --version
+      - run: npm ci --ignore-scripts
+        working-directory: extension
+      - run: npm run check:static
+        working-directory: extension
+      - name: Record static canary evidence
+        if: ${{ !cancelled() && inputs.check-published }}
+        env:
+          RESULT: ${{ job.status }}
+          REPO: ${{ matrix.repo }}
+          SOURCE: ${{ matrix.ref }}
+        run: |
+          jq -n '{repo:env.REPO, source:env.SOURCE, lane:"static", phase:"static",
+            result:(if env.RESULT == "success" then "passed" else "failed" end)}' > qualification.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && inputs.check-published }}
+        with:
+          name: qualification-${{ matrix.repo }}-static
+          path: qualification.json
+          if-no-files-found: error
+          retention-days: 14
+
   fork-package:
     needs: resolve
     if: >-
-      ${{ needs.resolve.outputs.needs-fork == 'true' && (
+      ${{ inputs.fork-artifact == '' && (
         toJSON(github.event.repository.private) == 'false' || (
           vars.SELF_HOSTED_RUNNERS == 'true' &&
           contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
@@ -103,6 +244,7 @@ jobs:
           path: automation
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: fork
         with:
           repository: fitchmultz/pi
           ref: ${{ needs.resolve.outputs.fork-ref }}
@@ -125,32 +267,29 @@ jobs:
         with:
           name: ${{ inputs.fork-source-artifact }}
           path: fork/.artifacts
-      - name: Resolve the native model-data input before selecting a host cache
+      - name: Restore supplied native model data before hashing the fork inputs
+        if: inputs.fork-source-artifact != ''
         working-directory: fork
-        env:
-          SOURCE_ARTIFACT: ${{ inputs.fork-source-artifact }}
         run: |
-          npm ci --ignore-scripts
-          if [[ -n "$SOURCE_ARTIFACT" ]]; then
-            test "$(git rev-parse HEAD)" = "$(tr -d '\n' < .artifacts/source.commit)"
-            tar -xzf .artifacts/source.tar.gz --strip-components=1
-          else
-            npm run hydrate:model-data
-          fi
+          test "$(git rev-parse HEAD)" = "$(tr -d '\n' < .artifacts/source.commit)"
+          tar -xzf .artifacts/source.tar.gz --strip-components=1
           git diff --exit-code
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: package-cache
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ inputs.automation-ref || job.workflow_sha }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ inputs.automation-ref || job.workflow_sha }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/catalog/sources.snapshot.json.br', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
       - name: Build the exact fork once for all compatibility lanes
         if: steps.package-cache.outputs.cache-hit != 'true'
         working-directory: fork
         env:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          SOURCE_ARTIFACT: ${{ inputs.fork-source-artifact }}
           PI_OFFLINE: '1'
           PI_TELEMETRY: '0'
         run: |
+          npm ci --ignore-scripts --no-audit
+          if [[ -z "$SOURCE_ARTIFACT" ]]; then npm --prefix packages/ai run hydrate-model-data -- --from-snapshot; fi
           npm run build:offline
           node ../automation/scripts/pack-fork.mjs . "$RUNNER_TEMP/fork-package" "$FORK_REF"
           git diff --exit-code
@@ -165,7 +304,7 @@ jobs:
     needs: [resolve, fork-package]
     if: >-
       ${{ !cancelled() && needs.resolve.result == 'success' &&
-      (needs.fork-package.result == 'success' || needs.resolve.outputs.needs-fork == 'false') && (
+      (needs.fork-package.result == 'success' || (inputs.fork-artifact != '' && needs.fork-package.result == 'skipped')) && (
         toJSON(github.event.repository.private) == 'false' || (
           vars.SELF_HOSTED_RUNNERS == 'true' &&
           contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
@@ -175,27 +314,13 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     name: ${{ matrix.repo }} / ${{ matrix.label }} / ${{ matrix.os }} / Node ${{ matrix.node }}
-    runs-on: >-
-      ${{ toJSON(github.event.repository.private) == 'false' && matrix.os || (
-        startsWith(matrix.os, 'macos-') && fromJSON('["self-hosted","macOS","ARM64"]') ||
-        fromJSON('["self-hosted","Linux","home-linux-isolated"]')
-      ) }}
+    runs-on: *package-runner
     timeout-minutes: ${{ matrix.repo == 'pi-subagents' && 120 || matrix.repo == 'pi-agent-browser-native' && 45 || matrix.repo == 'pi-apply-edits' && matrix.os == 'macos-latest' && 45 || 25 }}
     env:
       npm_config_cache: ${{ github.workspace }}/.npm-cache
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ inputs.automation-ref || job.workflow_sha }}
-          path: automation
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ matrix.repository }}
-          ref: ${{ matrix.ref }}
-          path: extension
-          persist-credentials: false
+      - *checkout-automation
+      - *checkout-extension
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: ${{ matrix.node }}
@@ -213,19 +338,10 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         if: matrix.host == 'fork'
         with:
-          name: fork-host-${{ needs.resolve.outputs.fork-ref }}
+          name: ${{ inputs.fork-artifact || format('fork-host-{0}', needs.resolve.outputs.fork-ref) }}
           path: ${{ runner.temp }}/fork-package
-      - name: Check out the workflow's APT installer for pinned automation
-        id: apt-installer
-        if: runner.os == 'Linux' && inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: workflow-source
-          persist-credentials: false
-          sparse-checkout: /scripts/apt-install.sh
-          sparse-checkout-cone-mode: false
+      - *linux-setup
+      - *apt-installer
       - name: Install native offline test prerequisites (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -233,12 +349,6 @@ jobs:
           APT_INSTALL_ROOT: ${{ steps.apt-installer.outcome == 'success' && 'workflow-source' || 'automation' }}
           MATRIX_REPO: ${{ matrix.repo }}
         run: |
-          # Isolated self-hosted VMs block direct UDP DNS (apt/HTTPS use the host proxy) and need overcommit for Oxlint's sparse virtual arenas.
-          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-            bash automation/scripts/setup-linux-dns.sh
-          else
-            sudo sysctl -w vm.overcommit_memory=1
-          fi
           extra=()
           if [[ "$MATRIX_REPO" == "pi-agent-skills" ]]; then
             extra=(jq librsvg2-bin)
@@ -251,47 +361,10 @@ jobs:
           for tool in fd ripgrep zstd; do
             brew list "$tool" >/dev/null 2>&1 || brew install "$tool"
           done
-      - name: Install D2 for real skills renderer checks
-        if: matrix.repo == 'pi-agent-skills'
-        run: |
-          curl -fsSL https://github.com/d2lang/d2/releases/download/v0.9.0/d2-v0.9.0-linux-amd64.tar.gz -o "$RUNNER_TEMP/d2.tar.gz"
-          printf '%s  %s\n' 5669ddc46b99e942cc96078f4a4e36d5e62103348f4c05179ede27802fdd87a9 "$RUNNER_TEMP/d2.tar.gz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/d2"
-          tar -xzf "$RUNNER_TEMP/d2.tar.gz" -C "$RUNNER_TEMP/d2"
-          sudo install -m 755 "$(find "$RUNNER_TEMP/d2" -type f -name d2 -print -quit)" /usr/local/bin/d2
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        if: matrix.repo == 'pi-agent-skills'
-      - name: Install PMD for real code-smell helper checks
-        if: matrix.repo == 'pi-agent-skills'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          dir="$RUNNER_TEMP/code-smells-pmd"
-          mkdir "$dir"
-          gh api repos/pmd/pmd/releases/latest > "$dir/release.json"
-          jq -e '[.assets[] | select(.name | startswith("pmd-dist-")) | select(.name | endswith("-bin.zip"))] |
-            if length == 1 then .[0] else error("Expected one PMD binary distribution") end' \
-            "$dir/release.json" > "$dir/asset.json"
-          url="$(jq -r .browser_download_url "$dir/asset.json")"
-          digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$dir/asset.json")"
-          curl -fL --retry 1 "$url" -o "$dir/pmd.zip"
-          printf '%s  %s\n' "${digest#sha256:}" "$dir/pmd.zip" | sha256sum -c -
-          unzip -q "$dir/pmd.zip" -d "$dir"
-          bin="$(find "$dir" -type f -path '*/bin/pmd' -print -quit)"
-          "$bin" --version
-          dirname "$bin" >> "$GITHUB_PATH"
-      - name: Verify native skills tools before qualification
-        if: matrix.repo == 'pi-agent-skills'
-        run: |
-          for tool in uv pmd java d2 rsvg-convert jq; do
-            command -v "$tool" || { echo "::error::Missing required pi-agent-skills test tool: $tool"; exit 1; }
-          done
-          uv --version
-          pmd --version
-          java -version
-          d2 --version
-          rsvg-convert --version
-          jq --version
+      - *skills-d2
+      - *skills-uv
+      - *skills-pmd
+      - *verify-skills
       - name: Qualify the selected host and consumer artifacts
         shell: bash
         env:
@@ -300,6 +373,7 @@ jobs:
           HOST: ${{ matrix.host }}
           VERSION: ${{ matrix.version }}
           PUBLISHED: ${{ inputs.check-published }}
+          RUNTIME_ONLY: ${{ matrix.hasStatic }}
           PI_COMPAT_LANE_LABEL: ${{ matrix.label }}
           PI_COMPAT_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
         run: |
@@ -308,6 +382,7 @@ jobs:
           if [[ "$HOST" == fork ]]; then target="$RUNNER_TEMP/fork-package"; fi
           extra=()
           if [[ "$PUBLISHED" == true ]]; then extra+=(--published); fi
+          if [[ "$RUNTIME_ONLY" == true ]]; then extra+=(--runtime-only); fi
           mkdir -p "$GITHUB_WORKSPACE/evidence"
           printf 'Qualification inputs only; not a completed qualification or provenance receipt.\nrepo=%s\nsource=%s\nhost=%s\ntarget=%s\nnode=%s\nautomation=%s\n' \
             "$REPO" "$(git -C "$GITHUB_WORKSPACE/extension" rev-parse HEAD)" "$HOST" "$target" \
@@ -332,21 +407,50 @@ jobs:
         contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
       )) && 'compatibility' || 'compatibility - CI not run (no admitted free runner)' }}
     if: >-
-      ${{ always() && (toJSON(github.event.repository.private) == 'false' || (
+      ${{ !cancelled() && (toJSON(github.event.repository.private) == 'false' || (
         needs.resolve.result != 'skipped' &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
         contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
       )) }}
-    needs: [resolve, fork-package, qualify]
+    needs: [resolve, static, fork-package, qualify]
     runs-on: *linux-runner
     steps:
       - name: Require every intended compatibility lane
+        id: gate
         env:
           RESOLVE: ${{ needs.resolve.result }}
+          STATIC: ${{ needs.static.result }}
+          STATIC_REQUIRED: ${{ needs.resolve.outputs.static-matrix != '{"include":[]}' }}
           FORK: ${{ needs.fork-package.result }}
-          NEEDS_FORK: ${{ needs.resolve.outputs.needs-fork }}
+          FORK_ARTIFACT: ${{ inputs.fork-artifact }}
           QUALIFY: ${{ needs.qualify.result }}
         run: |
           test "$RESOLVE" = success
           test "$QUALIFY" = success
-          if [[ "$NEEDS_FORK" == true ]]; then test "$FORK" = success; fi
+          if [[ "$STATIC_REQUIRED" == true ]]; then test "$STATIC" = success; else test "$STATIC" = skipped; fi
+          if [[ -z "$FORK_ARTIFACT" ]]; then test "$FORK" = success; else test "$FORK" = skipped; fi
+      - name: Record the qualified pull request tree and resolved hosts
+        if: >-
+          ${{ !cancelled() && steps.gate.outcome == 'success' &&
+          github.event_name == 'pull_request' && inputs.repository == '' &&
+          inputs.fork-source-artifact == '' && inputs.fork-artifact == '' }}
+        id: receipt
+        env:
+          MATRIX: ${{ needs.resolve.outputs.matrix }}
+          TESTED_TREE: ${{ needs.resolve.outputs.tested-tree }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
+          FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+        run: |
+          jq '{testedSha:.include[0].ref, testedTree:env.TESTED_TREE, prHead:env.PR_HEAD, prBase:env.PR_BASE,
+            officialVersion:env.OFFICIAL_VERSION, forkRef:env.FORK_REF, automationRef:env.AUTOMATION_REF,
+            lanes:[.include[] | {os,host,node}], extra:{}}' <<< "$MATRIX" > qualification-receipt.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() && steps.receipt.outcome == 'success' }}
+        with:
+          name: qualification-receipt
+          path: qualification-receipt.json
+          if-no-files-found: error
+          retention-days: 14

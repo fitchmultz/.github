@@ -35,6 +35,7 @@ const nonFleetExact = new Set([
   "tsconfig.json",
   ".github/actions/npm-publish/action.yml",
   ".github/workflows/npm-release-bump.yml",
+  ".github/workflows/npm-release-coverage.yml",
   ".github/workflows/npm-release-plan.yml",
   ".github/workflows/npm-release-prepare.yml",
   ".github/workflows/npm-release-qualified.yml",
@@ -48,6 +49,7 @@ const nonFleetExact = new Set([
   "scripts/npm-version.mjs",
   "scripts/observe.ts",
   "scripts/release-fetch.mjs",
+  "scripts/release-coverage.mjs",
   "scripts/report-canary.mjs",
 ]);
 const nonFleetPath = (path) => nonFleetExact.has(path)

@@ -11,9 +11,9 @@ CI qualification runs on Apple Silicon macOS and Linux only (never add Windows o
 Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm ownership and release requirements. Workflow names below are relative to `.github/workflows/`.
 
 1. `resolve-hosts.yml` → `scripts/resolve-hosts.mjs` and `scripts/hosts.mjs` freeze official and fork versions. See `test/hosts.test.mjs`.
-2. `pi-compatibility.yml` → `scripts/resolve-matrix.mjs`, `scripts/pack-fork.mjs` and `scripts/qualify.mjs` select jobs, prepare Pi and run package checks and consumer installs. See `test/resolve-matrix.test.mjs`, `test/pack-fork.test.mjs` and `test/qualify-cli.test.mjs`.
+2. `pi-compatibility.yml` → `scripts/resolve-matrix.mjs`, `scripts/pack-fork.mjs` and `scripts/qualify.mjs` select jobs, run optional static checks once, prepare Pi and run per-lane package checks and consumer installs. See `test/resolve-matrix.test.mjs`, `test/pack-fork.test.mjs` and `test/qualify-cli.test.mjs`.
 3. `pi-canary.yml` reuses compatibility checks and passes results to `scripts/report-canary.mjs`. See `test/reports.test.mjs`.
-4. `npm-release-bump.yml` → `scripts/npm-version.mjs` for version reconciliation. `npm-release.yml`, `npm-release-plan.yml`, `npm-release-prepare.yml` and `npm-release-qualified.yml` coordinate `scripts/npm-release.mjs` and `.github/actions/npm-publish/action.yml`. See `test/npm-version*.test.mjs` and `test/npm-release.test.mjs`.
+4. `npm-release-bump.yml` → `scripts/npm-version.mjs` for version reconciliation. `npm-release-coverage.yml` → `scripts/release-coverage.mjs` matches green PR receipts to the version commit’s parent tree and pinned inputs (`test/release-coverage.test.mjs`). `npm-release.yml`, `npm-release-plan.yml`, `npm-release-prepare.yml` and `npm-release-qualified.yml` coordinate `scripts/npm-release.mjs` and `.github/actions/npm-publish/action.yml`. See `test/npm-version*.test.mjs` and `test/npm-release.test.mjs`.
 5. `ci.yml` → `scripts/ci.mjs` determines which repositories to recheck for changes here. See `test/ci.test.mjs`.
 
 ## Documentation map
@@ -24,7 +24,7 @@ Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm
 
 ## Invariants and gotchas
 
-- Change shared behavior here. Caller workflows, package manifests, lockfiles, `check:compat`, live release checks and repository settings belong downstream. `pi-extensions.json` disables Renovate; it doesn't enable Dependabot.
+- Change shared behavior here. Caller workflows, package manifests, lockfiles, `check:compat` or paired `check:static`/`check:runtime`, live release checks and repository settings belong downstream. `pi-extensions.json` disables Renovate; it doesn't enable Dependabot.
 - Reuse resolved host identities across jobs. Missing evidence cannot count as a pass. Only default-branch canary runs may retire removed repositories' trackers. Keep publication limited to configured packages and never overwrite published bytes.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B record in [`docs/code-quality.md`](docs/code-quality.md)). `scripts/check-quality.mjs` enforces strict TypeScript, type-aware Oxlint (with zero disable or `@ts-*` suppression comments), and Oxfmt across the host-selection and quality-tooling scope.
 - `scripts/check-quality.mjs` includes `AGENTS.md`, `docs/code-quality.md` and `docs/development.md` in Oxfmt. `scripts/ci.mjs` skips fleet checks for documentation-only edits.
