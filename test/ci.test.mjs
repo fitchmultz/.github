@@ -7,6 +7,30 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const cli = fileURLToPath(new URL("../scripts/ci.mjs", import.meta.url));
+test("static selects only a different, exact npm pin before installing and checking the extension", (t) => {
+  const workflow = readFileSync(new URL("../.github/workflows/pi-compatibility.yml", import.meta.url), "utf8");
+  const job = workflow.split("\n  static:\n")[1].split(/\n  \w[^ ]*:\n/)[0];
+  const selection = job.match(/- name: Select the extension's npm version\n        run: \|\n((?:          .*\n)+)/);
+  assert.ok(selection);
+  assert.match(job.slice(selection.index), /- run: npm ci --ignore-scripts[\s\S]+- run: npm run check:static/);
+
+  const cwd = mkdtempSync(join(tmpdir(), "static-npm-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "extension"));
+  const path = join(cwd, "github-path");
+  const script = `npm() { if [[ $1 == --version ]]; then echo 11.0.0; else echo "$@"; fi; }\n${selection[1]}`;
+  for (const packageManager of [undefined, "pnpm@10.0.0", "npm@latest", "npm@01.2.3", "npm@1.2.3\n", "npm@11.0.0", "npm@12.2.0"]) {
+    writeFileSync(join(cwd, "extension/package.json"), JSON.stringify({ packageManager }));
+    writeFileSync(path, "");
+    const output = execFileSync("bash", ["-e", "-c", script], {
+      cwd, encoding: "utf8", env: { ...process.env, RUNNER_TEMP: cwd, GITHUB_PATH: path },
+    });
+    const install = packageManager === "npm@12.2.0";
+    assert.equal(output, install ? `install --prefix ${cwd}/package-manager --no-save --ignore-scripts npm@12.2.0\n` : "");
+    assert.equal(readFileSync(path, "utf8"), install ? `${cwd}/package-manager/node_modules/.bin\n` : "");
+  }
+});
+
 const gate = {
   SCOPE: "success",
   HOSTS: "success",

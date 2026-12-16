@@ -204,6 +204,18 @@ jobs:
           d2 --version
           rsvg-convert --version
           jq --version
+      - name: Select the extension's npm version
+        run: |
+          pm="$(node -e '
+            const { packageManager } = require("./extension/package.json");
+            if (typeof packageManager === "string" && /^npm@(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(packageManager)) {
+              console.log(packageManager);
+            }
+          ')"
+          if [[ -n "$pm" && "$pm" != "npm@$(npm --version)" ]]; then
+            npm install --prefix "$RUNNER_TEMP/package-manager" --no-save --ignore-scripts "$pm"
+            echo "$RUNNER_TEMP/package-manager/node_modules/.bin" >> "$GITHUB_PATH"
+          fi
       - run: npm ci --ignore-scripts
         working-directory: extension
       - run: npm run check:static
