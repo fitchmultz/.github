@@ -32,7 +32,7 @@ gh workflow run npm-version.yml --repo fitchmultz/REPO --ref main \
   -f supersede-source=FAILED_VERSION_COMMIT_SHA
 ```
 
-The versioner verifies the version is absent from npm, any GitHub Release is still a draft, and its `npm-release.yml` run failed, then commits a new patch version carrying prior curated notes inside `<!-- npm-release:carried:start/end -->`.
+The versioner verifies the version is absent from npm, any GitHub Release is still a draft, and its `npm-release.yml` run failed (or completed with `publish` skipped), then commits a new patch version carrying prior curated notes inside `<!-- npm-release:carried:start/end -->`.
 
 ## Repository setup
 

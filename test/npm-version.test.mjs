@@ -30,10 +30,10 @@ test("supersession rejects the wrong target, published bytes, and a release run 
     ["wrong source", () => {}, "4.0.1", f.first, /does not match the latest automatic version/],
     ["npm published", (s) => { s.registry.versions["4.0.1"] = { ...s.registry.versions["4.0.0"], version: "4.0.1" }; }, "4.0.1", bump, /already published on npm/],
     ["GitHub published", (s) => { s.releases[1].draft = false; }, "4.0.1", bump, /already published on GitHub/],
-    ["missing run", (s) => { s.runs = []; }, "4.0.1", bump, /requires a failed original main release run/],
-    ["successful run", (s) => { s.runs[0].conclusion = "success"; }, "4.0.1", bump, /requires a failed original main release run/],
-    ["active run", (s) => { s.runs[0].status = "in_progress"; }, "4.0.1", bump, /requires a failed original main release run/],
-    ["other branch", (s) => { s.runs[0].head_branch = "other"; }, "4.0.1", bump, /requires a failed original main release run/],
+    ["missing run", (s) => { s.runs = []; }, "4.0.1", bump, /requires a failed or skipped-publish original main release run/],
+    ["successful run", (s) => { s.runs[0].conclusion = "success"; }, "4.0.1", bump, /requires a failed or skipped-publish original main release run/],
+    ["active run", (s) => { s.runs[0].status = "in_progress"; }, "4.0.1", bump, /requires a failed or skipped-publish original main release run/],
+    ["other branch", (s) => { s.runs[0].head_branch = "other"; }, "4.0.1", bump, /requires a failed or skipped-publish original main release run/],
   ]) await t.test(name, () => {
     f.setState((s) => { Object.assign(s, structuredClone(baseline)); edit(s); });
     const records = f.state().releases;

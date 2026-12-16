@@ -401,7 +401,7 @@ async function reconcile(source, entry, repository, appSlug, versionReviewEnable
             && !jobs.some((job) => (job.name === "publish" || job.name.endsWith(" / publish")) && job.conclusion === "success");
         }
         assert.ok(validRun && (run.conclusion === "failure" || publishSkipped),
-          "Supersession requires a failed original main release run");
+          "Supersession requires a failed or skipped-publish original main release run");
         assert.notEqual(main, recovery.source, "Supersession requires fixed main after the failed automatic version");
         console.log(`Superseding unpublished ${entry.npmPackage}@${recovery.version} from ${recovery.source}; preserving its release records`);
       }
