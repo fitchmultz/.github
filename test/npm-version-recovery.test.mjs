@@ -105,3 +105,23 @@ for (const [event, correctiveNote] of [["push", "- Correct the unpublished relea
     assert.match(git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", ordinaryBump), new RegExp(marker(afterRecovery)));
   });
 }
+
+test("supersession recovers an unpublished release whose workflow concluded success with publish skipped", (t) => {
+  const f = fixture(t);
+  const bump = failedRelease(f);
+  const fixed = f.advance("Fix release publish condition");
+  f.setState((s) => {
+    s.runs[0].conclusion = "success";
+    s.runJobs = [
+      { name: "plan / plan", status: "completed", conclusion: "success" },
+      { name: "Release qualification", status: "completed", conclusion: "success" },
+      { name: "publish", status: "completed", conclusion: "skipped" },
+    ];
+  });
+  success(f.reconcile("workflow_dispatch", ["--supersede-version", "4.0.1", "--supersede-source", bump]));
+  const replacement = f.ref("main");
+  assert.notEqual(replacement, fixed);
+  assert.equal(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${replacement}:package.json`)).version, "4.0.2");
+  const message = git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", replacement);
+  assert.match(message, new RegExp(`<!-- pi-npm-supersedes: 4\\.0\\.1 ${bump} -->`));
+});

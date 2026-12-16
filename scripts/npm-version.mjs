@@ -391,9 +391,17 @@ async function reconcile(source, entry, repository, appSlug, versionReviewEnable
           "Supersession version is already published on GitHub");
         const runs = await request(`actions/workflows/npm-release.yml/runs?head_sha=${recovery.source}&per_page=1`, { token: process.env.GH_TOKEN });
         const run = runs.workflow_runs[0];
-        assert.ok(run?.head_sha === recovery.source && run.head_branch === "main"
-          && ["push", "schedule", "workflow_dispatch"].includes(run.event) && run.status === "completed" && run.conclusion === "failure",
-        "Supersession requires a failed original main release run");
+        const validRun = run?.head_sha === recovery.source && run.head_branch === "main"
+          && ["push", "schedule", "workflow_dispatch"].includes(run.event) && run.status === "completed";
+        let publishSkipped = false;
+        if (validRun && run.conclusion === "success" && run.id) {
+          const jobPages = await request(`actions/runs/${run.id}/jobs?per_page=100`, { token: process.env.GH_TOKEN, paginate: true });
+          const jobs = jobPages.flatMap((page) => page.jobs ?? []);
+          publishSkipped = jobs.some((job) => job.name === "publish" && job.status === "completed" && job.conclusion === "skipped")
+            && !jobs.some((job) => (job.name === "publish" || job.name.endsWith(" / publish")) && job.conclusion === "success");
+        }
+        assert.ok(validRun && (run.conclusion === "failure" || publishSkipped),
+          "Supersession requires a failed original main release run");
         assert.notEqual(main, recovery.source, "Supersession requires fixed main after the failed automatic version");
         console.log(`Superseding unpublished ${entry.npmPackage}@${recovery.version} from ${recovery.source}; preserving its release records`);
       }
