@@ -482,7 +482,7 @@ async function publish() {
     }
     if (!release) {
       release = api("releases", { tag_name: tag, name: `${candidate.name} ${candidate.version}`, draft: true,
-        body: `${candidate.notes}\n\n${sourceMarker(candidate.releaseSource)}\n<!-- pi-npm-release: ${candidate.source} ${candidate.integrity} -->\n\n[Release verification](https://github.com/${repository}/actions/runs/${process.env.GITHUB_RUN_ID})\n` });
+        body: `${candidate.notes}\n\n${sourceMarker(candidate.releaseSource ?? candidate.source)}\n<!-- pi-npm-release: ${candidate.source} ${candidate.integrity} -->\n\n[Release verification](https://github.com/${repository}/actions/runs/${process.env.GITHUB_RUN_ID})\n` });
     }
     const receipt = `verification-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}.json`;
     cpSync(join(directory, "release.json"), join(root, receipt));
