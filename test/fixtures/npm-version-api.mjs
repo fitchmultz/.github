@@ -147,6 +147,7 @@ globalThis.fetch = async (input, options = {}) => {
     return new Response(null, { status: 204 });
   }
   if (/^actions\/runs\/\d+\/artifacts$/.test(path)) return json({ artifacts: data.artifacts ?? [] });
+  if (/^actions\/runs\/\d+\/jobs$/.test(path)) return json({ jobs: data.runJobs ?? [] });
   if (/^actions\/runs\/\d+\/rerun(?:-failed-jobs)?$/.test(path)) return new Response(null, { status: 201 });
   throw new Error(`Unexpected GitHub request: ${options.method ?? "GET"} ${url}`);
 };
