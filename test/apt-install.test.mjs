@@ -16,13 +16,17 @@ import test from "node:test";
 
 const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.url));
 
-function harness(t, { systemd = true, hosted = false, updateStatus = 0 } = {}) {
+function harness(
+  t,
+  { systemd = true, hosted = false, updateStatus = 0, useLockRoot = true, installed = null } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "pi-apt-install-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, "bin");
   const lockRoot = join(root, "fs");
   const systemdRoot = join(root, "systemd");
   const log = join(root, "events.log");
+  const dpkgLog = join(root, "dpkg-query.log");
   const realPythonResult = spawnSync("bash", ["-c", "command -v python3"], {
     encoding: "utf8",
     env: { PATH: "/usr/bin:/bin" },
@@ -50,19 +54,64 @@ function harness(t, { systemd = true, hosted = false, updateStatus = 0 } = {}) {
     chmodSync(target, 0o755);
   };
 
-  writeTool("sudo", 'exec "$@"');
+  if (useLockRoot) {
+    writeTool("sudo", 'exec "$@"');
+  } else {
+    writeTool(
+      "sudo",
+      `case "\${1:-}" in
+  systemctl|systemd-run|apt-get) exec "$@" ;;
+  python3|rm) printf 'sudo %s\\n' "$1" >> "${log}"; exit 0 ;;
+  *) printf 'unexpected sudo: %s\\n' "$*" >&2; exit 99 ;;
+esac`,
+    );
+  }
   writeTool("systemctl", `printf 'systemctl %s\\n' "$*" >> "${log}"`);
   writeTool("systemd-run", `printf 'systemd-run %s\\n' "$*" >> "${log}"`);
   writeTool("dpkg", '[[ "$*" == "--print-architecture" ]]\nprintf "amd64\\n"');
   writeTool("apt-get", `printf 'apt-get %s\\n' "$*" >> "${log}"
 if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi`);
+  if (installed !== null) {
+    const statusFile = join(root, "dpkg-status.tsv");
+    const lines = Object.entries(installed).map(([pkg, status]) => `${pkg}\t${status}`);
+    writeFileSync(statusFile, lines.length ? `${lines.join("\n")}\n` : "");
+    writeTool(
+      "dpkg-query",
+      `if [[ "$#" -lt 4 || "$1" != "-W" || "$2" != '-f=\${Status}\\n' || "$3" != "--" ]]; then
+  printf 'unexpected dpkg-query args: %s\\n' "$*" >&2
+  exit 2
+fi
+shift 3
+printf '%s\\n' "$*" >> "${dpkgLog}"
+rc=0
+seen=()
+for want in "$@"; do
+  dup=0
+  for prev in "\${seen[@]:-}"; do
+    if [[ "$prev" == "$want" ]]; then dup=1; break; fi
+  done
+  if [[ "$dup" -eq 1 ]]; then continue; fi
+  seen+=("$want")
+  found=0
+  while IFS=$'\\t' read -r pkg status; do
+    if [[ "$pkg" == "$want" ]]; then
+      printf '%s\\n' "$status"
+      found=1
+      break
+    fi
+  done < "${statusFile}"
+  if [[ "$found" -eq 0 ]]; then rc=1; fi
+done
+exit "$rc"`,
+    );
+  }
 
   const env = {
     PATH: `${bin}:/usr/bin:/bin`,
     HOME: root,
     PI_APT_SYSTEMD_ROOT: systemdRoot,
-    PI_APT_LOCK_ROOT: lockRoot,
     RUNNER_ENVIRONMENT: hosted ? "github-hosted" : "self-hosted",
+    ...(useLockRoot ? { PI_APT_LOCK_ROOT: lockRoot } : {}),
   };
 
   return {
@@ -74,6 +123,7 @@ if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi`);
     log,
     run: (...packages) => spawnSync("bash", [script, ...packages], { encoding: "utf8", env }),
     events: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []),
+    dpkgQueries: () => (existsSync(dpkgLog) ? readFileSync(dpkgLog, "utf8").trim().split("\n") : []),
   };
 }
 
@@ -212,5 +262,103 @@ os.close(dpkg_fd)`,
     "contended holder released",
     "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y zstd",
+  ]);
+});
+
+test("skips systemd, locks, sudo, and apt-get when all plain packages are already installed", (t) => {
+  const h = harness(t, {
+    useLockRoot: false,
+    installed: {
+      "fd-find": "install ok installed",
+      ripgrep: "install ok installed",
+      "libcap2-bin": "install ok installed",
+    },
+  });
+  const result = h.run("fd-find", "ripgrep", "libcap2-bin", "fd-find");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(h.dpkgQueries(), ["fd-find ripgrep libcap2-bin fd-find"]);
+  assert.deepEqual(h.events(), []);
+});
+
+test("falls through to apt-get update and install when a package is missing or not fully installed", (t) => {
+  const missing = harness(t, {
+    systemd: false,
+    useLockRoot: false,
+    installed: { "fd-find": "install ok installed" },
+  });
+  const missingResult = missing.run("fd-find", "ripgrep");
+  assert.equal(missingResult.status, 0, missingResult.stderr);
+  assert.deepEqual(missing.dpkgQueries(), ["fd-find ripgrep"]);
+  assert.deepEqual(missing.events(), [
+    "sudo python3",
+    "sudo rm",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+    "apt-get -o Acquire::Retries=3 install -y fd-find ripgrep",
+  ]);
+
+  const configFilesOnly = harness(t, {
+    systemd: false,
+    useLockRoot: false,
+    installed: {
+      "fd-find": "install ok installed",
+      zstd: "deinstall ok config-files",
+    },
+  });
+  const partialResult = configFilesOnly.run("fd-find", "zstd");
+  assert.equal(partialResult.status, 0, partialResult.stderr);
+  assert.deepEqual(configFilesOnly.dpkgQueries(), ["fd-find zstd"]);
+  assert.deepEqual(configFilesOnly.events(), [
+    "sudo python3",
+    "sudo rm",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+    "apt-get -o Acquire::Retries=3 install -y fd-find zstd",
+  ]);
+});
+
+test("falls through for flags, version specifiers, .deb paths, and PI_APT_LOCK_ROOT", (t) => {
+  const nonPlainCases = [
+    ["--no-install-recommends", "zstd"],
+    ["zstd=1.5.5+dfsg2-2build1"],
+    ["zstd", "zstd=1.5.5+dfsg2-2build1"],
+    ["./local.deb"],
+    ["local.deb"],
+  ];
+  for (const args of nonPlainCases) {
+    const h = harness(t, {
+      systemd: false,
+      useLockRoot: false,
+      installed: {
+        zstd: "install ok installed",
+        "--no-install-recommends": "install ok installed",
+        "zstd=1.5.5+dfsg2-2build1": "install ok installed",
+        "./local.deb": "install ok installed",
+        "local.deb": "install ok installed",
+      },
+    });
+    const result = h.run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(h.dpkgQueries(), []);
+    assert.deepEqual(h.events(), [
+      "sudo python3",
+      "sudo rm",
+      "apt-get -o Acquire::Retries=3 update --error-on=any",
+      `apt-get -o Acquire::Retries=3 install -y ${args.join(" ")}`,
+    ]);
+  }
+
+  const locked = harness(t, {
+    systemd: false,
+    useLockRoot: true,
+    installed: {
+      "fd-find": "install ok installed",
+      ripgrep: "install ok installed",
+    },
+  });
+  const lockedResult = locked.run("fd-find", "ripgrep");
+  assert.equal(lockedResult.status, 0, lockedResult.stderr);
+  assert.deepEqual(locked.dpkgQueries(), []);
+  assert.deepEqual(locked.events(), [
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+    "apt-get -o Acquire::Retries=3 install -y fd-find ripgrep",
   ]);
 });
