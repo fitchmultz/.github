@@ -1,3 +1,4 @@
+import { isRecord, readArray } from "./common.mjs";
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -22,7 +23,9 @@ Examples:
 Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or failed gate.
   -h, --help  Show this help`;
 
-const git = (...args) => execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+/** @param {...string} args */
+const git = (...args) =>
+  execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
 const smokeRepo = "pi-fitch-kit";
 const nonFleetExact = new Set([
   "AGENTS.md",
@@ -45,23 +48,40 @@ const nonFleetExact = new Set([
   "scripts/oxlint-ts-comments.mjs",
   "scripts/npm-package.mjs",
   "scripts/npm-release-core.mjs",
+  "scripts/npm-release-evidence.mjs",
+  "scripts/npm-version-files.mjs",
   "scripts/npm-release.mjs",
   "scripts/npm-version.mjs",
-  "scripts/observe.ts",
+  "scripts/observer/observe.ts",
+  "scripts/observer/tsconfig.json",
   "scripts/release-fetch.mjs",
   "scripts/release-coverage.mjs",
   "scripts/report-canary.mjs",
 ]);
-const nonFleetPath = (path) => nonFleetExact.has(path)
-  || path.startsWith("docs/")
-  || path.startsWith(".github/readme/")
-  || path.startsWith("test/");
+/** @param {string} path */
+const nonFleetPath = (path) =>
+  nonFleetExact.has(path) ||
+  path.startsWith("docs/") ||
+  path.startsWith(".github/readme/") ||
+  path.startsWith("test/");
+/** @param {string} path */
 const ciWiringPath = (path) => path === ".github/workflows/ci.yml" || path === "scripts/ci.mjs";
 
-function compatibilityEntry({ repo, kind, npmPackage, npmRelease, os, nodes, extraPlatforms, contractTimeoutMs }) {
+/** @param {Record<string,unknown>&{repo:string}} entry */
+function compatibilityEntry({
+  repo,
+  kind,
+  npmPackage,
+  npmRelease,
+  os,
+  nodes,
+  extraPlatforms,
+  contractTimeoutMs,
+}) {
   return { repo, kind, npmPackage, npmRelease, os, nodes, extraPlatforms, contractTimeoutMs };
 }
 
+/** @param {string} revision */
 function readFleet(revision) {
   let raw;
   try {
@@ -69,49 +89,94 @@ function readFleet(revision) {
   } catch {
     return null;
   }
+  /** @type {unknown} */
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return null;
   }
-  if (!Array.isArray(parsed) || !parsed.length) return null;
-  const seen = new Set();
-  for (const entry of parsed) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
-    if (typeof entry.repo !== "string" || !/^[A-Za-z0-9._-]+$/.test(entry.repo) || seen.has(entry.repo)) return null;
-    seen.add(entry.repo);
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return null;
   }
-  return parsed;
+  const seen = new Set();
+  const entries = [];
+  for (const entry of readArray(parsed)) {
+    if (!isRecord(entry)) {
+      return null;
+    }
+    if (
+      typeof entry.repo !== "string" ||
+      !/^[A-Za-z0-9._-]+$/.test(entry.repo) ||
+      seen.has(entry.repo)
+    ) {
+      return null;
+    }
+    seen.add(entry.repo);
+    entries.push(compatibilityEntry({ ...entry, repo: entry.repo }));
+  }
+  return entries;
 }
 
+/** @param {string} before @param {string} head */
 function diffFleet(before, head) {
   const beforeFleet = readFleet(before);
   const headFleet = readFleet(head);
-  if (!beforeFleet || !headFleet) return "all";
-  const beforeMap = new Map(beforeFleet.map((entry) => [entry.repo, compatibilityEntry(entry)]));
+  if (!beforeFleet || !headFleet) {
+    return "all";
+  }
+  const beforeMap = new Map(beforeFleet.map((entry) => [entry.repo, entry]));
   return headFleet
-    .filter((entry) => !beforeMap.has(entry.repo) || !isDeepStrictEqual(beforeMap.get(entry.repo), compatibilityEntry(entry)))
+    .filter(
+      (entry) => !beforeMap.has(entry.repo) || !isDeepStrictEqual(beforeMap.get(entry.repo), entry),
+    )
     .map((entry) => `fitchmultz/${entry.repo}`);
 }
 
+/** @param {{event?:string,base?:string,head?:string}} values */
 function scope(values) {
   if (values.event === "workflow_dispatch") {
-    return { fleetRequired: true, fleetRepository: "all", reason: "Manual dispatch requires full qualification.", files: [] };
+    return {
+      fleetRequired: true,
+      fleetRepository: "all",
+      reason: "Manual dispatch requires full qualification.",
+      files: [],
+    };
   }
-  if (!["pull_request", "push"].includes(values.event)) throw new Error("Event must be pull_request, push or workflow_dispatch");
-  for (const name of ["base", "head"]) {
-    if (!/^[a-f0-9]{40}$/.test(values[name] ?? "")) throw new Error(`${name} must be a full commit SHA`);
-    git("rev-parse", "--verify", `${values[name]}^{commit}`);
+  if (values.event !== "pull_request" && values.event !== "push") {
+    throw new Error("Event must be pull_request, push or workflow_dispatch");
   }
-  const before = values.event === "pull_request" ? git("merge-base", values.base, values.head).trim() : values.base;
+  const base = verifiedRevision("base", values.base);
+  const head = verifiedRevision("head", values.head);
+  const before = values.event === "pull_request" ? git("merge-base", base, head).trim() : base;
   // NUL preserves unusual filenames; disabling rename detection retains deleted runtime paths.
-  const files = git("diff", "--name-only", "-z", "--no-renames", before, values.head, "--").split("\0").filter(Boolean);
-  if (!files.length) {
-    return { fleetRequired: true, fleetRepository: "all", reason: "No changed paths to prove a fast-path scope.", files };
+  const files = git("diff", "--name-only", "-z", "--no-renames", before, head, "--")
+    .split("\0")
+    .filter(Boolean);
+  return changedScope(files, before, head);
+}
+/** @param {string} name @param {string|undefined} value */
+function verifiedRevision(name, value) {
+  if (value === undefined || !/^[a-f0-9]{40}$/.test(value)) {
+    throw new Error(`${name} must be a full commit SHA`);
   }
-  const fullFleetPaths = files.filter((path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json");
-  if (fullFleetPaths.length) {
+  git("rev-parse", "--verify", `${value}^{commit}`);
+  return value;
+}
+/** @param {string[]} files @param {string} before @param {string} head */
+function changedScope(files, before, head) {
+  if (files.length === 0) {
+    return {
+      fleetRequired: true,
+      fleetRepository: "all",
+      reason: "No changed paths to prove a fast-path scope.",
+      files,
+    };
+  }
+  const fullFleetPaths = files.filter(
+    (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json",
+  );
+  if (fullFleetPaths.length > 0) {
     const paths = fullFleetPaths.map((path) => JSON.stringify(path)).join(", ");
     return {
       fleetRequired: true,
@@ -120,10 +185,14 @@ function scope(values) {
       files,
     };
   }
+  return targetFleet(files, before, head);
+}
+/** @param {string[]} files @param {string} before @param {string} head */
+function targetFleet(files, before, head) {
   const targeted = new Set();
   const reasons = [];
   if (files.includes("fleet.json")) {
-    const fleetDiff = diffFleet(before, values.head);
+    const fleetDiff = diffFleet(before, head);
     if (fleetDiff === "all") {
       return {
         fleetRequired: true,
@@ -132,14 +201,18 @@ function scope(values) {
         files,
       };
     }
-    for (const repo of fleetDiff) targeted.add(repo);
-    if (fleetDiff.length) reasons.push(`fleet.json compatibility entries changed (${fleetDiff.join(", ")})`);
+    for (const repo of fleetDiff) {
+      targeted.add(repo);
+    }
+    if (fleetDiff.length > 0) {
+      reasons.push(`fleet.json compatibility entries changed (${fleetDiff.join(", ")})`);
+    }
   }
   const wiringPaths = targeted.size === 0 ? files.filter(ciWiringPath) : [];
-  if (wiringPaths.length) {
+  if (wiringPaths.length > 0) {
     const paths = wiringPaths.map((path) => JSON.stringify(path)).join(", ");
-    const headFleet = readFleet(values.head);
-    if (!headFleet?.some((entry) => entry.repo === smokeRepo)) {
+    const headFleet = readFleet(head);
+    if (headFleet?.some((entry) => entry.repo === smokeRepo) !== true) {
       return {
         fleetRequired: true,
         fleetRepository: "all",
@@ -150,7 +223,7 @@ function scope(values) {
     targeted.add(`fitchmultz/${smokeRepo}`);
     reasons.push(`CI wiring changed (${paths})`);
   }
-  if (targeted.size) {
+  if (targeted.size > 0) {
     const fleetRepository = [...targeted].join(",");
     return {
       fleetRequired: true,
@@ -167,57 +240,103 @@ function scope(values) {
   };
 }
 
-function check() {
+function requiredFleet() {
   for (const name of ["SCOPE", "HOSTS", "TESTS", "CONFIGURATION"]) {
-    if (process.env[name] !== "success") throw new Error(`${name} must succeed (received ${JSON.stringify(process.env[name])})`);
+    if (process.env[name] !== "success") {
+      throw new Error(`${name} must succeed (received ${JSON.stringify(process.env[name])})`);
+    }
   }
+  return fleetSelection();
+}
+function fleetSelection() {
   const required = process.env.FLEET_REQUIRED;
-  if (!["true", "false"].includes(required)) throw new Error("FLEET_REQUIRED must be explicitly true or false");
+  if (required !== "true" && required !== "false") {
+    throw new Error("FLEET_REQUIRED must be explicitly true or false");
+  }
   const repository = process.env.FLEET_REPOSITORY ?? (required === "true" ? "all" : "");
   if (required === "false" && repository !== "") {
-    throw new Error(`FLEET_REPOSITORY must be empty when FLEET_REQUIRED=false (received ${JSON.stringify(repository)})`);
+    throw new Error(
+      `FLEET_REPOSITORY must be empty when FLEET_REQUIRED=false (received ${JSON.stringify(repository)})`,
+    );
   }
   if (required === "true" && repository === "") {
-    throw new Error("FLEET_REPOSITORY must name a target repository or all when FLEET_REQUIRED=true");
+    throw new Error(
+      "FLEET_REPOSITORY must name a target repository or all when FLEET_REQUIRED=true",
+    );
   }
+  return { required, repository };
+}
+function check() {
+  const { required, repository } = requiredFleet();
   const fleet = process.env.FLEET;
   // A push to main is smoke-only: its pull request already qualified the same content, and the daily canary re-qualifies.
   const pushSkip = required === "true" && process.env.EVENT === "push" && fleet === "skipped";
-  if (fleet !== "success" && !(required === "false" && fleet === "skipped") && !pushSkip) {
-    throw new Error(`Fleet must succeed${required === "false" || pushSkip ? " or be intentionally skipped" : ""} (received ${JSON.stringify(fleet)})`);
+  const allowSkip = required === "false" || process.env.EVENT === "push";
+  if (fleet !== "success" && !(allowSkip && fleet === "skipped")) {
+    throw new Error(
+      `Fleet must succeed${required === "false" ? " or be intentionally skipped" : ""} (received ${JSON.stringify(fleet)})`,
+    );
   }
   if (pushSkip) {
     return "Automation passed. Fleet intentionally skipped on the main push; the pull request run qualified this content and the daily canary re-qualifies.";
   }
-  if (fleet === "skipped") return "Automation passed. Fleet intentionally skipped; this is not fleet qualification.";
+  if (fleet === "skipped") {
+    return "Automation passed. Fleet intentionally skipped; this is not fleet qualification.";
+  }
+  return fleetPassed(repository);
+}
+/** @param {string} repository */
+function fleetPassed(repository) {
   return repository === "all" || repository === ""
     ? "Automation passed, including full fleet qualification."
     : `Automation passed, including targeted fleet qualification (${repository}).`;
 }
 
-try {
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-    event: { type: "string" }, base: { type: "string" }, head: { type: "string" }, help: { type: "boolean", short: "h" },
-  } });
-  if (values.help) console.log(help);
-  else {
-    if (positionals.length !== 1 || !["scope", "check"].includes(positionals[0])) throw new Error("Choose scope or check; use --help for usage");
+/** @param {ReturnType<typeof scope>} plan */
+function reportScope(plan) {
+  if (process.env.GITHUB_OUTPUT !== undefined && process.env.GITHUB_OUTPUT !== "") {
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `fleet-required=${plan.fleetRequired}\nfleet-repository=${plan.fleetRepository}\n`,
+    );
+  }
+  console.log(JSON.stringify(plan, null, 2));
+  return `Fleet required: **${plan.fleetRequired}**${plan.fleetRepository !== "" ? ` (\`${plan.fleetRepository}\`)` : ""}. ${plan.reason}`;
+}
+function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      event: { type: "string" },
+      base: { type: "string" },
+      head: { type: "string" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  if (values.help === true) {
+    console.log(help);
+  } else {
+    if (positionals.length !== 1 || !["scope", "check"].includes(positionals[0] ?? "")) {
+      throw new Error("Choose scope or check; use --help for usage");
+    }
     let summary;
     if (positionals[0] === "scope") {
-      const plan = scope(values);
-      if (process.env.GITHUB_OUTPUT) {
-        appendFileSync(process.env.GITHUB_OUTPUT, `fleet-required=${plan.fleetRequired}\nfleet-repository=${plan.fleetRepository}\n`);
-      }
-      console.log(JSON.stringify(plan, null, 2));
-      summary = `Fleet required: **${plan.fleetRequired}**${plan.fleetRepository ? ` (\`${plan.fleetRepository}\`)` : ""}. ${plan.reason}`;
+      summary = reportScope(scope(values));
     } else {
-      if (values.event !== undefined || values.base !== undefined || values.head !== undefined) throw new Error("check takes no options");
+      if ([values.event, values.base, values.head].some((value) => value !== undefined)) {
+        throw new Error("check takes no options");
+      }
       summary = check();
       console.log(summary);
     }
-    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+    if (process.env.GITHUB_STEP_SUMMARY !== undefined && process.env.GITHUB_STEP_SUMMARY !== "") {
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+    }
   }
+}
+try {
+  main();
 } catch (error) {
-  console.error(error.message);
+  console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
 }

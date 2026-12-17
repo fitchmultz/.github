@@ -20,6 +20,7 @@ const hasToolchain =
   existsSync(join(repoRoot, "node_modules/oxfmt/bin/oxfmt")) &&
   existsSync(join(repoRoot, "node_modules/typescript/bin/tsc"));
 
+/** @param {import("node:test").TestContext} t */
 function qualityFixture(t) {
   const root = mkdtempSync(join(tmpdir(), "pi-quality-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -28,6 +29,7 @@ function qualityFixture(t) {
     ".oxfmtrc.json",
     "tsconfig.json",
     "package.json",
+    "fleet.json",
     "AGENTS.md",
     "docs",
     "scripts",
@@ -36,7 +38,9 @@ function qualityFixture(t) {
   }
   symlinkSync(join(repoRoot, "node_modules"), join(root, "node_modules"), "dir");
   const commonPath = join(root, "scripts/common.mjs");
+  const observerPath = join(root, "scripts/observer/observe.ts");
   const originalCommon = readFileSync(commonPath, "utf8");
+  /** @param {string} content */
   const runQuality = (content) => {
     writeFileSync(commonPath, content);
     return spawnSync(process.execPath, ["scripts/check-quality.mjs"], {
@@ -44,14 +48,14 @@ function qualityFixture(t) {
       encoding: "utf8",
     });
   };
-  return { originalCommon, runQuality };
+  return { originalCommon, runQuality, observerPath };
 }
 
-test(
+await test(
   "strict quality gate rejects @ts-* suppression comments and disable directives in checked .mjs files",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
-    const { originalCommon, runQuality } = qualityFixture(t);
+    const { originalCommon, runQuality, observerPath } = qualityFixture(t);
 
     const allowed = runQuality(`// @ts-check\n${originalCommon}`);
     assert.equal(allowed.status, 0, `${allowed.stdout}\n${allowed.stderr}`);
@@ -95,5 +99,9 @@ test(
     );
     assert.equal(bypassedDirective.status, 1, bypassedDirective.stdout);
     assert.match(bypassedDirective.stdout, /^directives: exit 1$/m, bypassedDirective.stdout);
+    writeFileSync(observerPath, `// @TS-NOCHECK\n${readFileSync(observerPath, "utf8")}`);
+    const observer = runQuality(originalCommon);
+    assert.equal(observer.status, 1, observer.stdout);
+    assert.match(observer.stdout, /repo-policy.*ban-ts-comment/, observer.stdout);
   },
 );

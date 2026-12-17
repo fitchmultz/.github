@@ -5,11 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-test("host selection help needs no arguments; invalid invocations fail before installing a host", (t) => {
+await test("host selection help needs no arguments; invalid invocations fail before installing a host", (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-select-host-cli-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "host");
-  const invoke = (...args) => spawnSync(process.execPath, ["scripts/select-development-host.mjs", ...args], { encoding: "utf8" });
+  /** @param {...string} args */
+  const invoke = (...args) =>
+    spawnSync(process.execPath, ["scripts/select-development-host.mjs", ...args], {
+      encoding: "utf8",
+    });
   for (const flag of ["-h", "--help"]) {
     const result = invoke(flag);
     assert.equal(result.status, 0, result.stderr);
