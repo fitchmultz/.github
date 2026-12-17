@@ -4,38 +4,62 @@ import timers from "node:timers/promises";
 const TRANSIENT_STATUSES = new Set([502, 503, 504]);
 const RETRY_DELAYS_MS = [200, 600];
 
-export async function releaseFetch(service, input, options = {}) {
+/** @param {string} service @param {string|URL} input */
+function requestUrl(service, input) {
   // Native fetch echoes invalid or credential-bearing URLs in its errors.
-  assert.ok(URL.canParse(input), `${service} request URL is invalid`);
+  assert.ok(URL.canParse(String(input)), `${service} request URL is invalid`);
   const url = new URL(input);
-  assert.ok(!url.username && !url.password, `${service} request URL must not contain credentials`);
-  const method = (options.method ?? "GET").toUpperCase();
-  const retryable = method === "GET" || method === "HEAD";
-  const delays = retryable ? RETRY_DELAYS_MS : [];
+  assert.ok(
+    url.username === "" && url.password === "",
+    `${service} request URL must not contain credentials`,
+  );
+  return url;
+}
+/** @param {number|undefined} delay @param {AbortSignal|null|undefined} signal */
+async function retryAfter(delay, signal) {
+  if (delay === undefined || signal?.aborted === true) {
+    return false;
+  }
+  try {
+    await timers.setTimeout(delay, undefined, signal ? { signal } : {});
+    return true;
+  } catch {
+    // An abort during backoff preserves the original response or transport failure.
+    return false;
+  }
+}
+
+/** @param {Response} response @param {number|undefined} delay @param {AbortSignal|null|undefined} signal */
+function shouldRetry(response, delay, signal) {
+  return TRANSIENT_STATUSES.has(response.status) && delay !== undefined && signal?.aborted !== true;
+}
+/** @param {string} service @param {string | URL} input @param {NonNullable<Parameters<typeof fetch>[1]>} [options] */
+export async function releaseFetch(service, input, options = {}) {
+  const method = options.method ?? "GET";
+  const url = requestUrl(service, input);
+  const delays = ["GET", "HEAD"].includes(method.toUpperCase()) ? RETRY_DELAYS_MS : [];
   for (let attempt = 0; ; attempt++) {
     let response;
     try {
       response = await fetch(input, options);
     } catch (cause) {
-      if (attempt < delays.length && !options.signal?.aborted) {
-        try {
-          await timers.setTimeout(delays[attempt], undefined, { signal: options.signal });
-          continue;
-        } catch {
-          // Caller signal aborted while waiting; fall through and report the transport failure.
-        }
-      }
-      throw new Error(`${service} ${options.method ?? "GET"} ${url.origin}${url.pathname}: transport failed`, { cause });
-    }
-    if (TRANSIENT_STATUSES.has(response.status) && attempt < delays.length && !options.signal?.aborted) {
-      await response.body?.cancel().catch(() => {});
-      try {
-        await timers.setTimeout(delays[attempt], undefined, { signal: options.signal });
+      const delay = delays[attempt];
+      if (await retryAfter(delay, options.signal)) {
         continue;
-      } catch {
-        return response;
       }
+      throw new Error(`${service} ${method} ${url.origin}${url.pathname}: transport failed`, {
+        cause,
+      });
     }
-    return response;
+    const delay = delays[attempt];
+    if (!shouldRetry(response, delay, options.signal)) {
+      return response;
+    }
+    await response.body?.cancel().catch(() => {
+      /* Disposal failure does not prevent a retry. */
+    });
+    if (!(await retryAfter(delay, options.signal))) {
+      return response;
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
@@ -268,11 +269,10 @@ function publishedIntegrity(entry, name, release) {
   const published = release.packages[name];
   assert.ok(published, `Official lock contains an unpublished cohort member: ${name}`);
   assert.equal(entry.version, release.version, `Official lock version mismatch: ${name}`);
-  assert.equal(entry.resolved, published.dist.tarball, `Official lock artifact mismatch: ${name}`);
+  assert.ok(entry.resolved === published.dist.tarball, `Official lock artifact mismatch: ${name}`);
   for (const key of cohortDeclarations) {
-    assert.deepEqual(
-      entry[key] ?? {},
-      published[key] ?? {},
+    assert.ok(
+      isDeepStrictEqual(entry[key] ?? {}, published[key] ?? {}),
       `Official lock declaration mismatch: ${name}/${key}`,
     );
   }
@@ -346,9 +346,8 @@ async function officialInstaller(release) {
       `https://raw.githubusercontent.com/earendil-works/pi/${sourceRef}/packages/coding-agent/install-lock/${source}`,
       {},
     );
-    assert.equal(
-      digest(locked),
-      digest(bytes),
+    assert.ok(
+      digest(locked) === digest(bytes),
       "Official installer differs from its release's source lock",
     );
   }
@@ -362,9 +361,8 @@ async function officialInstaller(release) {
   const root = readRecord(packages[""], "Invalid official installer lock");
   assert.equal(root.version, release.version);
   assert.deepEqual(root.dependencies, manifest.dependencies);
-  assert.deepEqual(
-    freezeOfficialLock(packages, release),
-    release.cohort,
+  assert.ok(
+    isDeepStrictEqual(freezeOfficialLock(packages, release), release.cohort),
     "Official installer cohort differs from the resolved release",
   );
   return {
@@ -447,7 +445,7 @@ export function hostIdentity(directory, env = process.env) {
   for (const [name, member] of cohortVersions(dependencies)) {
     const previous = cohort[name];
     if (previous !== undefined) {
-      assert.equal(previous, member, `Mixed host versions of ${name}`);
+      assert.ok(previous === member, `Mixed host versions of ${name}`);
     }
     cohort[name] = member;
   }
@@ -561,7 +559,10 @@ export function verifyForkArtifact(target) {
   for (const pkg of packages) {
     verifyForkPackage(target, pkg, artifactPackages);
   }
-  assert.equal(artifactPackages.length, packages.length);
+  assert.ok(
+    artifactPackages.length === packages.length,
+    "Fork package count differs from manifest",
+  );
   assert.ok(
     packages.some((pkg) => pkg.name === codingAgent),
     "Fork artifact does not contain coding-agent",
@@ -598,10 +599,12 @@ export async function prepareHost(directory, flavor, target, env) {
     writeJson(join(directory, "package.json"), installer.manifest);
     writeJson(join(directory, "package-lock.json"), installer.lock);
     const identity = installHost(directory, env);
-    assert.equal(identity.version, provenance.version);
-    assert.deepEqual(
-      identity.cohort,
-      provenance.cohort,
+    assert.ok(
+      identity.version === provenance.version,
+      "Installed official version differs from release",
+    );
+    assert.ok(
+      isDeepStrictEqual(identity.cohort, provenance.cohort),
       "Installed official cohort differs from the resolved release",
     );
     const lock = readRecord(
@@ -744,16 +747,14 @@ export function selectDevelopmentHost(directory, host, env) {
     run("npm", ["install", "--ignore-scripts", "--install-links=false"], { cwd: directory, env });
     const selected = hostIdentity(directory, env);
     for (const key of preservedIdentity) {
-      assert.deepEqual(
-        selected[key],
-        host[key],
+      assert.ok(
+        isDeepStrictEqual(selected[key], host[key]),
         `Development selection changed the prepared host's ${key}`,
       );
     }
     for (const [name, path] of Object.entries(host.packageDirs)) {
-      assert.equal(
-        realpathSync.native(join(directory, "node_modules", name)),
-        path,
+      assert.ok(
+        realpathSync.native(join(directory, "node_modules", name)) === path,
         `Development imports resolved a different ${name}`,
       );
     }

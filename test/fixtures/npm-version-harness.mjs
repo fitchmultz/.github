@@ -1,3 +1,10 @@
+import {
+  readObject as read,
+  writeJson as write,
+  readRecord,
+  readArray,
+  records,
+} from "../../scripts/common.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,20 +15,35 @@ import { fileURLToPath } from "node:url";
 const script = fileURLToPath(new URL("../../scripts/npm-version.mjs", import.meta.url));
 const api = fileURLToPath(new URL("./npm-version-api.mjs", import.meta.url));
 const repository = "fitchmultz/pi-oracle";
+/** @param {string} sha */
 const marker = (sha) => `<!-- pi-npm-source: ${sha} -->`;
 
 const gitConfig = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
-function command(executable, args, cwd, options = {}) {
-  const result = spawnSync(executable, args, { cwd, encoding: "utf8", env: { ...process.env, ...gitConfig }, ...options });
+/** @param {string} executable @param {string[]} args @param {string} cwd */
+function command(executable, args, cwd) {
+  const result = spawnSync(executable, args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, ...gitConfig },
+  });
   assert.equal(result.status, 0, `${executable} ${args.join(" ")}: ${result.stderr}`);
   return result.stdout.trim();
 }
+/** @param {string} cwd @param {...string} args */
 const git = (cwd, ...args) => command("git", args, cwd);
-const read = (path) => JSON.parse(readFileSync(path, "utf8"));
-const write = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
 
-function fixture(t, { unreleased = true, repo = repository, packageName = "pi-oracle", versionReview = false, exports: manifestExports } = {}) {
+/** @param {import("node:test").TestContext} t @param {{unreleased?:boolean,repo?:string,packageName?:string,versionReview?:boolean,exports?:object}} [options] */
+function fixture(
+  t,
+  {
+    unreleased = true,
+    repo = repository,
+    packageName = "pi-oracle",
+    versionReview = false,
+    exports: manifestExports,
+  } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "npm-version-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source");
@@ -129,17 +151,32 @@ writeFileSync(receipt, JSON.stringify({ status: "passed" }));
     FAKE_GITHUB_STATE: statePath,
     FAKE_GITHUB_REMOTE: remote,
     FAKE_GITHUB_LOG: log,
-    FAKE_FAST_POLL: "1",
   };
   if (versionReview) {
-    Object.assign(env, { RUNNER_TEMP: root, ZAI_API_KEY: "zai-fixture", PI_RELEASE_REVIEW_SKILL: join(root, "skill.md") });
+    Object.assign(env, {
+      RUNNER_TEMP: root,
+      ZAI_API_KEY: "zai-fixture",
+      PI_RELEASE_REVIEW_SKILL: join(root, "skill.md"),
+    });
   }
-  const state = () => read(statePath);
-  const setState = (edit) => {
-    const value = state();
-    edit(value);
-    write(statePath, value);
+  const state = () => {
+    const data = read(statePath);
+    const registry = readRecord(data.registry);
+    const versions = Object.fromEntries(
+      Object.entries(readRecord(registry.versions)).map(([key, value]) => [key, readRecord(value)]),
+    );
+    return {
+      ...data,
+      registry: { ...registry, versions, "dist-tags": readRecord(registry["dist-tags"]) },
+      releases: records(data.releases),
+      runs: records(data.runs),
+      artifacts: records(data.artifacts ?? []),
+      botCommits: readArray(data.botCommits),
+    };
   };
+  /** @param {Record<string,unknown>} value */
+  const setState = (value) => write(statePath, value);
+  /** @param {string[]} args @param {string} [event] @param {NodeJS.ProcessEnv} [environment] */
   const invoke = (args, event = "push", environment = {}) => {
     writeFileSync(output, "");
     return spawnSync(process.execPath, [script, ...args], {
@@ -148,21 +185,36 @@ writeFileSync(receipt, JSON.stringify({ status: "passed" }));
       env: { ...env, GITHUB_EVENT_NAME: event, ...environment },
     });
   };
-  const reconcile = (event, extra = []) => invoke([
-    "reconcile", "--source", source, "--app-slug", "pi-durable",
-    ...(repo === repository ? ["--package-qualified"] : []), ...extra,
-  ], event);
-  const ref = (branch = "main") => git(root, "--git-dir", remote, "rev-parse", `refs/heads/${branch}`);
+  /** @param {string} [event] @param {string[]} [extra] */
+  const reconcile = (event, extra = []) =>
+    invoke(
+      [
+        "reconcile",
+        "--source",
+        source,
+        "--app-slug",
+        "pi-durable",
+        ...(repo === repository ? ["--package-qualified"] : []),
+        ...extra,
+      ],
+      event,
+    );
+  const ref = (branch = "main") =>
+    git(root, "--git-dir", remote, "rev-parse", `refs/heads/${branch}`);
+  /** @param {string} text @param {string} [note] */
   const advance = (text, note) => {
     git(writer, "pull", "--quiet", "--ff-only", "origin", "main");
     writeFileSync(join(writer, "change.txt"), text);
-    if (note) {
+    if (note !== undefined && note !== "") {
       const path = join(writer, "CHANGELOG.md");
       const current = readFileSync(path, "utf8");
       if (/^## Unreleased$/m.test(current)) {
         writeFileSync(path, current.replace("## Unreleased\n", `## Unreleased\n\n${note}\n`));
       } else {
-        writeFileSync(path, current.replace("# Changes\n\n", `# Changes\n\n## Unreleased\n\n${note}\n\n`));
+        writeFileSync(
+          path,
+          current.replace("# Changes\n\n", `# Changes\n\n## Unreleased\n\n${note}\n\n`),
+        );
       }
     }
     git(writer, "add", ".");
@@ -170,20 +222,45 @@ writeFileSync(receipt, JSON.stringify({ status: "passed" }));
     git(writer, "push", "--quiet", "origin", "main");
     return git(writer, "rev-parse", "HEAD");
   };
-  return { root, source, remote, writer, state, setState, invoke, reconcile, ref, advance, output, log, first };
+  return {
+    root,
+    source,
+    remote,
+    writer,
+    state,
+    setState,
+    invoke,
+    reconcile,
+    ref,
+    advance,
+    output,
+    log,
+    first,
+  };
 }
 
+/** @param {import("node:child_process").SpawnSyncReturns<string>} result */
 function success(result) {
   assert.equal(result.status, 0, result.stderr);
 }
 
+/** @param {ReturnType<typeof fixture>} f @param {string} bump @param {string} version @param {string} source */
 function recordFailedRelease(f, bump, version, source, event = "push") {
   git(f.writer, "fetch", "--quiet", "origin", "main");
   git(f.writer, "tag", "-a", `v${version}`, bump, "-m", "Original candidate");
   git(f.writer, "push", "--quiet", "origin", `v${version}`);
-  f.setState((s) => {
-    s.runs.unshift({ id: 99 + s.runs.length, head_sha: bump, head_branch: "main", event, status: "completed", conclusion: "failure" });
-    s.artifacts ??= [];
+  {
+    const s = f.state();
+
+    s.runs.unshift({
+      id: 99 + s.runs.length,
+      head_sha: bump,
+      head_branch: "main",
+      event,
+      status: "completed",
+      conclusion: "failure",
+    });
+
     s.artifacts.push({ name: `npm-candidate-${bump}`, expired: false });
     s.releases.push({
       id: 27 + s.releases.length,
@@ -192,23 +269,37 @@ function recordFailedRelease(f, bump, version, source, event = "push") {
       body: `<!-- pi-npm-release: ${bump} sha512-original -->\n${marker(source)}`,
       assets: [{ id: 28 + s.releases.length, name: "original.tgz", digest: "sha256:original" }],
     });
-  });
+    f.setState(s);
+  }
 }
 
+/** @param {ReturnType<typeof fixture>} f @param {string} bump @param {string} version @param {string} source */
 function completeRelease(f, bump, version, source, integrity = `sha512-${version}`) {
   git(f.writer, "fetch", "--quiet", "origin", "main");
   git(f.writer, "tag", "-f", `v${version}`, bump);
   git(f.writer, "push", "--quiet", "-f", "origin", `v${version}`);
-  f.setState((s) => {
-    s.registry.versions[version] = { ...s.registry.versions["4.0.0"], version, dist: { integrity } };
+  {
+    const s = f.state();
+
+    s.registry.versions[version] = {
+      ...s.registry.versions["4.0.0"],
+      version,
+      dist: { integrity },
+    };
     s.registry["dist-tags"].latest = version;
     s.releases = [
       ...s.releases.filter((release) => release.tag_name !== `v${version}`),
-      { tag_name: `v${version}`, draft: false, body: `<!-- pi-npm-release: ${bump} ${integrity} -->\n${marker(source)}` },
+      {
+        tag_name: `v${version}`,
+        draft: false,
+        body: `<!-- pi-npm-release: ${bump} ${integrity} -->\n${marker(source)}`,
+      },
     ];
-  });
+    f.setState(s);
+  }
 }
 
+/** @param {ReturnType<typeof fixture>} f @param {string[]} [args] */
 function failedRelease(f, args = [], event = "push") {
   success(f.reconcile(undefined, args));
   const bump = f.ref("main");

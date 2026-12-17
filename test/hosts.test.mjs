@@ -6,59 +6,112 @@ import test from "node:test";
 import { officialHost } from "./fixtures/official-host.mjs";
 import { codingAgent, isolatedEnvironment, writeJson } from "../scripts/common.mjs";
 import { checkResources } from "../scripts/cli-probe.mjs";
-import { officialRelease, prepareHost, resolveHostTargets, selectDevelopmentHost } from "../scripts/hosts.mjs";
+import {
+  officialRelease,
+  prepareHost,
+  resolveHostTargets,
+  selectDevelopmentHost,
+} from "../scripts/hosts.mjs";
 
-const metadata = (name, dependencies = {}) => ({ name, version: "0.86.1", dependencies, dist: { integrity: "sha512-fixture", tarball: `https://registry.npmjs.org/${name}/fixture.tgz` } });
+/** @param {string} name */
+const metadata = (name, dependencies = {}) => ({
+  name,
+  version: "0.86.1",
+  dependencies,
+  dist: { integrity: "sha512-fixture", tarball: `https://registry.npmjs.org/${name}/fixture.tgz` },
+});
 
-test("the official target includes the recursively published cohort at one exact stable version", async (t) => {
+await test("the official target includes the recursively published cohort at one exact stable version", async (t) => {
   const agent = metadata(codingAgent, { "@earendil-works/pi-ai": "^0.86.1", chalk: "6.0.0" });
   const ai = metadata("@earendil-works/pi-ai", { "@earendil-works/pi-agent-core": "^0.86.1" });
   const core = metadata("@earendil-works/pi-agent-core");
-  const responses = new Map([[`${codingAgent}/latest`, agent], [`${ai.name}/0.86.1`, ai], [`${core.name}/0.86.1`, core]]);
+  const responses = new Map([
+    [`${codingAgent}/latest`, agent],
+    [`${ai.name}/0.86.1`, ai],
+    [`${core.name}/0.86.1`, core],
+  ]);
   const requests = [];
-  t.mock.method(globalThis, "fetch", async (url) => {
+  t.mock.method(globalThis, "fetch", async (/** @type {string|URL} */ url) => {
     const key = decodeURIComponent(new URL(url).pathname.slice(1));
     requests.push(key);
     assert.ok(responses.has(key), `Unexpected metadata request: ${key}`);
     return Response.json(responses.get(key));
   });
   const release = await officialRelease();
-  assert.deepEqual(release.cohort, { [codingAgent]: "0.86.1", [ai.name]: "0.86.1", [core.name]: "0.86.1" });
+  assert.deepEqual(release.cohort, {
+    [codingAgent]: "0.86.1",
+    [ai.name]: "0.86.1",
+    [core.name]: "0.86.1",
+  });
   assert.equal(requests.length, 3);
 });
 
-test("an incompletely published cohort stops before extension qualification", async (t) => {
-  t.mock.method(globalThis, "fetch", async (url) => String(url).endsWith("/latest")
-    ? Response.json(metadata(codingAgent, { "@earendil-works/pi-ai": "^0.86.1" }))
-    : new Response("not yet published", { status: 404 }));
+await test("an incompletely published cohort stops before extension qualification", async (t) => {
+  t.mock.method(globalThis, "fetch", async (/** @type {string|URL} */ url) =>
+    String(url).endsWith("/latest")
+      ? Response.json(metadata(codingAgent, { "@earendil-works/pi-ai": "^0.86.1" }))
+      : new Response("not yet published", { status: 404 }),
+  );
   await assert.rejects(officialRelease(), /cohort is not fully published: @earendil-works\/pi-ai/);
 });
 
-test("a prerelease cannot become the required official target", async (t) => {
-  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("must not fetch"); });
+await test("a prerelease cannot become the required official target", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("must not fetch");
+  });
   await assert.rejects(officialRelease("0.87.0-beta.1"), /exact stable/);
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-test("failed native host selection restores metadata and preserves caller-owned files", (t) => {
+// These failure cases stop before host identity can be read.
+/** @param {string} root @param {Record<string,string>} packageDirs @returns {import("../scripts/hosts.mjs").HostIdentity} */
+function unavailableHost(root, packageDirs) {
+  return {
+    directory: root,
+    packageDir: root,
+    packageDirs,
+    version: "0.86.1",
+    index: join(root, "index.js"),
+    cli: join(root, "cli.js"),
+    indexSha256: "",
+    cliSha256: "",
+    cohort: {},
+    companions: { typebox: undefined },
+    runtimeLockSha256: "",
+    runtimeGraphSha256: "",
+  };
+}
+await test("failed native host selection restores metadata and preserves caller-owned files", (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-host-selection-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "package.json");
-  writeJson(file, { private: true, devDependencies: { [codingAgent]: "1.1.0" }, peerDependencies: { [codingAgent]: "*" },
-    overrides: { [`${codingAgent}@1.1.0`]: { undici: "8.12.2" }, "is-number@^6.0.0": "7.0.0" } });
+  writeJson(file, {
+    private: true,
+    devDependencies: { [codingAgent]: "1.1.0" },
+    peerDependencies: { [codingAgent]: "*" },
+    overrides: { [`${codingAgent}@1.1.0`]: { undici: "8.12.2" }, "is-number@^6.0.0": "7.0.0" },
+  });
   const original = readFileSync(file, "utf8");
   const lock = '{"name":"original public lock","lockfileVersion":3}\n';
   writeFileSync(join(root, "package-lock.json"), lock);
   mkdirSync(join(root, "node_modules"));
   const marker = join(root, "node_modules", "caller-owned.txt");
   writeFileSync(marker, "preserve caller-owned content");
-  assert.throws(() => selectDevelopmentHost(root, { packageDirs: { [codingAgent]: join(root, "absent-package.tgz") } }, isolatedEnvironment(root)), /npm exited/);
+  assert.throws(
+    () =>
+      selectDevelopmentHost(
+        root,
+        unavailableHost(root, { [codingAgent]: join(root, "absent-package.tgz") }),
+        isolatedEnvironment(root),
+      ),
+    /npm exited/,
+  );
   assert.equal(readFileSync(file, "utf8"), original);
   assert.equal(readFileSync(join(root, "package-lock.json"), "utf8"), lock);
   assert.equal(readFileSync(marker, "utf8"), "preserve caller-owned content");
 });
 
-test("host-provided Pi packages in dependencies or non-wildcard peerDependencies fail closed before npm install", (t) => {
+await test("host-provided Pi packages in dependencies or non-wildcard peerDependencies fail closed before npm install", (t) => {
   const cases = [
     {
       label: "typebox in dependencies (pi-session-finder regression)",
@@ -75,16 +128,27 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
         name: "bad-optional-fixture",
         optionalDependencies: { "@sinclair/typebox": "^0.34.0" },
       },
-      pattern: /Host-provided Pi packages must not appear in .* optionalDependencies \(@sinclair\/typebox\)/,
+      pattern:
+        /Host-provided Pi packages must not appear in .* optionalDependencies \(@sinclair\/typebox\)/,
     },
     {
-      label: "versioned @earendil-works/pi-* in peerDependencies (pi-agent-browser-native / pi-mcp-adapter regression)",
+      label:
+        "versioned @earendil-works/pi-* in peerDependencies (pi-agent-browser-native / pi-mcp-adapter regression)",
       manifest: {
         name: "bad-peers-fixture",
-        devDependencies: { [codingAgent]: "1.0.0", "@earendil-works/pi-tui": "1.0.0", typebox: "1.1.9" },
-        peerDependencies: { [codingAgent]: ">=1.0.0", "@earendil-works/pi-tui": "^1.0.0", typebox: "*" },
+        devDependencies: {
+          [codingAgent]: "1.0.0",
+          "@earendil-works/pi-tui": "1.0.0",
+          typebox: "1.1.9",
+        },
+        peerDependencies: {
+          [codingAgent]: ">=1.0.0",
+          "@earendil-works/pi-tui": "^1.0.0",
+          typebox: "*",
+        },
       },
-      pattern: /Host-provided Pi packages in .* peerDependencies must use "\*" \(@earendil-works\/pi-coding-agent: ">=1\.0\.0", @earendil-works\/pi-tui: "\^1\.0\.0"\)/,
+      pattern:
+        /Host-provided Pi packages in .* peerDependencies must use "\*" \(@earendil-works\/pi-coding-agent: ">=1\.0\.0", @earendil-works\/pi-tui: "\^1\.0\.0"\)/,
     },
   ];
   for (const { label, manifest, pattern } of cases) {
@@ -93,8 +157,16 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
     const file = join(root, "package.json");
     writeJson(file, manifest);
     const original = readFileSync(file, "utf8");
-    assert.throws(() => selectDevelopmentHost(root, { packageDirs: {} }, isolatedEnvironment(root)), pattern, label);
-    assert.equal(readFileSync(file, "utf8"), original, "manifest stays untouched on validation failure");
+    assert.throws(
+      () => selectDevelopmentHost(root, unavailableHost(root, {}), isolatedEnvironment(root)),
+      pattern,
+      label,
+    );
+    assert.equal(
+      readFileSync(file, "utf8"),
+      original,
+      "manifest stays untouched on validation failure",
+    );
     assert.throws(() => checkResources(root), pattern, `${label} (checkResources)`);
   }
 
@@ -102,20 +174,33 @@ test("host-provided Pi packages in dependencies or non-wildcard peerDependencies
   t.after(() => rmSync(validRoot, { recursive: true, force: true }));
   writeJson(join(validRoot, "package.json"), {
     name: "valid-extension-fixture",
-    dependencies: { "@earendil-works/pi-schema": "^1.0.0", "@earendil-works/pi-codemode": "^1.0.0" },
-    devDependencies: { [codingAgent]: "1.0.0", "@earendil-works/pi-tui": "1.0.0", typebox: "1.1.9" },
+    dependencies: {
+      "@earendil-works/pi-schema": "^1.0.0",
+      "@earendil-works/pi-codemode": "^1.0.0",
+    },
+    devDependencies: {
+      [codingAgent]: "1.0.0",
+      "@earendil-works/pi-tui": "1.0.0",
+      typebox: "1.1.9",
+    },
     peerDependencies: { [codingAgent]: "*", "@earendil-works/pi-tui": "*", typebox: "*" },
   });
   checkResources(validRoot);
 });
 
-test("official installer provenance fails closed before installation", async (t) => {
-  for (const fault of ["missing asset", "asset digest", "source origin", "cohort version", "cohort declarations"]) {
-    await t.test(fault, async (t) => {
+await test("official installer provenance fails closed before installation", async (t) => {
+  for (const fault of /** @type {const} */ ([
+    "missing asset",
+    "asset digest",
+    "source origin",
+    "cohort version",
+    "cohort declarations",
+  ])) {
+    await t.test(fault, async (subtest) => {
       const root = mkdtempSync(join(tmpdir(), "pi-official-origin-"));
-      t.after(() => rmSync(root, { recursive: true, force: true }));
+      subtest.after(() => rmSync(root, { recursive: true, force: true }));
       const version = "0.86.1";
-      t.mock.method(globalThis, "fetch", officialHost(version, fault));
+      subtest.mock.method(globalThis, "fetch", officialHost(version, fault));
       const expected = {
         "missing asset": /Missing\/ambiguous official installer asset/,
         "asset digest": /Changed official installer asset/,
@@ -123,8 +208,14 @@ test("official installer provenance fails closed before installation", async (t)
         "cohort version": /Official lock version mismatch/,
         "cohort declarations": /Official lock declaration mismatch/,
       };
-      await assert.rejects(resolveHostTargets({ officialVersion: version, forkRef: "b".repeat(40) }), expected[fault]);
-      await assert.rejects(prepareHost(join(root, "host"), "official", version, isolatedEnvironment(root)), expected[fault]);
+      await assert.rejects(
+        resolveHostTargets({ officialVersion: version, forkRef: "b".repeat(40) }),
+        expected[fault],
+      );
+      await assert.rejects(
+        prepareHost(join(root, "host"), "official", version, isolatedEnvironment(root)),
+        expected[fault],
+      );
     });
   }
 });

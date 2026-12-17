@@ -1,33 +1,69 @@
+import { readArray, readRecord, string } from "../scripts/common.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const cli = fileURLToPath(new URL("../scripts/ci.mjs", import.meta.url));
-test("static selects only a different, exact npm pin before installing and checking the extension", (t) => {
-  const workflow = readFileSync(new URL("../.github/workflows/pi-compatibility.yml", import.meta.url), "utf8");
-  const job = workflow.split("\n  static:\n")[1].split(/\n  \w[^ ]*:\n/)[0];
-  const selection = job.match(/- name: Select the extension's npm version\n        run: \|\n((?:          .*\n)+)/);
-  assert.ok(selection);
-  assert.match(job.slice(selection.index), /- run: npm ci --ignore-scripts[\s\S]+- run: npm run check:static/);
+await test("static selects only a different, exact npm pin before installing and checking the extension", (t) => {
+  const workflow = readFileSync(
+    new URL("../.github/workflows/pi-compatibility.yml", import.meta.url),
+    "utf8",
+  );
+  const job = workflow.split("\n  static:\n")[1]?.split(/\n  \w[^ ]*:\n/)[0];
+  assert.ok(job !== undefined);
+  const selection = job.match(
+    /- name: Select the extension's npm version\n        run: \|\n((?:          .*\n)+)/,
+  );
+  assert.ok(selection && selection[1] !== undefined);
+  assert.match(
+    job.slice(selection.index),
+    /- run: npm ci --ignore-scripts[\s\S]+- run: npm run check:static/,
+  );
 
   const cwd = mkdtempSync(join(tmpdir(), "static-npm-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, "extension"));
   const path = join(cwd, "github-path");
   const script = `npm() { if [[ $1 == --version ]]; then echo 11.0.0; else echo "$@"; fi; }\n${selection[1]}`;
-  for (const packageManager of [undefined, "pnpm@10.0.0", "npm@latest", "npm@01.2.3", "npm@1.2.3\n", "npm@11.0.0", "npm@12.2.0"]) {
+  for (const packageManager of [
+    undefined,
+    "pnpm@10.0.0",
+    "npm@latest",
+    "npm@01.2.3",
+    "npm@1.2.3\n",
+    "npm@11.0.0",
+    "npm@12.2.0",
+  ]) {
     writeFileSync(join(cwd, "extension/package.json"), JSON.stringify({ packageManager }));
     writeFileSync(path, "");
     const output = execFileSync("bash", ["-e", "-c", script], {
-      cwd, encoding: "utf8", env: { ...process.env, RUNNER_TEMP: cwd, GITHUB_PATH: path },
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, RUNNER_TEMP: cwd, GITHUB_PATH: path },
     });
     const install = packageManager === "npm@12.2.0";
-    assert.equal(output, install ? `install --prefix ${cwd}/package-manager --no-save --ignore-scripts npm@12.2.0\n` : "");
-    assert.equal(readFileSync(path, "utf8"), install ? `${cwd}/package-manager/node_modules/.bin\n` : "");
+    assert.equal(
+      output,
+      install
+        ? `install --prefix ${cwd}/package-manager --no-save --ignore-scripts npm@12.2.0\n`
+        : "",
+    );
+    assert.equal(
+      readFileSync(path, "utf8"),
+      install ? `${cwd}/package-manager/node_modules/.bin\n` : "",
+    );
   }
 });
 
@@ -41,28 +77,74 @@ const gate = {
   FLEET: "success",
 };
 
+/** @param {import("node:test").TestContext} t */
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "pi-ci-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1",
-    GIT_AUTHOR_NAME: "CI fixture", GIT_AUTHOR_EMAIL: "ci@example.invalid",
-    GIT_COMMITTER_NAME: "CI fixture", GIT_COMMITTER_EMAIL: "ci@example.invalid" };
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "CI fixture",
+    GIT_AUTHOR_EMAIL: "ci@example.invalid",
+    GIT_COMMITTER_NAME: "CI fixture",
+    GIT_COMMITTER_EMAIL: "ci@example.invalid",
+  };
+  /** @param {...string} args */
   const git = (...args) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" }).trim();
+  /** @param {string} path @param {unknown} content */
   const write = (path, content) => {
     mkdirSync(dirname(join(root, path)), { recursive: true });
-    writeFileSync(join(root, path), typeof content === "string" ? content : `${JSON.stringify(content)}\n`);
+    writeFileSync(
+      join(root, path),
+      typeof content === "string" ? content : `${JSON.stringify(content)}\n`,
+    );
   };
-  const manifest = { name: "automation", version: "1.0.0", private: true, type: "module", packageManager: "npm@12.2.0",
-    scripts: { test: "node --test", "check:renovate": "renovate-config-validator --strict", qualify: "node scripts/qualify.mjs" },
-    engines: { node: "^24.24.0 || ^26.15.0" }, devDependencies: { renovate: "1.0.0" }, allowScripts: { re2: true } };
-  const lock = { name: manifest.name, version: manifest.version, lockfileVersion: 3, requires: true, packages: {
-    "": { name: manifest.name, version: manifest.version, engines: manifest.engines, devDependencies: { ...manifest.devDependencies } },
-    "node_modules/renovate": { version: "1.0.0", dev: true, dependencies: { validator: "1.0.0" } },
-    "node_modules/validator": { version: "1.0.0", dev: true },
-  } };
+  const manifest = {
+    name: "automation",
+    version: "1.0.0",
+    private: true,
+    type: "module",
+    packageManager: "npm@12.2.0",
+    scripts: {
+      test: "node --test",
+      "check:renovate": "renovate-config-validator --strict",
+      qualify: "node scripts/qualify.mjs",
+    },
+    engines: { node: "^24.24.0 || ^26.15.0" },
+    devDependencies: { renovate: "1.0.0" },
+    allowScripts: { re2: true },
+  };
+  const lock = {
+    name: manifest.name,
+    version: manifest.version,
+    lockfileVersion: 3,
+    requires: true,
+    packages: {
+      "": {
+        name: manifest.name,
+        version: manifest.version,
+        engines: manifest.engines,
+        devDependencies: { ...manifest.devDependencies },
+      },
+      "node_modules/renovate": {
+        version: "1.0.0",
+        dev: true,
+        dependencies: { validator: "1.0.0" },
+      },
+      "node_modules/validator": { version: "1.0.0", dev: true },
+    },
+  };
   const baseFleet = [
     { repo: "pi-fitch-kit", kind: "extension", nodes: ["24"] },
-    { repo: "pi-zai-mcp", kind: "extension", npmPackage: "pi-zai-mcp", npmRelease: "automatic", releaseQualification: true, nodes: ["24"] },
+    {
+      repo: "pi-zai-mcp",
+      kind: "extension",
+      npmPackage: "pi-zai-mcp",
+      npmRelease: "automatic",
+      releaseQualification: true,
+      nodes: ["24"],
+    },
   ];
   const commit = () => {
     git("add", ".");
@@ -75,33 +157,52 @@ function fixture(t) {
   write("fleet.json", baseFleet);
   write("scripts/qualify.mjs", "runtime\n");
   const base = commit();
+  /** @param {string[]} args @param {NodeJS.ProcessEnv} [environment] */
   const invoke = (args, environment = {}) => {
     const output = join(root, ".git", "ci-output");
     const summary = join(root, ".git", "ci-summary");
     rmSync(output, { force: true });
     rmSync(summary, { force: true });
-    const result = spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: "utf8",
-      env: { ...env, ...Object.fromEntries([...Object.keys(gate), "EVENT"].map((name) => [name, ""])),
-        ...environment, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary } });
-    return { ...result, output: existsSync(output) ? readFileSync(output, "utf8") : "",
-      summary: existsSync(summary) ? readFileSync(summary, "utf8") : "" };
+    const result = spawnSync(process.execPath, [cli, ...args], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...env,
+        ...Object.fromEntries([...Object.keys(gate), "EVENT"].map((name) => [name, ""])),
+        ...environment,
+        GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: summary,
+      },
+    });
+    return {
+      ...result,
+      output: existsSync(output) ? readFileSync(output, "utf8") : "",
+      summary: existsSync(summary) ? readFileSync(summary, "utf8") : "",
+    };
   };
-  const scope = (head, event = "pull_request", before = base) => invoke(["scope", "--event", event, "--base", before, "--head", head]);
+  /** @param {string} head */
+  const scope = (head, event = "pull_request", before = base) =>
+    invoke(["scope", "--event", event, "--base", before, "--head", head]);
   return { root, manifest, lock, baseFleet, git, write, commit, base, invoke, scope };
 }
 
+/** @param {ReturnType<ReturnType<typeof fixture>["invoke"]>} result @param {boolean} required */
 function planned(result, required, repository = required ? "all" : "") {
   assert.equal(result.status, 0, result.stderr);
-  const plan = JSON.parse(result.stdout);
+  const plan = readRecord(JSON.parse(result.stdout));
+  const reason = string(plan.reason);
   assert.equal(plan.fleetRequired, required);
   assert.equal(plan.fleetRepository, repository);
   assert.equal(result.output, `fleet-required=${required}\nfleet-repository=${repository}\n`);
   assert.match(result.summary, new RegExp(`Fleet required: \\*\\*${required}\\*\\*`));
-  assert.ok(result.summary.includes(plan.reason), "The job summary must carry the rule that decided the scope");
-  return plan;
+  assert.ok(
+    result.summary.includes(reason),
+    "The job summary must carry the rule that decided the scope",
+  );
+  return { reason, files: readArray(plan.files).map((file) => string(file)) };
 }
 
-test("non-compatibility changes intentionally skip the fleet through the real CLI", (t) => {
+await test("non-compatibility changes intentionally skip the fleet through the real CLI", (t) => {
   const f = fixture(t);
   const files = [
     "AGENTS.md",
@@ -123,7 +224,9 @@ test("non-compatibility changes intentionally skip the fleet through the real CL
     "test/hosts.test.mjs",
     "test/ci.test.mjs",
   ];
-  for (const path of files) f.write(path, "changed\n");
+  for (const path of files) {
+    f.write(path, "changed\n");
+  }
   const head = f.commit();
   for (const event of ["pull_request", "push"]) {
     assert.deepEqual(planned(f.scope(head, event), false).files.sort(), files.sort());
@@ -132,13 +235,13 @@ test("non-compatibility changes intentionally skip the fleet through the real CL
   planned(f.invoke(["scope", "--event", "workflow_dispatch"]), true, "all");
 });
 
-test("compatibility harness scripts, workflows, manifests and unknown paths require the full fleet", async (t) => {
+await test("compatibility harness scripts, workflows, manifests and unknown paths require the full fleet", async (t) => {
   for (const path of [
     "package.json",
     "package-lock.json",
     "scripts/qualify.mjs",
     "scripts/cli-probe.mjs",
-    "scripts/probe-model.mjs",
+    "scripts/observer/probe-model.mjs",
     "scripts/hosts.mjs",
     "scripts/official-release.mjs",
     "scripts/pack-fork.mjs",
@@ -155,16 +258,19 @@ test("compatibility harness scripts, workflows, manifests and unknown paths requ
     "future.config",
     "unknown\nREADME.md",
   ]) {
-    await t.test(path, (t) => {
-      const f = fixture(t);
+    await t.test(path, (subtest) => {
+      const f = fixture(subtest);
       f.write("README.md", "docs also changed\n");
       f.write(path, "runtime change\n");
-      assert.ok(planned(f.scope(f.commit()), true, "all").reason.includes(JSON.stringify(path)), "The reason must name the path that required the fleet");
+      assert.ok(
+        planned(f.scope(f.commit()), true, "all").reason.includes(JSON.stringify(path)),
+        "The reason must name the path that required the fleet",
+      );
     });
   }
 });
 
-test("CI wiring changes select the single-repository smoke and fail closed if smoke entry is absent", (t) => {
+await test("CI wiring changes select the single-repository smoke and fail closed if smoke entry is absent", (t) => {
   for (const path of [".github/workflows/ci.yml", "scripts/ci.mjs"]) {
     const f = fixture(t);
     f.write(path, "ci wiring change\n");
@@ -177,7 +283,7 @@ test("CI wiring changes select the single-repository smoke and fail closed if sm
   planned(missingSmoke.scope(missingSmoke.commit(), "pull_request", baseWithoutSmoke), true, "all");
 });
 
-test("fleet.json changes target only entries whose compatibility configuration changed", (t) => {
+await test("fleet.json changes target only entries whose compatibility configuration changed", (t) => {
   const releaseOnly = fixture(t);
   releaseOnly.write("fleet.json", [
     releaseOnly.baseFleet[0],
@@ -209,21 +315,23 @@ test("fleet.json changes target only entries whose compatibility configuration c
   planned(malformed.scope(malformed.commit()), true, "all");
 });
 
-test("deletions and runtime renames into documentation or tests cannot hide a compatibility change", async (t) => {
+await test("deletions and runtime renames into documentation or tests cannot hide a compatibility change", async (t) => {
   for (const target of [null, "docs/moved.md", "test/moved.test.mjs"]) {
-    await t.test(target ?? "delete", (t) => {
-      const f = fixture(t);
-      if (target) {
+    await t.test(target ?? "delete", (subtest) => {
+      const f = fixture(subtest);
+      if (target !== null) {
         mkdirSync(dirname(join(f.root, target)), { recursive: true });
         renameSync(join(f.root, "scripts/qualify.mjs"), join(f.root, target));
-      } else rmSync(join(f.root, "scripts/qualify.mjs"));
+      } else {
+        rmSync(join(f.root, "scripts/qualify.mjs"));
+      }
       const plan = planned(f.scope(f.commit()), true, "all");
       assert.ok(plan.files.includes("scripts/qualify.mjs"));
     });
   }
 });
 
-test("PR merge-base scope excludes base-only changes while a multi-commit push includes runtime changes", (t) => {
+await test("PR merge-base scope excludes base-only changes while a multi-commit push includes runtime changes", (t) => {
   const f = fixture(t);
   f.write("scripts/qualify.mjs", "base advanced\n");
   const advancedBase = f.commit();
@@ -237,7 +345,7 @@ test("PR merge-base scope excludes base-only changes while a multi-commit push i
   planned(f.scope(f.commit(), "push"), true, "all");
 });
 
-test("invalid events and unavailable or noncommit refs never emit a fast-path decision", (t) => {
+await test("invalid events and unavailable or noncommit refs never emit a fast-path decision", (t) => {
   const f = fixture(t);
   planned(f.scope(f.base), true, "all");
   const blob = f.git("rev-parse", "HEAD:package.json");
@@ -255,7 +363,7 @@ test("invalid events and unavailable or noncommit refs never emit a fast-path de
   }
 });
 
-test("automation requires every cheap check and only permits an explicit intentional fleet skip", (t) => {
+await test("automation requires every cheap check and only permits an explicit intentional fleet skip", (t) => {
   const f = fixture(t);
   for (const environment of [
     gate,
@@ -265,44 +373,73 @@ test("automation requires every cheap check and only permits an explicit intenti
   ]) {
     const result = f.invoke(["check"], environment);
     assert.equal(result.status, 0, result.stderr);
+    const qualification =
+      environment.FLEET_REPOSITORY === "fitchmultz/pi-fitch-kit"
+        ? /targeted fleet qualification \(fitchmultz\/pi-fitch-kit\)/
+        : /full fleet qualification/;
     assert.match(
       result.summary,
-      environment.FLEET === "skipped"
-        ? /not fleet qualification/
-        : environment.FLEET_REPOSITORY === "fitchmultz/pi-fitch-kit"
-          ? /targeted fleet qualification \(fitchmultz\/pi-fitch-kit\)/
-          : /full fleet qualification/,
+      environment.FLEET === "skipped" ? /not fleet qualification/ : qualification,
     );
   }
-  assert.equal(f.invoke(["check"], { ...gate, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "all", FLEET: "skipped" }).status, 1);
+  assert.equal(
+    f.invoke(["check"], {
+      ...gate,
+      FLEET_REQUIRED: "false",
+      FLEET_REPOSITORY: "all",
+      FLEET: "skipped",
+    }).status,
+    1,
+  );
   for (const name of ["SCOPE", "HOSTS", "TESTS", "CONFIGURATION"]) {
     for (const state of ["", "failure", "cancelled", "skipped", "unknown"]) {
-      const result = f.invoke(["check"], { ...gate, [name]: state, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "", FLEET: "skipped" });
+      const result = f.invoke(["check"], {
+        ...gate,
+        [name]: state,
+        FLEET_REQUIRED: "false",
+        FLEET_REPOSITORY: "",
+        FLEET: "skipped",
+      });
       assert.equal(result.status, 1, `${name}=${state}: ${result.stdout}`);
     }
   }
   for (const required of ["true", "false"]) {
     const repository = required === "true" ? "all" : "";
     for (const fleet of ["skipped", "failure", "cancelled", "", "unknown"]) {
-      if (fleet === "skipped" && required === "false") continue;
-      const result = f.invoke(["check"], { ...gate, FLEET_REQUIRED: required, FLEET_REPOSITORY: repository, FLEET: fleet });
+      if (fleet === "skipped" && required === "false") {
+        continue;
+      }
+      const result = f.invoke(["check"], {
+        ...gate,
+        FLEET_REQUIRED: required,
+        FLEET_REPOSITORY: repository,
+        FLEET: fleet,
+      });
       assert.equal(result.status, 1, `required=${required}, fleet=${fleet}: ${result.stdout}`);
       assert.equal(result.summary, "");
     }
   }
   for (const required of ["", "unknown", "False", "0"]) {
-    assert.equal(f.invoke(["check"], { ...gate, FLEET_REQUIRED: required }).status, 1, `Unknown scope flag ${required} must fail even with a successful fleet`);
+    assert.equal(
+      f.invoke(["check"], { ...gate, FLEET_REQUIRED: required }).status,
+      1,
+      `Unknown scope flag ${required} must fail even with a successful fleet`,
+    );
   }
   assert.equal(f.invoke(["check"]).status, 1, "Missing environment must fail");
 });
 
-test("a main push intentionally skips the fleet its pull request already qualified", (t) => {
+await test("a main push intentionally skips the fleet its pull request already qualified", (t) => {
   const f = fixture(t);
   const result = f.invoke(["check"], { ...gate, FLEET: "skipped", EVENT: "push" });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.summary, /main push/);
   assert.match(result.summary, /daily canary/);
   for (const event of ["pull_request", "workflow_dispatch", "schedule", ""]) {
-    assert.equal(f.invoke(["check"], { ...gate, FLEET: "skipped", EVENT: event }).status, 1, `event=${event || "(none)"}`);
+    assert.equal(
+      f.invoke(["check"], { ...gate, FLEET: "skipped", EVENT: event }).status,
+      1,
+      `event=${event === "" ? "(none)" : event}`,
+    );
   }
 });

@@ -16,6 +16,7 @@ import test from "node:test";
 
 const script = fileURLToPath(new URL("../scripts/setup-linux-dns.sh", import.meta.url));
 
+/** @param {import("node:test").TestContext} t */
 function harness(t, { active = true, domainOutput = "Global:\nLink 2 (eth0):\n" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "pi-linux-dns-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -24,6 +25,7 @@ function harness(t, { active = true, domainOutput = "Global:\nLink 2 (eth0):\n" 
   const log = join(root, "calls.log");
   mkdirSync(bin, { recursive: true });
 
+  /** @param {string} name @param {string} body */
   const writeTool = (name, body) => {
     const target = join(bin, name);
     writeFileSync(target, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`);
@@ -58,6 +60,7 @@ EOF
 fi`,
   );
 
+  /** @param {...string} args */
   const run = (...args) =>
     spawnSync("bash", [script, ...args], {
       encoding: "utf8",
@@ -71,7 +74,7 @@ fi`,
   };
 }
 
-test("no-ops cleanly when systemd-resolved is not active", (t) => {
+await test("no-ops cleanly when systemd-resolved is not active", (t) => {
   const h = harness(t, { active: false });
   const result = h.run();
   assert.equal(result.status, 0, result.stderr);
@@ -79,7 +82,7 @@ test("no-ops cleanly when systemd-resolved is not active", (t) => {
   assert.deepEqual(h.calls(), ["systemctl is-active --quiet systemd-resolved"]);
 });
 
-test("writes parallel global DNS without Domains=~. when no link carries a catch-all routing domain", (t) => {
+await test("writes parallel global DNS without Domains=~. when no link carries a catch-all routing domain", (t) => {
   const h = harness(t, { domainOutput: "Global:\nLink 2 (eth0): reddog.microsoft.com\n" });
   const result = h.run();
   assert.equal(result.status, 0, result.stderr);
@@ -90,7 +93,7 @@ test("writes parallel global DNS without Domains=~. when no link carries a catch
   assert.ok(calls.includes("resolvectl query archive.ubuntu.com security.ubuntu.com"));
 });
 
-test("matches Domains=~. when a link carries a catch-all routing domain so global DNS stays in the active scope", (t) => {
+await test("matches Domains=~. when a link carries a catch-all routing domain so global DNS stays in the active scope", (t) => {
   const h = harness(t, { domainOutput: "Global:\nLink 2 (eth0): ~. internal.cloudapp.net\n" });
   const result = h.run("archive.ubuntu.com");
   assert.equal(result.status, 0, result.stderr);

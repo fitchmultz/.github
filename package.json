@@ -16,12 +16,14 @@
     "qualify": "node scripts/qualify.mjs"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@oxlint/plugins": "1.98.0",
     "@types/node": "24.19.5",
-    "oxfmt": "0.82.0",
-    "oxlint": "1.97.0",
-    "renovate": "45.28.5",
-    "tsrs": "7.1.0-rc.3",
-    "typescript": "7.0.2"
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
+    "renovate": "45.40.4",
+    "tsrs": "7.1.0-rc.5",
+    "typescript": "7.1.2"
   },
   "overrides": {
     "glob@>=9.0.0 <=14.0.5": "^14.0.6",
@@ -30,7 +32,7 @@
   "engines": {
     "node": "^24.24.0 || ^26.15.0"
   },
-  "packageManager": "npm@12.2.0",
+  "packageManager": "npm@12.2.3",
   "allowScripts": {
     "re2": true
   }

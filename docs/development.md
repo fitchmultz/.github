@@ -28,7 +28,9 @@ Fork packing requires an already-built offline fork checkout and a new output di
 
 ## Strict quality scope
 
-`npm run check:quality` (`scripts/check-quality.mjs`) checks `scripts/select-development-host.mjs`, `scripts/check-quality.mjs`, `scripts/oxlint-ts-comments.mjs`, and every repository module resolved by `tsconfig.json` (`scripts/hosts.mjs`, `scripts/common.mjs`), plus formatting on config/doc records (see [`code-quality.md`](code-quality.md)). Zero lint or `@ts-*` suppressions are permitted. List any newly imported strict-scope module in `tsconfig.json#files` so Oxlint receives compiler types for it.
+Run `npm run check:quality` from the root after the frozen install. It compares an independent file inventory with both TypeScript programs and Oxlint’s native file selection, checks types and runs semantic lint, verifies that no disable directives were used, then checks formatting. Keep lint and compiler suppressions out of maintained code. There is no generated baseline.
+
+The [quality record](code-quality.md) maps the root and observer projects. Keep production tools, fixtures and tests in their owning project. The CLI copies the observer and its model into the disposable profile; runtime SDK resolution belongs to the selected host, never the development installation. Refresh the [upstream fork fixture](../test/fixtures/fork-pack/README.md) only from its source.
 
 Extension CI selects a resolved official host via:
 

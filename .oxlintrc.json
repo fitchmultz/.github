@@ -1,7 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
-  "jsPlugins": ["./scripts/oxlint-ts-comments.mjs"],
   "categories": {
     "correctness": "error",
     "suspicious": "error",
@@ -19,7 +18,13 @@
     "respectEslintDisableDirectives": false
   },
   "rules": {
-    "array-callback-return": "error",
+    "array-callback-return": [
+      "error",
+      {
+        "checkForEach": true,
+        "allowVoid": false
+      }
+    ],
     "typescript/no-explicit-any": [
       "error",
       {
@@ -91,7 +96,7 @@
     "typescript/no-unnecessary-condition": [
       "error",
       {
-        "checkTypePredicates": false,
+        "checkTypePredicates": true,
         "allowConstantLoopConditions": "only-allowed-literals"
       }
     ],
@@ -161,6 +166,12 @@
         "ignoreVoidReturningFunctions": false
       }
     ],
+    "no-void": [
+      "error",
+      {
+        "allowAsStatement": true
+      }
+    ],
     "typescript/no-meaningless-void-operator": "error",
     "promise/always-return": [
       "error",
@@ -214,9 +225,7 @@
     "import/no-cycle": [
       "error",
       {
-        "ignoreTypes": false,
-        "ignoreExternal": true,
-        "allowUnsafeDynamicCyclicDependency": false
+        "ignoreTypes": false
       }
     ],
     "import/no-self-import": "error",
@@ -262,6 +271,15 @@
     "no-sequences": "error",
     "no-multi-assign": "error",
     "no-else-return": "error",
+    "no-useless-assignment": "error",
+    "no-case-declarations": "error",
+    "guard-for-in": "error",
+    "no-prototype-builtins": "error",
+    "prefer-object-has-own": "error",
+    "radix": "error",
+    "oxc/bad-bitwise-operator": "error",
+    "no-self-compare": "error",
+    "unicorn/prefer-node-protocol": "error",
     "no-eval": "error",
     "no-implied-eval": "error",
     "no-new-func": "error",
@@ -285,6 +303,7 @@
     "unicorn/no-abusive-eslint-disable": "error",
     "typescript/prefer-readonly-parameter-types": "off",
     "no-await-in-loop": "off",
+    "oxc/no-async-endpoint-handlers": "off",
     "require-await": "off",
     "typescript/require-await": "off",
     "typescript/consistent-return": "off",
@@ -298,9 +317,22 @@
       "files": [
         "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
-        "**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+        "**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/tests/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/test-support/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/test-fixtures/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/*.test-fixtures.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+        "**/*.test-support.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
       ],
       "rules": {
+        "typescript/no-unnecessary-condition": [
+          "error",
+          {
+            "checkTypePredicates": false,
+            "allowConstantLoopConditions": "only-allowed-literals"
+          }
+        ],
         "complexity": [
           "error",
           {
@@ -324,13 +356,7 @@
       }
     },
     {
-      "files": ["**/*.{js,jsx,mjs,cjs}"],
-      "rules": {
-        "repo-policy/ban-ts-comment": "error"
-      }
-    },
-    {
-      "files": ["**/*.d.ts", "**/*.d.mts", "**/*.d.cts"],
+      "files": ["**/*.d.{ts,mts,cts}"],
       "rules": {
         "complexity": "off",
         "max-depth": "off",
@@ -339,7 +365,7 @@
       }
     },
     {
-      "files": ["**/*.test-d.{ts,mts,cts}"],
+      "files": ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
       "rules": {
         "typescript/ban-ts-comment": [
           "error",
@@ -351,6 +377,13 @@
             "minimumDescriptionLength": 10
           }
         ],
+        "typescript/no-unnecessary-condition": [
+          "error",
+          {
+            "checkTypePredicates": false,
+            "allowConstantLoopConditions": "only-allowed-literals"
+          }
+        ],
         "complexity": [
           "error",
           {
@@ -372,6 +405,14 @@
         ],
         "max-lines": "off"
       }
+    },
+    {
+      "files": ["**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"],
+      "rules": {
+        "repo-policy/ban-ts-comment": "error"
+      }
     }
-  ]
+  ],
+  "jsPlugins": ["./scripts/oxlint-ts-comments.mjs"],
+  "ignorePatterns": ["test/fixtures/fork-pack/scripts/**"]
 }

@@ -12,18 +12,19 @@
     "exactOptionalPropertyTypes": true,
     "noUncheckedSideEffectImports": true,
     "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
     "allowJs": true,
     "checkJs": true,
     "noEmit": true,
     "noCheck": false,
     "skipLibCheck": false,
-    "types": ["node"]
+    "types": ["node"],
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true
   },
-  "files": [
-    "scripts/select-development-host.mjs",
-    "scripts/check-quality.mjs",
-    "scripts/oxlint-ts-comments.mjs",
-    "scripts/hosts.mjs",
-    "scripts/common.mjs"
-  ]
+  "include": ["**/*", ".github/**/*"],
+  "exclude": ["node_modules", "evidence", "test/fixtures/fork-pack/scripts", "scripts/observer"]
 }

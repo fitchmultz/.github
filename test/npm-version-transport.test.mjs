@@ -12,6 +12,7 @@ import { releaseFetch } from "../scripts/release-fetch.mjs";
 
 const transport = fileURLToPath(new URL("./fixtures/npm-version-transport.mjs", import.meta.url));
 
+/** @param {import("node:child_process").SpawnSyncReturns<string>} result @param {string} context */
 function rejected(result, context) {
   assert.equal(result.status, 1, result.stderr);
   assert.ok(result.stderr.includes(context), result.stderr);
@@ -33,30 +34,47 @@ function rejected(result, context) {
   }
 }
 
-test("version CLI retains native transport cause and the final ref PATCH context without advancing main", (t) => {
+await test("version CLI retains native transport cause and the final ref PATCH context without advancing main", (t) => {
   const f = fixture(t);
-  const result = f.invoke(["reconcile", "--source", f.source, "--app-slug", "pi-durable", "--package-qualified"], "push", {
-    NODE_OPTIONS: `--import=${transport}`,
-    FAKE_TRANSPORT_PATH: "/repos/fitchmultz/pi-oracle/git/refs/heads/main",
-  });
+  const result = f.invoke(
+    ["reconcile", "--source", f.source, "--app-slug", "pi-durable", "--package-qualified"],
+    "push",
+    {
+      NODE_OPTIONS: `--import=${transport}`,
+      FAKE_TRANSPORT_PATH: "/repos/fitchmultz/pi-oracle/git/refs/heads/main",
+    },
+  );
   assert.equal(f.ref("main"), f.first, "Rejected ref update must leave remote main unchanged");
-  assert.equal(f.state().botCommits.length, 1, "Signed commit creation must precede the ref PATCH rejection");
-  rejected(result, "GitHub PATCH https://api.github.com/repos/fitchmultz/pi-oracle/git/refs/heads/main");
+  assert.equal(
+    f.state().botCommits.length,
+    1,
+    "Signed commit creation must precede the ref PATCH rejection",
+  );
+  rejected(
+    result,
+    "GitHub PATCH https://api.github.com/repos/fitchmultz/pi-oracle/git/refs/heads/main",
+  );
 });
 
-test("GitHub request keeps the original native cause without logging headers, bodies or endpoint query data", async (t) => {
+await test("GitHub request keeps the original native cause without logging headers, bodies or endpoint query data", async (t) => {
   const nativeFetch = globalThis.fetch;
   const server = createServer((incoming) => incoming.socket.destroy());
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
   t.after(() => {
     globalThis.fetch = nativeFetch;
     server.close();
   });
+  /** @type {unknown} */
   let original;
   globalThis.fetch = async (_input, options) => {
     try {
-      return await nativeFetch(`http://127.0.0.1:${server.address().port}/public?secret=sentinel-query`, options);
+      return await nativeFetch(
+        `http://127.0.0.1:${address.port}/public?secret=sentinel-query`,
+        options,
+      );
     } catch (error) {
       original = error;
       throw error;
@@ -69,18 +87,30 @@ test("GitHub request keeps the original native cause without logging headers, bo
       body: { private: "sentinel-body" },
     }),
     (error) => {
+      assert.ok(
+        error instanceof Error &&
+          error.cause instanceof Error &&
+          error.cause.cause instanceof Error &&
+          "code" in error.cause.cause,
+      );
       assert.equal(error.cause, original);
       assert.equal(error.cause.cause.code, "UND_ERR_SOCKET");
-      assert.match(error.message, /GitHub POST https:\/\/api\.github\.com\/public: transport failed/);
+      assert.match(
+        error.message,
+        /GitHub POST https:\/\/api\.github\.com\/public: transport failed/,
+      );
       assert.doesNotMatch(inspect(error), /sentinel-/);
       return true;
     },
   );
 });
 
-test("releaseFetch retries transient GET socket drops and 5xx gateway errors, but never retries POST", async (t) => {
+await test("releaseFetch retries transient GET socket drops and 5xx gateway errors, but never retries POST", async (t) => {
+  /** @type {number[]} */
   const delays = [];
-  t.mock.method(timers, "setTimeout", async (delay) => { delays.push(delay); });
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
   let getSocketCalls = 0;
   let getStatusCalls = 0;
   let postSocketCalls = 0;
@@ -98,7 +128,7 @@ test("releaseFetch retries transient GET socket drops and 5xx gateway errors, bu
     }
     if (incoming.url === "/gateway-get") {
       getStatusCalls++;
-      const status = getStatusCalls === 1 ? 502 : getStatusCalls === 2 ? 503 : 200;
+      const status = [502, 503][getStatusCalls - 1] ?? 200;
       outgoing.writeHead(status, { "Content-Type": "application/json" });
       outgoing.end(JSON.stringify({ status, attempts: getStatusCalls }));
       return;
@@ -121,8 +151,10 @@ test("releaseFetch retries transient GET socket drops and 5xx gateway errors, bu
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
   t.after(() => server.close());
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const base = `http://127.0.0.1:${address.port}`;
 
   const recoveredSocket = await releaseFetch("GitHub", `${base}/socket-get`);
   assert.equal(recoveredSocket.status, 200);
@@ -143,18 +175,24 @@ test("releaseFetch retries transient GET socket drops and 5xx gateway errors, bu
   );
   assert.equal(postSocketCalls, 1);
 
-  const postGateway = await releaseFetch("GitHub", `${base}/gateway-post`, { method: "POST", body: "{}" });
+  const postGateway = await releaseFetch("GitHub", `${base}/gateway-post`, {
+    method: "POST",
+    body: "{}",
+  });
   assert.equal(postGateway.status, 502);
   assert.equal(postStatusCalls, 1);
   assert.deepEqual(delays, [200, 600, 200, 600, 200, 600]);
 });
 
-test("GitHub request diagnostics do not echo invalid URLs or URL credentials rejected by native fetch", () => {
+await test("GitHub request diagnostics do not echo invalid URLs or URL credentials rejected by native fetch", () => {
   const script = new URL("../scripts/npm-version.mjs", import.meta.url).href;
-  for (const [url, expected] of [
-    ["https://sentinel-user:sentinel-password@example.invalid/public?token=sentinel-query#sentinel-fragment", /GitHub.*credentials/],
+  for (const [url, expected] of /** @type {const} */ ([
+    [
+      "https://sentinel-user:sentinel-password@example.invalid/public?token=sentinel-query#sentinel-fragment",
+      /GitHub.*credentials/,
+    ],
     ["https://sentinel-user:sentinel-password@[invalid?token=sentinel-query", /GitHub.*invalid/],
-  ]) {
+  ])) {
     const result = spawnSync(
       process.execPath,
       [

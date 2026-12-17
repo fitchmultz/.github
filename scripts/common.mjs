@@ -24,6 +24,9 @@ import { delimiter, dirname, join, resolve } from "node:path";
  * @property {string} [os]
  * @property {readonly string[]} [nodes]
  * @property {readonly string[]} [extraPlatforms]
+ * @property {Record<string,number>} [contractTimeoutMs]
+ * @property {boolean} [versionQualification]
+ * @property {boolean} [releaseQualification]
  */
 
 /**
@@ -152,24 +155,39 @@ export const isRecord = (value) =>
 
 /**
  * @param {unknown} value
- * @param {string} message
+ * @param {string} [message]
  * @returns {Record<string, unknown>}
  */
-export function readRecord(value, message) {
+export function readRecord(value, message = "Expected a JSON object") {
   assert.ok(isRecord(value), message);
   return value;
 }
 
 /**
  * @param {unknown} value
- * @param {string} message
+ * @param {string} [message]
  * @returns {readonly unknown[]}
  */
-export function readArray(value, message) {
+export function readArray(value, message = "Expected an array") {
   assert.ok(Array.isArray(value), message);
   return value;
 }
 
+/** @param {string} path */
+export const readObject = (path) => readRecord(readJson(path));
+/** @param {unknown} value */
+export const records = (value) => readArray(value).map((item) => readRecord(item));
+/** @param {unknown} value @param {string} [message] */
+export function string(value, message = "Expected a string") {
+  assert.ok(typeof value === "string", message);
+  return value;
+}
+/** @param {unknown} value @returns {value is string} */
+export const present = (value) => typeof value === "string" && value !== "";
+
+/** @param {unknown} error */
+export const errorMessage = (error) =>
+  error instanceof Error ? (error.stack ?? error.message) : String(error);
 /**
  * @param {unknown} value
  * @param {RegExp} pattern
