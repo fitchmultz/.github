@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -37,6 +38,10 @@ function qualityFixture(t) {
     cpSync(join(repoRoot, entry), join(root, entry), { recursive: true });
   }
   symlinkSync(join(repoRoot, "node_modules"), join(root, "node_modules"), "dir");
+  // Local qualification receipts and copied probes are generated inputs, not maintained code.
+  mkdirSync(join(root, "evidence"));
+  writeFileSync(join(root, "evidence", "qualification.json"), '{"result":"passed"}\n');
+  writeFileSync(join(root, "evidence", "probe.mjs"), "console.log(unknownProbe);\n");
   const commonPath = join(root, "scripts/common.mjs");
   const observerPath = join(root, "scripts/observer/observe.ts");
   const originalCommon = readFileSync(commonPath, "utf8");

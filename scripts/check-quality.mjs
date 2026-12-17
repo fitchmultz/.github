@@ -15,6 +15,7 @@ function inventory(directory) {
     const path = join(directory, entry.name);
     if (
       ["node_modules", ".git", ".pi", ".npm-cache"].includes(entry.name) ||
+      path === "evidence" ||
       path === "test/fixtures/fork-pack/scripts"
     ) {
       return [];
