@@ -28,7 +28,7 @@ Fork packing requires an already-built offline fork checkout and a new output di
 
 ## Strict quality scope
 
-Run `npm run check:quality` from the root after the frozen install. It uses the same Git inventory as local qualification: tracked files on disk and new, unignored files. It compares those sources with both TypeScript programs and Oxlint’s native file selection, checks types and runs semantic lint, verifies that no disable directives were used, then checks formatting. Keep lint and compiler suppressions out of maintained code. There is no generated baseline.
+Run `npm run check:quality` from the root after the frozen install. It uses the same Git inventory as local qualification: tracked files on disk and new, unignored files. It checks those paths against the original TypeScript project roots and Oxlint’s native file selection. For diagnostics, each compiler project starts from its Git inputs and follows imports, so an ignored scratch file is checked only if the project depends on it. The gate also runs semantic lint, rejects disable directives and checks formatting. Keep lint and compiler suppressions out of maintained code. There is no generated baseline.
 
 The [quality record](code-quality.md) maps the root and observer projects. Keep production tools, fixtures and tests in their owning project. The CLI copies the observer and its model into the disposable profile; runtime SDK resolution belongs to the selected host, never the development installation. Refresh the [upstream fork fixture](../test/fixtures/fork-pack/README.md) only from its source.
 

@@ -82,10 +82,39 @@ function directivesAbsent(files) {
   }
 }
 
+/**
+ * TypeScript's include globs don't read Git ignores. Select roots from Git while still
+ * following imports. Keep the temporary project local so TypeScript can resolve @types/node.
+ * @param {string} project
+ * @param {readonly string[]} files
+ */
+function checkProgram(project, files) {
+  const directory = mkdtempSync(join(root, "node_modules", ".quality-"));
+  try {
+    writeFileSync(
+      join(directory, "tsconfig.json"),
+      JSON.stringify({
+        extends: join(root, project, "tsconfig.json"),
+        include: [],
+        files: files.map((file) => join(root, file)),
+      }),
+    );
+    const compiler = check("compiler", tsc, ["-p", directory, "--noEmit"]);
+    const membership = check(
+      "compiler membership",
+      tsc,
+      ["-p", directory, "--listFilesOnly"],
+      true,
+    );
+    return { compiler, membership };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /** @param {string} project @param {readonly string[]} expected */
 function verifyProject(project, expected) {
-  const compiler = check("compiler", tsc, ["-p", project, "--noEmit"]);
-  const membership = check("compiler membership", tsc, ["-p", project, "--listFilesOnly"], true);
+  const { compiler, membership } = checkProgram(project, expected);
   const program = new Set(
     (membership.passed ? membership.stdout : "")
       .split(/\r?\n/)

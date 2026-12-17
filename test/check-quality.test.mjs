@@ -66,8 +66,9 @@ await test(
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
     const { root, git, originalCommon, runQuality } = qualityFixture(t);
-    writeFileSync(join(root, "docs/.gitignore"), "scratch.json\n");
+    writeFileSync(join(root, "docs/.gitignore"), "scratch.json\nscratch.mjs\n");
     writeFileSync(join(root, "docs/scratch.json"), '{"unformatted":true}\n');
+    writeFileSync(join(root, "docs/scratch.mjs"), "export const n = missingName;\n");
     const removed = join(root, "scripts/deleted.mjs");
     writeFileSync(removed, "throw new Error();\n");
     git("add", "scripts/deleted.mjs");
@@ -79,12 +80,16 @@ await test(
     writeFileSync(join(root, "evidence/tracked.json"), '{"unformatted":true}\n');
     git("add", "--force", "evidence/tracked.json", "evidence/probe.mjs");
     mkdirSync(join(root, ".github/actions"), { recursive: true });
-    writeFileSync(join(root, ".github/actions/new tool.mjs"), "debugger;\n");
+    writeFileSync(
+      join(root, ".github/actions/new tool.mjs"),
+      'import { n } from "../../docs/scratch.mjs";\nconsole.log(n);\ndebugger;\n',
+    );
     const changed = runQuality(originalCommon);
     assert.equal(changed.status, 1, changed.stdout);
     assert.match(changed.stdout, /evidence\/tracked\.json/);
-    assert.match(changed.stdout, /evidence\/probe\.mjs is outside the compiler program/);
+    assert.match(changed.stdout, /missing project roots: evidence\/probe\.mjs/);
     assert.match(changed.stdout, /\.github\/actions\/new tool\.mjs/);
+    assert.match(changed.stdout, /docs\/scratch\.mjs.*Cannot find name 'missingName'/);
     assert.match(changed.stdout, /^lint: exit 1$/m);
   },
 );
