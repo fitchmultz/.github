@@ -127,7 +127,8 @@ jobs:
         with:
           node-version: '24'
           check-latest: true
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: false
           cache-dependency-path: |
             extension/package-lock.json
             extension/package.json
@@ -267,7 +268,8 @@ jobs:
         with:
           node-version: '24'
           check-latest: true
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: false
           cache-dependency-path: fork/package-lock.json
       - name: Use the reviewed npm version
         run: |
@@ -337,7 +339,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           check-latest: true
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: false
           cache-dependency-path: |
             extension/package-lock.json
             extension/package.json
