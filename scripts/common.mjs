@@ -401,16 +401,24 @@ export function isolatedEnvironment(directory) {
 }
 
 /**
+ * Includes tracked paths missing from disk so staging can remove their cloned copies.
+ * @param {string} source
+ */
+export function worktreePaths(source) {
+  const paths = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: source,
+    quiet: true,
+  });
+  return paths.split("\0").filter(Boolean);
+}
+
+/**
  * @param {string} source
  * @param {string} target
  */
 export function stageSource(source, target) {
   run("git", ["clone", "--no-hardlinks", "--quiet", source, target]);
-  const paths = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-    cwd: source,
-    quiet: true,
-  });
-  for (const file of paths.split("\0").filter(Boolean)) {
+  for (const file of worktreePaths(source)) {
     const destination = resolve(target, file);
     if (!existsSync(join(source, file))) {
       rmSync(destination, { recursive: true, force: true });

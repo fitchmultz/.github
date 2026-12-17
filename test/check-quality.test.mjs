@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -25,7 +25,11 @@ const hasToolchain =
 function qualityFixture(t) {
   const root = mkdtempSync(join(tmpdir(), "pi-quality-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  /** @param {...string} args */
+  const git = (...args) => execFileSync("git", args, { cwd: root });
+  git("init", "--quiet");
   for (const entry of [
+    ".gitignore",
     ".oxlintrc.json",
     ".oxfmtrc.json",
     "tsconfig.json",
@@ -37,6 +41,7 @@ function qualityFixture(t) {
   ]) {
     cpSync(join(repoRoot, entry), join(root, entry), { recursive: true });
   }
+  git("add", ".");
   symlinkSync(join(repoRoot, "node_modules"), join(root, "node_modules"), "dir");
   // Local qualification receipts and copied probes are generated inputs, not maintained code.
   mkdirSync(join(root, "evidence"));
@@ -53,8 +58,41 @@ function qualityFixture(t) {
       encoding: "utf8",
     });
   };
-  return { originalCommon, runQuality, observerPath };
+  return { root, git, originalCommon, runQuality, observerPath };
 }
+
+await test(
+  "quality follows the Git working tree, including staged and new files",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { root, git, originalCommon, runQuality } = qualityFixture(t);
+    writeFileSync(join(root, "docs/.gitignore"), "scratch.json\nscratch.mjs\n");
+    writeFileSync(join(root, "docs/scratch.json"), '{"unformatted":true}\n');
+    writeFileSync(join(root, "docs/scratch.mjs"), "export const n = missingName;\n");
+    const removed = join(root, "scripts/deleted.mjs");
+    writeFileSync(removed, "throw new Error();\n");
+    git("add", "scripts/deleted.mjs");
+    rmSync(removed);
+    const clean = runQuality(originalCommon);
+    assert.equal(clean.status, 0, `${clean.stdout}\n${clean.stderr}`);
+
+    // Git ignores untracked evidence, but tracked inputs still belong to the gate.
+    writeFileSync(join(root, "evidence/tracked.json"), '{"unformatted":true}\n');
+    git("add", "--force", "evidence/tracked.json", "evidence/probe.mjs");
+    mkdirSync(join(root, ".github/actions"), { recursive: true });
+    writeFileSync(
+      join(root, ".github/actions/new tool.mjs"),
+      'import { n } from "../../docs/scratch.mjs";\nconsole.log(n);\ndebugger;\n',
+    );
+    const changed = runQuality(originalCommon);
+    assert.equal(changed.status, 1, changed.stdout);
+    assert.match(changed.stdout, /evidence\/tracked\.json/);
+    assert.match(changed.stdout, /missing project roots: evidence\/probe\.mjs/);
+    assert.match(changed.stdout, /\.github\/actions\/new tool\.mjs/);
+    assert.match(changed.stdout, /docs\/scratch\.mjs.*Cannot find name 'missingName'/);
+    assert.match(changed.stdout, /^lint: exit 1$/m);
+  },
+);
 
 await test(
   "strict quality gate rejects @ts-* suppression comments and disable directives in checked .mjs files",

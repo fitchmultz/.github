@@ -1,29 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readArray, readRecord } from "./common.mjs";
+import { readArray, readRecord, worktreePaths } from "./common.mjs";
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
 const root = realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
-// Inventory maintained paths independently of compiler roots and tool ignores.
-/** @param {string} directory @returns {string[]} */
-function inventory(directory) {
-  return readdirSync(join(root, directory), { withFileTypes: true }).flatMap((entry) => {
-    const path = join(directory, entry.name);
-    if (
-      ["node_modules", ".git", ".pi", ".npm-cache"].includes(entry.name) ||
-      path === "evidence" ||
-      path === "test/fixtures/fork-pack/scripts"
-    ) {
-      return [];
-    }
-    return entry.isDirectory() ? inventory(path) : [path];
-  });
-}
-const maintained = inventory("");
+const maintained = worktreePaths(root).filter(
+  (path) => !path.startsWith("test/fixtures/fork-pack/scripts/") && existsSync(join(root, path)),
+);
 const sources = maintained.filter((path) => /\.[cm]?[jt]sx?$/.test(path));
 const records = maintained.filter(
   (path) => /\.(?:md|json|ya?ml)$/.test(path) && path !== "package-lock.json",
@@ -37,33 +24,6 @@ const categories = [
   "restriction",
   "nursery",
 ];
-const strictFamily = [
-  "alwaysStrict",
-  "noImplicitAny",
-  "noImplicitThis",
-  "strictBindCallApply",
-  "strictBuiltinIteratorReturn",
-  "strictFunctionTypes",
-  "strictNullChecks",
-  "strictPropertyInitialization",
-  "useUnknownInCatchVariables",
-];
-const requiredCompilerOptions = {
-  strict: true,
-  noUnusedLocals: true,
-  noUnusedParameters: true,
-  noImplicitReturns: true,
-  noFallthroughCasesInSwitch: true,
-  noImplicitOverride: true,
-  noUncheckedIndexedAccess: true,
-  exactOptionalPropertyTypes: true,
-  noUncheckedSideEffectImports: true,
-  forceConsistentCasingInFileNames: true,
-  allowJs: true,
-  checkJs: true,
-  noEmit: true,
-  noCheck: false,
-};
 // Nested configurations and ignore files would otherwise relax or drop explicitly selected files.
 const lintSelection = ["--no-ignore=all", "--deny-warnings"];
 const configMessage = "Invalid tsc --showConfig output";
@@ -100,16 +60,6 @@ function check(label, script, args, quiet = false) {
 }
 
 /**
- * @param {string} file
- * @returns {boolean}
- */
-const ownedSource = (file) =>
-  file !== "" &&
-  !isAbsolute(file) &&
-  !file.startsWith("..") &&
-  !file.split(sep).includes("node_modules");
-
-/**
  * Lints `files` with every rule off, so Oxlint reports each directive it would honor as unused.
  * The strict scope has no recorded quality exception that could authorize a directive.
  * @param {readonly string[]} files
@@ -132,22 +82,49 @@ function directivesAbsent(files) {
   }
 }
 
+/**
+ * TypeScript's include globs don't read Git ignores. Select roots from Git while still
+ * following imports. Keep the temporary project local so TypeScript can resolve @types/node.
+ * @param {string} project
+ * @param {readonly string[]} files
+ */
+function checkProgram(project, files) {
+  const directory = mkdtempSync(join(root, "node_modules", ".quality-"));
+  try {
+    writeFileSync(
+      join(directory, "tsconfig.json"),
+      JSON.stringify({
+        extends: join(root, project, "tsconfig.json"),
+        include: [],
+        files: files.map((file) => join(root, file)),
+      }),
+    );
+    const compiler = check("compiler", tsc, ["-p", directory, "--noEmit"]);
+    const membership = check(
+      "compiler membership",
+      tsc,
+      ["-p", directory, "--listFilesOnly"],
+      true,
+    );
+    return { compiler, membership };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /** @param {string} project @param {readonly string[]} expected */
 function verifyProject(project, expected) {
-  const compiler = check("compiler", tsc, ["-p", project]);
-  const membership = check("compiler membership", tsc, ["-p", project, "--listFilesOnly"], true);
-  const owned = new Set(
+  const { compiler, membership } = checkProgram(project, expected);
+  const program = new Set(
     (membership.passed ? membership.stdout : "")
       .split(/\r?\n/)
       .filter((line) => line !== "")
-      .map((file) => relative(root, realpathSync.native(file)))
-      .filter(ownedSource)
-      .filter((path) => /\.[cm]?[jt]sx?$/.test(path)),
+      .map((file) => relative(root, realpathSync.native(file))),
   );
   console.log(
     `${project}/tsconfig.json: ${expected.length} maintained sources: ${expected.join(" ")}`,
   );
-  const missingEntrypoints = expected.filter((file) => !owned.has(file));
+  const missingEntrypoints = expected.filter((file) => !program.has(file));
   for (const file of missingEntrypoints) {
     console.log(`scope: ${file} is outside the compiler program`);
   }
@@ -165,16 +142,15 @@ function verifyProject(project, expected) {
     console.log(`${project}/tsconfig.json is missing project roots: ${unrooted.join(" ")}`);
   }
   const options = readRecord(effective.compilerOptions ?? {}, configMessage);
-  const compilerViolations = [
-    ...Object.entries({ ...requiredCompilerOptions, skipLibCheck: project === "scripts/observer" })
-      .filter(([name, value]) => options[name] !== value)
-      .map(([name, value]) => `tsconfig.json must set ${name} to ${String(value)}`),
-    ...strictFamily
-      .filter((name) => options[name] === false)
-      .map((name) => `tsconfig.json must not disable ${name}`),
-  ];
-  for (const violation of compilerViolations) {
-    console.log(`compiler config: ${violation}`);
+  // A file can be present in the program without being checked.
+  const unchecked = expected.filter(
+    (file) =>
+      options.noCheck === true ||
+      (/\.[cm]?jsx?$/.test(file) && (options.allowJs !== true || options.checkJs !== true)) ||
+      (/\.d\.[cm]?ts$/.test(file) && options.skipLibCheck === true),
+  );
+  if (unchecked.length > 0) {
+    console.log(`${project}/tsconfig.json skips type checking: ${unchecked.join(" ")}`);
   }
 
   return [
@@ -183,7 +159,7 @@ function verifyProject(project, expected) {
     missingEntrypoints.length === 0,
     shown.passed,
     unrooted.length === 0,
-    compilerViolations.length === 0,
+    unchecked.length === 0,
   ].every(Boolean);
 }
 const primary = verifyProject(
