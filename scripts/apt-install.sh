@@ -9,6 +9,29 @@ fi
 systemd_root="${PI_APT_SYSTEMD_ROOT:-/run/systemd/system}"
 lock_root="${PI_APT_LOCK_ROOT:-}"
 
+all_packages_installed() {
+  local pkg status
+  for pkg in "$@"; do
+    if [[ ! "$pkg" =~ ^[a-z0-9][a-z0-9+.-]+$ || "$pkg" == *.deb ]]; then
+      return 1
+    fi
+  done
+  for pkg in "$@"; do
+    if ! status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null)"; then
+      return 1
+    fi
+    if [ "$status" != "install ok installed" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+if [ -z "$lock_root" ] && command -v dpkg-query >/dev/null 2>&1 && all_packages_installed "$@"; then
+  echo "All requested APT packages are already installed: $*"
+  exit 0
+fi
+
 if [ -d "$systemd_root" ] && command -v systemctl >/dev/null 2>&1; then
   sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer || true
   if command -v systemd-run >/dev/null 2>&1; then
