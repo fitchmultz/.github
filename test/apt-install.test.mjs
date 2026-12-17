@@ -77,18 +77,32 @@ if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi`);
     writeFileSync(statusFile, lines.length ? `${lines.join("\n")}\n` : "");
     writeTool(
       "dpkg-query",
-      `if [[ "$#" -ne 3 || "$1" != "-W" || "$2" != '-f=\${Status}\\n' ]]; then
+      `if [[ "$#" -lt 4 || "$1" != "-W" || "$2" != '-f=\${Status}\\n' || "$3" != "--" ]]; then
   printf 'unexpected dpkg-query args: %s\\n' "$*" >&2
   exit 2
 fi
-printf '%s\\n' "$3" >> "${dpkgLog}"
-while IFS=$'\\t' read -r pkg status; do
-  if [[ "$pkg" == "$3" ]]; then
-    printf '%s\\n' "$status"
-    exit 0
-  fi
-done < "${statusFile}"
-exit 1`,
+shift 3
+printf '%s\\n' "$*" >> "${dpkgLog}"
+rc=0
+seen=()
+for want in "$@"; do
+  dup=0
+  for prev in "\${seen[@]:-}"; do
+    if [[ "$prev" == "$want" ]]; then dup=1; break; fi
+  done
+  if [[ "$dup" -eq 1 ]]; then continue; fi
+  seen+=("$want")
+  found=0
+  while IFS=$'\\t' read -r pkg status; do
+    if [[ "$pkg" == "$want" ]]; then
+      printf '%s\\n' "$status"
+      found=1
+      break
+    fi
+  done < "${statusFile}"
+  if [[ "$found" -eq 0 ]]; then rc=1; fi
+done
+exit "$rc"`,
     );
   }
 
@@ -260,9 +274,9 @@ test("skips systemd, locks, sudo, and apt-get when all plain packages are alread
       "libcap2-bin": "install ok installed",
     },
   });
-  const result = h.run("fd-find", "ripgrep", "libcap2-bin");
+  const result = h.run("fd-find", "ripgrep", "libcap2-bin", "fd-find");
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(h.dpkgQueries(), ["fd-find", "ripgrep", "libcap2-bin"]);
+  assert.deepEqual(h.dpkgQueries(), ["fd-find ripgrep libcap2-bin fd-find"]);
   assert.deepEqual(h.events(), []);
 });
 
@@ -274,7 +288,7 @@ test("falls through to apt-get update and install when a package is missing or n
   });
   const missingResult = missing.run("fd-find", "ripgrep");
   assert.equal(missingResult.status, 0, missingResult.stderr);
-  assert.deepEqual(missing.dpkgQueries(), ["fd-find", "ripgrep"]);
+  assert.deepEqual(missing.dpkgQueries(), ["fd-find ripgrep"]);
   assert.deepEqual(missing.events(), [
     "sudo python3",
     "sudo rm",
@@ -292,7 +306,7 @@ test("falls through to apt-get update and install when a package is missing or n
   });
   const partialResult = configFilesOnly.run("fd-find", "zstd");
   assert.equal(partialResult.status, 0, partialResult.stderr);
-  assert.deepEqual(configFilesOnly.dpkgQueries(), ["fd-find", "zstd"]);
+  assert.deepEqual(configFilesOnly.dpkgQueries(), ["fd-find zstd"]);
   assert.deepEqual(configFilesOnly.events(), [
     "sudo python3",
     "sudo rm",

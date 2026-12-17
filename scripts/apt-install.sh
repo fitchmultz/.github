@@ -10,21 +10,22 @@ systemd_root="${PI_APT_SYSTEMD_ROOT:-/run/systemd/system}"
 lock_root="${PI_APT_LOCK_ROOT:-}"
 
 all_packages_installed() {
-  local pkg status
+  local pkg output line seen=0
   for pkg in "$@"; do
     if [[ ! "$pkg" =~ ^[a-z0-9][a-z0-9+.-]+$ || "$pkg" == *.deb ]]; then
       return 1
     fi
   done
-  for pkg in "$@"; do
-    if ! status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null)"; then
+  if ! output="$(dpkg-query -W -f='${Status}\n' -- "$@" 2>/dev/null)"; then
+    return 1
+  fi
+  while IFS= read -r line; do
+    seen=1
+    if [ "$line" != "install ok installed" ]; then
       return 1
     fi
-    if [ "$status" != "install ok installed" ]; then
-      return 1
-    fi
-  done
-  return 0
+  done <<< "$output"
+  [ "$seen" -eq 1 ]
 }
 
 if [ -z "$lock_root" ] && command -v dpkg-query >/dev/null 2>&1 && all_packages_installed "$@"; then
