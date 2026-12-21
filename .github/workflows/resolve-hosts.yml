@@ -17,7 +17,7 @@ on:
         default: ''
         type: string
       host:
-        description: Both hosts, or fork only without official npm lookups
+        description: Resolve both hosts (default), official only, or fork only
         default: both
         type: string
     outputs:

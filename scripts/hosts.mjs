@@ -65,11 +65,14 @@ async function maintainedForkMain() {
  * @returns {Promise<{ officialVersion: string, forkRef: string }>}
  */
 export async function resolveHostTargets({ host = "both", officialVersion, forkRef } = {}) {
-  assert.ok(["both", "fork"].includes(host), "Host must be both or fork");
-  const ref =
-    forkRef !== undefined && forkRef !== ""
-      ? readMatch(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA")
-      : await maintainedForkMain();
+  assert.ok(["both", "official", "fork"].includes(host), "Host must be both, official or fork");
+  let ref = "";
+  if (host !== "official") {
+    ref =
+      forkRef !== undefined && forkRef !== ""
+        ? readMatch(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA")
+        : await maintainedForkMain();
+  }
   if (host === "fork") {
     return { officialVersion: "", forkRef: ref };
   }
