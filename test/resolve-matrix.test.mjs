@@ -335,10 +335,24 @@ await test("static gates run once per frozen source only for complete split cont
   assert.ok(result.lanes.every((lane) => lane.hasStatic === (lane.repo !== "pi-fitch-kit")));
 });
 
+await test("official-only selection preserves every official lane without resolving the fork", async (t) => {
+  const both = await resolveFixture(t, { HOST: "both" });
+  const official = await resolveFixture(t, { HOST: "official" });
+  passed(both);
+  passed(official);
+  assert.deepEqual(
+    official.lanes,
+    both.lanes.filter((lane) => lane.host === "official"),
+  );
+  assert.equal(official.lanes.length, 19);
+  assert.equal(official.outputs.forkRef, "");
+  assert.equal(official.requests.includes(mainUrl), false);
+});
+
 await test("invalid host selectors fail closed before fetching or emitting outputs", async (t) => {
-  for (const HOST of ["", "official", "none", "Fork", "fork ", "all"]) {
+  for (const HOST of ["", "Official", "none", "Fork", "fork ", "all"]) {
     const result = await resolveFixture(t, { HOST });
-    assert.match(result.error?.message ?? "", /Host must be both or fork/);
+    assert.match(result.error?.message ?? "", /Host must be both, official or fork/);
     assert.deepEqual(result.outputs, {});
     assert.deepEqual(result.requests, []);
   }

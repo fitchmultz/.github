@@ -47,6 +47,8 @@ jobs:
   version:
     runs-on: ubuntu-latest
     environment: release
+    env:
+      npm_config_cache: ${{ github.workspace }}/.npm-cache
     permissions:
       contents: read
       actions: write
@@ -61,6 +63,7 @@ jobs:
         with:
           ref: main
           path: extension
+          # Reconciliation inspects first-parent history, tag ancestry and all reserved versions.
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -68,10 +71,21 @@ jobs:
           node-version: '24'
           check-latest: true
           package-manager-cache: false
+      - name: Identify locked dependencies across version-only commits
+        id: dependencies
+        run: |
+          hash="$(jq -c 'del(.version, .packages[""].version)' extension/package-lock.json | sha256sum)"
+          echo "hash=${hash%% *}" >> "$GITHUB_OUTPUT"
+      # Share only npm's content-addressed data, not npm exec installations or logs.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.npm_config_cache }}/_cacache
+          key: npm-version-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependencies.outputs.hash }}
+          restore-keys: npm-version-${{ runner.os }}-${{ runner.arch }}-
       - name: Use the reviewed automation npm
         run: |
           PM="$(node -p 'require("./automation/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global "$PM"
       - if: inputs.version-reviewed
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

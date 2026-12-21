@@ -121,12 +121,9 @@ export async function versionCommit(commits, inspectCommit, source) {
   return null;
 }
 
-// True when release preparation would build from `main` the package already published as `published`, one
-// version's registry metadata. Only that proof skips a release: a build or comparison that cannot finish is
-// reported and counts as a change.
-/** @param {string} source @param {string} main @param {Record<string,unknown>} published */
-async function buildsPublishedPackage(source, main, published) {
-  const root = mkdtempSync(join(tmpdir(), "npm-version-package-"));
+// Only a successful comparison can skip a release or supply the formatter's dependencies.
+/** @param {string} source @param {string} main @param {Record<string,unknown>} published @param {string} root */
+async function comparePublishedPackage(source, main, published, root) {
   try {
     const env = isolatedEnvironment(root);
     const tarball = await publishedTarball(published, root);
@@ -150,14 +147,12 @@ async function buildsPublishedPackage(source, main, published) {
         `Main changes the published ${string(published.name)}@${string(published.version)}: ${difference}`,
       );
     }
-    return difference === null;
+    return { unchanged: difference === null, modules: join(development, "node_modules") };
   } catch (error) {
     console.log(
       `Could not compare main with the published package, so it is released as a change: ${errorMessage(error)}`,
     );
-    return false;
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
+    return { unchanged: false, modules: undefined };
   }
 }
 
@@ -341,7 +336,12 @@ function versionReviewer(source, entry, enabled) {
     if (!installed) {
       run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
         cwd: source,
-        env: { PATH: env.PATH, HOME: home, TMPDIR: temp },
+        env: {
+          PATH: env.PATH,
+          HOME: home,
+          TMPDIR: temp,
+          npm_config_cache: process.env.npm_config_cache,
+        },
         timeout: 0,
       });
       installed = true;
@@ -598,17 +598,30 @@ async function reconcile({ source, entry, repository, appSlug, versionReviewEnab
       }
       assert.ok(isAncestor(source, selected, main), "Release source is not an ancestor of main");
 
-      if (
-        !recovery &&
-        (await buildsPublishedPackage(source, main, readRecord(data.versions[releasedVersion])))
-      ) {
-        console.log(`Main builds the package published as v${releasedVersion}; nothing to release`);
-        return;
+      if (recovery) {
+        return commitVersion(selected, releasedVersion, undefined);
+      }
+      const packageRoot = mkdtempSync(join(tmpdir(), "npm-version-package-"));
+      try {
+        const comparison = await comparePublishedPackage(
+          source,
+          main,
+          readRecord(data.versions[releasedVersion]),
+          packageRoot,
+        );
+        if (comparison.unchanged) {
+          console.log(
+            `Main builds the package published as v${releasedVersion}; nothing to release`,
+          );
+          return;
+        }
+        return await commitVersion(selected, releasedVersion, comparison.modules);
+      } finally {
+        rmSync(packageRoot, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
       }
 
-      return commitVersion(selected, releasedVersion);
-      /** @param {string} selectedSource @param {string} previousVersion */
-      async function commitVersion(selectedSource, previousVersion) {
+      /** @param {string} selectedSource @param {string} previousVersion @param {string | undefined} modules */
+      async function commitVersion(selectedSource, previousVersion, modules) {
         scopedGit(["switch", "--force", "--detach", main]);
         const manifest = identity(entry, repository, readObject(join(source, "package.json")));
         const tags = scopedGit(["tag", "--list"]).split("\n").filter(Boolean);
@@ -644,7 +657,7 @@ async function reconcile({ source, entry, repository, appSlug, versionReviewEnab
         if (fragments.paths.length > 0) {
           scopedGit(["rm", "-q", "--", ...fragments.paths]);
         }
-        formatVersion(source);
+        formatVersion(source, modules);
         scopedGit(["add", ...versionFiles]);
         review?.("pre-commit");
         const message = `chore(release): ${version}\n\n${sourceMarker(selectedSource)}${recovery ? `\n\n${supersessionMarker(recovery)}` : ""}`;

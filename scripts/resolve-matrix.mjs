@@ -6,7 +6,10 @@ import { resolveHostTargets } from "./hosts.mjs";
 
 const requested = process.env.REPOSITORY ?? "";
 const host = process.env.HOST ?? "both";
-assert.ok(host === "both" || host === "fork", "Host must be both or fork");
+assert.ok(
+  host === "both" || host === "official" || host === "fork",
+  "Host must be both, official or fork",
+);
 let selected;
 if (requested === "all") {
   selected = fleet;

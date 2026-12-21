@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { packResult, packageDifference, publishedTarball } from "../scripts/npm-package.mjs";
+import { formatVersion } from "../scripts/npm-version-files.mjs";
 import {
   completeRelease,
   failedRelease,
@@ -136,6 +137,28 @@ await test("only the trusted main version caller's operator dispatch can request
   assert.notEqual(unpaired.status, 0);
   assert.match(unpaired.stderr, /requires both --supersede-version and --supersede-source/);
   assert.equal(f.ref("main"), f.first);
+});
+
+await test("formatting reuses the comparison install without importing build output or unrelated edits", (t) => {
+  const f = fixture(t);
+  const modules = join(f.root, "development", "node_modules");
+  mkdirSync(join(modules, "formatter"), { recursive: true });
+  writeFileSync(join(modules, "formatter", "index.js"), 'module.exports = "Formatted notes";');
+  writeFileSync(join(f.root, "development", "generated.txt"), "build output");
+  const manifest = read(join(f.writer, "package.json"));
+  manifest.scripts = { format: "node format.cjs" };
+  write(join(f.writer, "package.json"), manifest);
+  writeFileSync(
+    join(f.writer, "format.cjs"),
+    `const fs = require("node:fs");
+if (fs.existsSync("generated.txt")) throw new Error("Build output leaked");
+fs.writeFileSync("CHANGELOG.md", require("formatter"));
+fs.writeFileSync("integration.txt", "unrelated edit");
+`,
+  );
+  formatVersion(f.writer, modules);
+  assert.equal(readFileSync(join(f.writer, "CHANGELOG.md"), "utf8"), "Formatted notes");
+  assert.equal(readFileSync(join(f.writer, "integration.txt"), "utf8"), "Release integration\n");
 });
 
 await test("direct release commits apply the project formatter across releases", (t) => {

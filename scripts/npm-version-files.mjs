@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -176,8 +184,8 @@ export function stageVersion(source, release) {
   writeFileSync(path, versionChangelog(readFileSync(path, "utf8"), release));
 }
 
-/** @param {string} source */
-export function formatVersion(source) {
+/** @param {string} source @param {string} [modules] */
+export function formatVersion(source, modules) {
   if (!present(readRecord(readObject(join(source, "package.json")).scripts ?? {}).format)) {
     return;
   }
@@ -186,7 +194,13 @@ export function formatVersion(source) {
     const env = isolatedEnvironment(root);
     const staged = join(root, "source");
     stageSource(source, staged);
-    run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
+    // The comparison ends with a locked install. Move only that install into
+    // the clean formatting checkout, never the build output or host overrides.
+    if (modules !== undefined && existsSync(modules)) {
+      renameSync(modules, join(staged, "node_modules"));
+    } else {
+      run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
+    }
     run("npm", ["run", "format"], { cwd: staged, env });
     for (const file of versionFiles) {
       copyFileSync(join(staged, file), join(source, file));

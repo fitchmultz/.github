@@ -56,30 +56,14 @@ export const runnerPlatform = (os) => {
 /**
  * @param {string} os
  * @param {string} node
- * @param {"both" | "fork"} hostMode
+ * @param {string} [forkNode]
  * @returns {FleetLane[]}
  */
-function hostLanes(os, node, hostMode) {
-  return hostMode === "both"
-    ? [
-        { os, node, host: "official", label: "official" },
-        { os, node, host: "fork", label: "fork" },
-      ]
-    : [{ os, node, host: "fork", label: "fork" }];
-}
-
-/**
- * @param {string} os
- * @param {"both" | "fork"} hostMode
- * @returns {FleetLane[]}
- */
-function diagonalLanes(os, hostMode) {
-  return hostMode === "both"
-    ? [
-        { os, node: defaultOfficialNode, host: "official", label: "official" },
-        { os, node: defaultForkNode, host: "fork", label: "fork" },
-      ]
-    : [{ os, node: defaultForkNode, host: "fork", label: "fork" }];
+function hostLanes(os, node, forkNode = node) {
+  return [
+    { os, node, host: "official", label: "official" },
+    { os, node: forkNode, host: "fork", label: "fork" },
+  ];
 }
 
 /**
@@ -87,19 +71,17 @@ function diagonalLanes(os, hostMode) {
  * Entries without an explicit `nodes` array use the diagonal pair (official on Node 24,
  * fork on Node 26); entries with `nodes` run the full host x node cross-product.
  * @param {FleetEntry} entry
- * @param {"both" | "fork"} [hostMode]
+ * @param {"both" | "official" | "fork"} [hostMode]
  * @returns {FleetLane[]}
  */
 export function fleetLanes(entry, hostMode = "both") {
   const primaryOs = entry.os ?? "ubuntu-latest";
   const primary =
     entry.nodes === undefined
-      ? diagonalLanes(primaryOs, hostMode)
-      : entry.nodes.flatMap((node) => hostLanes(primaryOs, node, hostMode));
-  const extra = (entry.extraPlatforms ?? []).flatMap((os) =>
-    hostLanes(os, extraPlatformNode, hostMode),
-  );
-  return [...primary, ...extra];
+      ? hostLanes(primaryOs, defaultOfficialNode, defaultForkNode)
+      : entry.nodes.flatMap((node) => hostLanes(primaryOs, node));
+  const extra = (entry.extraPlatforms ?? []).flatMap((os) => hostLanes(os, extraPlatformNode));
+  return [...primary, ...extra].filter((lane) => hostMode === "both" || lane.host === hostMode);
 }
 
 /**

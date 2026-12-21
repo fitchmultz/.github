@@ -16,6 +16,7 @@ import { checkResources, probeCli, resourceNames } from "./cli-probe.mjs";
 import {
   entryFromManifest,
   isolatedEnvironment,
+  present,
   publishedMetadata,
   readObject,
   readRecord,
@@ -77,6 +78,14 @@ if (process.getgid && process.getuid) {
   chownSync(root, process.getuid(), process.getgid());
 }
 const env = isolatedEnvironment(root);
+// Disposable Linux runners expose a read-only npmjs tarball cache to each guest.
+if (
+  process.platform === "linux" &&
+  process.env.RUNNER_ENVIRONMENT === "self-hosted" &&
+  present(process.env.npm_config_registry)
+) {
+  env.npm_config_registry = process.env.npm_config_registry;
+}
 /** @typedef {Awaited<ReturnType<typeof prepareHost>>} PreparedHost */
 /** @type {{repo:string, flavor:string,lane:string,node:string,npm:string,platform:string,source:string,runtimeOnly:boolean,sourceDirty:boolean,target:string|undefined,contractTimeoutMs:number,checks:Record<string,unknown>,host?:PreparedHost,developmentHost?:ReturnType<typeof selectDevelopmentHost>, package?:Record<string,unknown>,published?:Record<string,unknown>, result?:"passed"|"failed",phase?:string,error?:string,secondaryErrors?:{phase:string,error:string}[],preservedRoot?:string}} */
 const report = {
