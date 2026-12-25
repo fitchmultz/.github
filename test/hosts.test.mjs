@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import timers from "node:timers/promises";
 import { officialHost } from "./fixtures/official-host.mjs";
 import { codingAgent, isolatedEnvironment, writeJson } from "../scripts/common.mjs";
 import { checkResources } from "../scripts/cli-probe.mjs";
@@ -19,6 +20,54 @@ const metadata = (name, dependencies = {}) => ({
   version: "0.86.1",
   dependencies,
   dist: { integrity: "sha512-fixture", tarball: `https://registry.npmjs.org/${name}/fixture.tgz` },
+});
+
+const sourceLock = `https://raw.githubusercontent.com/earendil-works/pi/${"a".repeat(40)}/packages/coding-agent/install-lock/package-lock.json`;
+
+await test("host resolution recovers from transient gateway failures through the installer source lock", async (t) => {
+  const version = "9.8.7";
+  const official = officialHost(version);
+  const main = "https://api.github.com/repos/fitchmultz/pi/commits/main";
+  const forkRef = "b".repeat(40);
+  const failures = new Map([
+    [main, 502],
+    [`https://registry.npmjs.org/${encodeURIComponent(codingAgent)}/latest`, 503],
+    [`https://registry.npmjs.org/${encodeURIComponent("@earendil-works/pi-ai")}/${version}`, 504],
+    [sourceLock, 503],
+  ]);
+  const delay = t.mock.method(timers, "setTimeout", async () => undefined);
+  t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
+    const status = failures.get(url);
+    if (status !== undefined) {
+      failures.delete(url);
+      return new Response(null, { status });
+    }
+    return url === main ? Response.json({ sha: forkRef }) : official(url);
+  });
+  assert.deepEqual(await resolveHostTargets(), { officialVersion: version, forkRef });
+  assert.equal(failures.size, 0);
+  assert.equal(delay.mock.callCount(), 4);
+});
+
+await test("installer source lock reports the final HTTP error after bounded retries", async (t) => {
+  const official = officialHost();
+  for (const status of [503, 404]) {
+    await t.test(`HTTP ${status}`, async (subtest) => {
+      let attempts = 0;
+      subtest.mock.method(timers, "setTimeout", async () => undefined);
+      subtest.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
+        if (url === sourceLock) {
+          attempts++;
+          return new Response(null, { status });
+        }
+        return official(url);
+      });
+      await assert.rejects(resolveHostTargets({ host: "official" }), {
+        message: `Official installer input: ${sourceLock} (HTTP ${status})`,
+      });
+      assert.equal(attempts, status === 503 ? 3 : 1);
+    });
+  }
 });
 
 await test("the official target includes the recursively published cohort at one exact stable version", async (t) => {

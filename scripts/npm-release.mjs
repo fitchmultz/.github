@@ -40,6 +40,7 @@ import {
   sourceMarker,
 } from "./npm-release-core.mjs";
 import { history, isVersionCommit } from "./npm-version.mjs";
+import { releaseFetch } from "./release-fetch.mjs";
 
 /** @typedef {ReturnType<typeof githubRelease>} Release */
 /** @typedef {ReturnType<typeof verifyArtifact>} Candidate */
@@ -112,12 +113,15 @@ async function visibilityFetch(url, deadline) {
       ? 30_000
       : Math.min(30_000, Math.max(MIN_VISIBILITY_ATTEMPT_MS, visibilityRemaining(deadline)));
   try {
-    return await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    return await releaseFetch("npm", url, { signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
-    if (deadline !== undefined && error instanceof Error && error.name === "TimeoutError") {
+    if (!(error instanceof Error && error.cause instanceof Error)) {
+      throw error;
+    }
+    if (deadline !== undefined && error.cause.name === "TimeoutError") {
       visibilityRemaining(deadline);
     }
-    throw error;
+    throw error.cause;
   }
 }
 
@@ -232,10 +236,14 @@ async function verifyPublication(candidate) {
 const headers = githubHeaders();
 /** @param {string} path */
 const github = async (path) => {
-  const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
-    headers,
-    signal: AbortSignal.timeout(30_000),
-  });
+  const response = await releaseFetch(
+    "GitHub",
+    `https://api.github.com/repos/${repository}/${path}`,
+    {
+      headers,
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
   assert.ok(response.ok, `GitHub ${path}: HTTP ${response.status}`);
   return response.json();
 };

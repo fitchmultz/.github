@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
+import timers from "node:timers/promises";
 import { codingAgent, writeJson, readObject, readRecord, string } from "../scripts/common.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
 
@@ -463,6 +464,7 @@ await test("only this automation's exact-commit draft is resumed after npm publi
 });
 
 await test("foreign npm ownership, source identity changes and registry failures never become release candidates", async (t) => {
+  t.mock.method(timers, "setTimeout", async () => undefined);
   for (const kind of /** @type {const} */ (["maintainer", "repository", "unavailable"])) {
     const f = fixture(t);
     const data = metadata();
@@ -781,6 +783,7 @@ await test("active owned scoped channels can plan a first patch without inventin
 });
 
 await test("first-publication absence never relaxes namespace, registry, merged-source or notes guards", async (t) => {
+  t.mock.method(timers, "setTimeout", async () => undefined);
   for (const kind of /** @type {const} */ ([
     "unscoped",
     "namespace",
@@ -1483,6 +1486,13 @@ await test("post-publication verification fails closed on HTTP, identity, integr
       const f = kind.startsWith("stage-") ? scoped : existing;
       const boundary = publicationBoundary(subtest, f);
       subtest.mock.timers.enable({ apis: ["Date"], now: 0 });
+      subtest.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+        subtest.mock.timers.tick(delay);
+      });
+      const timeout = new AbortController();
+      if (kind === "exact-timeout-expiry") {
+        subtest.mock.method(AbortSignal, "timeout", () => timeout.signal);
+      }
       subtest.mock.method(
         globalThis,
         "setTimeout",
@@ -1507,6 +1517,7 @@ await test("post-publication verification fails closed on HTTP, identity, integr
               "The operation was aborted due to timeout",
               "TimeoutError",
             );
+            timeout.abort(timeoutError);
             throw timeoutError;
           }
           if (kind === "identity") {
@@ -1590,15 +1601,16 @@ await test("post-publication verification fails closed on HTTP, identity, integr
           string(result.logs.at(-1)),
           kind === "exact-expiry" ? /exact version HTTP 404/ : message,
         );
+      } else if (kind === "metadata-503" || kind === "network") {
+        assert.equal(elapsed, 800, "only the two transport backoffs should run");
+        assert.equal(exactRequests, kind === "network" ? 3 : 1);
+        assert.equal(packageRequests, kind === "metadata-503" ? 4 : 1);
       } else {
         assert.equal(elapsed, 0, "permanent failures must not be retried");
         assert.equal(exactRequests, 1);
         assert.equal(
           packageRequests,
-          ["metadata-503", "maintainer", "metadata-integrity"].includes(kind) ||
-            kind.startsWith("stage-")
-            ? 2
-            : 1,
+          ["maintainer", "metadata-integrity"].includes(kind) || kind.startsWith("stage-") ? 2 : 1,
         );
       }
       assert.equal(

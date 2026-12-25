@@ -27,6 +27,7 @@ import {
   sha256,
   writeJson,
 } from "./common.mjs";
+import { releaseFetch } from "./release-fetch.mjs";
 
 /**
  * Identity of one installed SDK/CLI graph.
@@ -47,10 +48,14 @@ import {
 
 /** @returns {Promise<string>} */
 async function maintainedForkMain() {
-  const response = await fetch("https://api.github.com/repos/fitchmultz/pi/commits/main", {
-    headers: githubHeaders(),
-    signal: AbortSignal.timeout(30_000),
-  });
+  const response = await releaseFetch(
+    "GitHub",
+    "https://api.github.com/repos/fitchmultz/pi/commits/main",
+    {
+      headers: githubHeaders(),
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
   assert.ok(response.ok, `GitHub maintained fork: HTTP ${response.status}`);
   const commit = await response.json();
   return readMatch(
@@ -113,7 +118,10 @@ function assertPublishedIntegrity(metadata, message) {
  * @returns {Promise<PublishedPackage>}
  */
 async function cohortMember(name, version) {
-  const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`);
+  const response = await releaseFetch(
+    "npm",
+    `https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`,
+  );
   assert.ok(
     response.ok,
     `Pi ${version} cohort is not fully published: ${name} (HTTP ${response.status})`,
@@ -131,7 +139,8 @@ async function cohortMember(name, version) {
  */
 export async function officialRelease(version = "latest") {
   assert.match(version, /^(latest|\d+\.\d+\.\d+)$/, "Use an exact stable Pi version or latest");
-  const response = await fetch(
+  const response = await releaseFetch(
+    "npm",
     `https://registry.npmjs.org/${encodeURIComponent(codingAgent)}/${version}`,
   );
   if (!response.ok) {
@@ -202,7 +211,10 @@ const cohortDeclarations = [
  * @returns {Promise<Buffer>}
  */
 async function installerInput(url, headers) {
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+  const response = await releaseFetch("GitHub", url, {
+    headers,
+    signal: AbortSignal.timeout(30_000),
+  });
   assert.ok(response.ok, `Official installer input: ${url} (HTTP ${response.status})`);
   return Buffer.from(await response.arrayBuffer());
 }

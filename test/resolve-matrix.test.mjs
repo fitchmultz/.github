@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import timers from "node:timers/promises";
 import { codingAgent, readRecord, records, string } from "../scripts/common.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
 
@@ -359,6 +360,7 @@ await test("invalid host selectors fail closed before fetching or emitting outpu
 });
 
 await test("failed or invalid maintained-main resolution emits no qualification outputs", async (t) => {
+  t.mock.method(timers, "setTimeout", async () => undefined);
   for (const options of [{ mainStatus: 503 }, { main: { sha: "main" } }, { main: {} }]) {
     const result = await resolveFixture(t, { HOST: "fork" }, { official: false, ...options });
     assert.match(
@@ -366,7 +368,10 @@ await test("failed or invalid maintained-main resolution emits no qualification 
       /HTTP 503|Fork host must be pinned to a full commit SHA/,
     );
     assert.deepEqual(result.outputs, {});
-    assert.deepEqual(result.requests, [mainUrl]);
+    assert.deepEqual(
+      result.requests,
+      options.mainStatus === 503 ? [mainUrl, mainUrl, mainUrl] : [mainUrl],
+    );
   }
 });
 
