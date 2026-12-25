@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { entryFromManifest, fleetLanes, githubHeaders, readRecord, string } from "./common.mjs";
 import { resolveHostTargets } from "./hosts.mjs";
+import { releaseFetch } from "./release-fetch.mjs";
 
 const requested = process.env.REPOSITORY ?? "";
 const host = process.env.HOST ?? "both";
@@ -44,7 +45,9 @@ if (forkRef !== "") {
 /** @param {string} path */
 async function github(path) {
   const headers = githubHeaders();
-  const response = await fetch(`https://api.github.com/repos/${path}`, { headers });
+  const response = await releaseFetch("GitHub", `https://api.github.com/repos/${path}`, {
+    headers,
+  });
   if (!response.ok) {
     throw new Error(`GitHub ${path}: HTTP ${response.status}`);
   }
