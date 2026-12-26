@@ -287,7 +287,7 @@ await test("fleet.json changes target only entries whose compatibility configura
   const releaseOnly = fixture(t);
   releaseOnly.write("fleet.json", [
     releaseOnly.baseFleet[0],
-    { ...releaseOnly.baseFleet[1], releaseQualification: false, versionQualification: true },
+    { ...releaseOnly.baseFleet[1], releaseQualification: false },
   ]);
   planned(releaseOnly.scope(releaseOnly.commit()), false, "");
 

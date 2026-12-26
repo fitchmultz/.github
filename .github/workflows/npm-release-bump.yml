@@ -17,11 +17,6 @@ on:
         required: false
         type: boolean
         default: false
-      version-reviewed:
-        description: Run the package's required exact-diff version reviews
-        required: false
-        type: boolean
-        default: false
       supersede-version:
         description: Exact failed unpublished automatic version to replace on operator dispatch
         required: false
@@ -35,9 +30,6 @@ on:
     secrets:
       RELEASE_APP_PRIVATE_KEY:
         description: Private key stored in the main-only release environment
-        required: false
-      ZAI_API_KEY:
-        description: Direct Z.ai credential for the package's version reviewer
         required: false
 
 permissions:
@@ -86,19 +78,6 @@ jobs:
         run: |
           PM="$(node -p 'require("./automation/package.json").packageManager')"
           [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global "$PM"
-      - if: inputs.version-reviewed
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: fitchmultz/pi-agent-skills
-          ref: 0a1d941264a683c186adad7f18c78b9439e82028
-          path: review-skills
-          persist-credentials: false
-      - if: inputs.version-reviewed
-        name: Install the current official Pi reviewer
-        run: |
-          VERSION="$(npm view @earendil-works/pi-coding-agent@latest version)"
-          npm install --prefix "$RUNNER_TEMP/npm-version-pi" --no-save --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$VERSION"
-          echo "$RUNNER_TEMP/npm-version-pi/node_modules/.bin" >> "$GITHUB_PATH"
       - id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -115,18 +94,9 @@ jobs:
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           SUPERSEDE_VERSION: ${{ inputs.supersede-version }}
           SUPERSEDE_SOURCE: ${{ inputs.supersede-source }}
-          ZAI_API_KEY: ${{ inputs.version-reviewed && secrets.ZAI_API_KEY || '' }}
-          PI_RELEASE_REVIEW_SKILL: ${{ github.workspace }}/review-skills/skills/thermo-nuclear-code-quality-review/SKILL.md
         run: |
           recovery=()
           if [[ -n "$SUPERSEDE_VERSION" || -n "$SUPERSEDE_SOURCE" ]]; then
             recovery=(--supersede-version "$SUPERSEDE_VERSION" --supersede-source "$SUPERSEDE_SOURCE")
           fi
-          node automation/scripts/npm-version.mjs reconcile --source extension --app-slug "$APP_SLUG" "${recovery[@]}" ${{ inputs.package-qualified && '--package-qualified' || '' }} ${{ inputs.version-reviewed && '--version-reviewed' || '' }}
-      - if: always() && inputs.version-reviewed
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-version-review
-          path: ${{ runner.temp }}/npm-version-review
-          if-no-files-found: ignore
-          retention-days: 7
+          node automation/scripts/npm-version.mjs reconcile --source extension --app-slug "$APP_SLUG" "${recovery[@]}" ${{ inputs.package-qualified && '--package-qualified' || '' }}

@@ -108,7 +108,7 @@ function noteBlock(release, startMarker = pendingStart, endMarker = pendingEnd) 
       end > start &&
       release.indexOf(startMarker, start + startMarker.length) < 0 &&
       release.indexOf(endMarker, end + endMarker.length) < 0,
-    "The reviewed version's note markers are missing or ambiguous",
+    "The superseded version's note markers are missing or ambiguous",
   );
   return { start, end, body: release.slice(start + startMarker.length, end).trim() };
 }

@@ -1,9 +1,9 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
   isolatedEnvironment,
@@ -305,62 +305,6 @@ async function retryCandidate(releaseRun, sha, workflowRunFinalize, token) {
   console.log(`Requested ${retry} for npm release run ${String(releaseRun.id)}`);
 }
 
-/** @param {string} source @param {Channel} entry @param {boolean} enabled */
-function versionReviewer(source, entry, enabled) {
-  if (entry.versionQualification !== true) {
-    return null;
-  }
-  assert.ok(enabled, "This package requires its exact-diff pre-commit and pre-push review");
-  assert.ok(
-    present(process.env.ZAI_API_KEY) &&
-      present(process.env.PI_RELEASE_REVIEW_SKILL) &&
-      present(process.env.RUNNER_TEMP),
-    "Version review needs Z.ai, the reviewed skill, and a runner evidence directory",
-  );
-  const directory = join(process.env.RUNNER_TEMP, "npm-version-review");
-  const home = join(process.env.RUNNER_TEMP, "npm-version-review-work", "home");
-  const temp = join(process.env.RUNNER_TEMP, "npm-version-review-work", "tmp");
-  mkdirSync(home, { recursive: true });
-  mkdirSync(temp, { recursive: true });
-  const env = {
-    PATH: process.env.PATH,
-    HOME: home,
-    TMPDIR: temp,
-    ZAI_API_KEY: process.env.ZAI_API_KEY,
-    PI_RELEASE_REVIEW_SKILL: process.env.PI_RELEASE_REVIEW_SKILL,
-    PI_RELEASE_REVIEW_AUTOMATION_VERSIONER: fileURLToPath(import.meta.url),
-  };
-  let installed = false;
-  /** @param {string} phase @param {string} [base] */
-  function review(phase, base) {
-    if (!installed) {
-      run("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
-        cwd: source,
-        env: {
-          PATH: env.PATH,
-          HOME: home,
-          TMPDIR: temp,
-          npm_config_cache: process.env.npm_config_cache,
-        },
-        timeout: 0,
-      });
-      installed = true;
-    }
-    run(
-      process.execPath,
-      [
-        join(source, "scripts/release-review.mjs"),
-        phase,
-        ...(present(base) ? ["--base", base] : []),
-        "--receipt",
-        join(directory, `${phase}.json`),
-      ],
-      { cwd: source, env, timeout: 0 },
-    );
-  }
-  return review;
-}
-
 /** @param {string} source @param {string} main @param {string} message @param {string[]} deletedPaths @param {string} localTree */
 async function publishSignedCommit(source, main, message, deletedPaths, localTree) {
   const baseCommit = readRecord(await request(`git/commits/${main}`));
@@ -388,7 +332,7 @@ async function publishSignedCommit(source, main, message, deletedPaths, localTre
       body: { base_tree: baseTree.sha, tree },
     }),
   );
-  assert.equal(createdTree.sha, localTree, "Remote release tree differs from reviewed local tree");
+  assert.equal(createdTree.sha, localTree, "Remote release tree differs from local version tree");
   const createdCommit = readRecord(
     await request("git/commits", {
       method: "POST",
@@ -405,9 +349,9 @@ async function publishSignedCommit(source, main, message, deletedPaths, localTre
   return { updated, sha };
 }
 
-/** @typedef {{source:string,entry:Channel,repository:string,appSlug:string,versionReviewEnabled:boolean,recovery:Recovery|undefined}} VersionRequest */
+/** @typedef {{source:string,entry:Channel,repository:string,appSlug:string,recovery:Recovery|undefined}} VersionRequest */
 /** @param {VersionRequest} options */
-async function reconcile({ source, entry, repository, appSlug, versionReviewEnabled, recovery }) {
+async function reconcile({ source, entry, repository, appSlug, recovery }) {
   const root = mkdtempSync(join(tmpdir(), "npm-version-git-"));
   /** @type {NodeJS.ProcessEnv} */
   const appEnv = {
@@ -417,13 +361,11 @@ async function reconcile({ source, entry, repository, appSlug, versionReviewEnab
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
   };
-  delete appEnv.ZAI_API_KEY;
   /** @param {string[]} args */
   const scopedGit = (args) => git(source, args, { env: appEnv });
   /** @param {string} sha */
   const inspectCommit = (sha) => request(`commits/${sha}`, { token: process.env.GH_TOKEN });
   try {
-    const review = versionReviewer(source, entry, versionReviewEnabled);
     scopedGit(["config", "user.name", `${appSlug}[bot]`]);
     scopedGit(["config", "user.email", `${appSlug}[bot]@users.noreply.github.com`]);
 
@@ -659,14 +601,12 @@ async function reconcile({ source, entry, repository, appSlug, versionReviewEnab
         }
         formatVersion(source, modules);
         scopedGit(["add", ...versionFiles]);
-        review?.("pre-commit");
         const message = `chore(release): ${version}\n\n${sourceMarker(selectedSource)}${recovery ? `\n\n${supersessionMarker(recovery)}` : ""}`;
         scopedGit(["commit", "-m", message]);
         assert.ok(
           versionOnly(source, main, "HEAD"),
           "Automatic version commit changed non-version files",
         );
-        review?.("pre-push", main);
         const localTree = scopedGit(["rev-parse", "HEAD^{tree}"]);
         const published = await publishSignedCommit(
           source,
@@ -744,7 +684,6 @@ async function versionCli() {
       source: { type: "string" },
       "app-slug": { type: "string" },
       "package-qualified": { type: "boolean", default: false },
-      "version-reviewed": { type: "boolean", default: false },
       "supersede-version": { type: "string" },
       "supersede-source": { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -752,7 +691,7 @@ async function versionCli() {
   });
   if (values.help === true) {
     console.log(`Usage:
-  npm-version.mjs reconcile --source PATH --app-slug APP [--package-qualified] [--version-reviewed]
+  npm-version.mjs reconcile --source PATH --app-slug APP [--package-qualified]
     [--supersede-version X.Y.Z --supersede-source FAILED_VERSION_COMMIT_SHA]
 
 Version automation runs only in GitHub Actions on main. It compares main against the
@@ -797,10 +736,6 @@ npm-unpublished automatic version while preserving existing release records.`);
   const entry = fleet.find((item) => `fitchmultz/${item.repo}` === repository);
   assert.ok(entry?.npmRelease === "automatic", "Repository has no automatic npm release channel");
   assert.ok(
-    entry.versionQualification !== true || values["version-reviewed"],
-    `${repository} requires its exact-diff pre-commit and pre-push review before automatic versioning`,
-  );
-  assert.ok(
     entry.releaseQualification !== true || values["package-qualified"],
     `${repository} requires its package-specific release qualification before automatic versioning`,
   );
@@ -814,7 +749,6 @@ npm-unpublished automatic version while preserving existing release records.`);
     entry,
     repository,
     appSlug: values["app-slug"],
-    versionReviewEnabled: values["version-reviewed"],
     recovery,
   });
 }

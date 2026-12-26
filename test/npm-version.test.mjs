@@ -1,16 +1,8 @@
-import { readRecord, string } from "../scripts/common.mjs";
+import { readRecord } from "../scripts/common.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -721,16 +713,11 @@ await test("version automation stays held when a package's required release gate
       },
     );
     assert.notEqual(result.status, 0);
-    assert.match(
-      result.stderr,
-      name === "pi-cursor-sdk"
-        ? /exact-diff pre-commit and pre-push review/
-        : /package-specific release qualification/,
-    );
+    assert.match(result.stderr, /package-specific release qualification/);
   }
 });
 
-await test("a qualified caller versions its package on main, and cannot bypass exact-diff version review", (t) => {
+await test("a qualified caller versions its package on main", (t) => {
   const f = fixture(t, {
     repo: "fitchmultz/pi-agent-browser-native",
     packageName: "pi-agent-browser-native",
@@ -746,92 +733,11 @@ await test("a qualified caller versions its package on main, and cannot bypass e
       .version,
     "4.0.1",
   );
-
-  const exactDiff = spawnSync(process.execPath, [script, "reconcile", "--package-qualified"], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GITHUB_ACTIONS: "true",
-      GITHUB_REF: "refs/heads/main",
-      GITHUB_REPOSITORY: "fitchmultz/pi-cursor-sdk",
-    },
-  });
-  assert.notEqual(exactDiff.status, 0);
-  assert.match(exactDiff.stderr, /exact-diff pre-commit and pre-push review/);
-});
-
-await test("Cursor version automation reviews the exact staged tree and outgoing commit before updating main", (t) => {
-  const f = fixture(t, {
-    repo: "fitchmultz/pi-cursor-sdk",
-    packageName: "pi-cursor-sdk",
-    versionReview: true,
-  });
-  const args = ["--package-qualified", "--version-reviewed"];
-  const reviews = () =>
-    readFileSync(join(f.root, "review.log"), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => readRecord(JSON.parse(line)));
-
-  success(f.reconcile(undefined, args));
-  const bump = f.ref("main");
-  const records = reviews();
-  assert.ok(records[0] && records[1]);
-  assert.deepEqual(
-    records.map(({ phase }) => phase),
-    ["pre-commit", "pre-push"],
-  );
-  assert.equal(records[0].head, f.first);
-  assert.match(string(records[0].staged), /CHANGELOG\.md/);
-  assert.match(string(records[0].staged), /package-lock\.json/);
   assert.equal(
-    records[0].remoteMain,
-    f.first,
-    "Remote main must not advance before pre-commit and pre-push pass",
+    git(f.source, "rev-parse", "HEAD^{tree}"),
+    git(f.root, "--git-dir", f.remote, "rev-parse", `${head}^{tree}`),
+    "Published GitHub-signed commit tree must match the local version tree byte-for-byte",
   );
-  assert.equal(records[1].base, f.first);
-  assert.equal(records[1].staged, "");
-  assert.equal(
-    records[1].remoteMain,
-    f.first,
-    "Remote main must not advance before pre-push completes",
-  );
-  assert.equal(
-    git(f.source, "rev-parse", `${string(records[1].head)}^{tree}`),
-    git(f.root, "--git-dir", f.remote, "rev-parse", `${bump}^{tree}`),
-    "Published GitHub-signed commit tree must match the reviewed local tree byte-for-byte",
-  );
-  for (const record of records) {
-    assert.deepEqual(record.leaked, []);
-    assert.equal(record.zai, "zai-fixture");
-    assert.equal(realpathSync(string(record.automation)), realpathSync(script));
-  }
-});
-
-await test("a failed Cursor version review stops before remote main is updated", async (t) => {
-  for (const phase of ["pre-commit", "pre-push"]) {
-    await t.test(phase, (subtest) => {
-      const f = fixture(subtest, {
-        repo: "fitchmultz/pi-cursor-sdk",
-        packageName: "pi-cursor-sdk",
-        versionReview: true,
-      });
-      writeFileSync(join(f.root, `deny-${phase}`), "");
-      const result = f.reconcile(undefined, ["--package-qualified", "--version-reviewed"]);
-      assert.notEqual(result.status, 0);
-      assert.equal(
-        f.ref("main"),
-        f.first,
-        "Remote main must remain untouched when version review fails",
-      );
-      const head = git(f.source, "rev-parse", "HEAD");
-      if (phase === "pre-commit") {
-        assert.equal(head, f.first);
-      } else {
-        assert.notEqual(head, f.first);
-      }
-    });
-  }
 });
 
 await test("first automatic release succeeds when the version workflow was installed at or before the latest manual release", async (t) => {

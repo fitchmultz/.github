@@ -43,7 +43,7 @@ node scripts/select-development-host.mjs --source /path/to/extension \
 
 `node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 24/26 unit+native tests, Renovate validation, `actionlint`, and `check:quality`:
 
-- **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, repo lint/format/TS configs & quality scripts, npm-release workflows/actions/scripts, canary/observer scripts, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification` / `versionQualification`.
+- **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, repo lint/format/TS configs & quality scripts, npm-release workflows/actions/scripts, canary/observer scripts, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification`.
 - **Targeted fleet:** Adding or editing compatibility fields on specific `fleet.json` entries runs only those `fitchmultz/<repo>` entries; editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the `scope -> fleet -> automation` handoff.
 - **Full fleet (`repository: all`, all Linux/macOS lanes in `fleet.json`):** Compatibility workflows, host/qualification/DNS/matrix scripts, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, unknown paths, and all manual `workflow_dispatch` runs. Main pushes intentionally skip fleet execution because the merged PR already qualified the tree and the daily canary re-qualifies.
 

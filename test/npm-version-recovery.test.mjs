@@ -1,8 +1,7 @@
-import { readRecord, readArray } from "../scripts/common.mjs";
+import { readRecord } from "../scripts/common.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
 import {
   completeRelease,
@@ -21,9 +20,8 @@ await test("a failed unpublished release can be replaced twice without changing 
   const f = fixture(t, {
     repo: "fitchmultz/pi-cursor-sdk",
     packageName: "pi-cursor-sdk",
-    versionReview: true,
   });
-  const args = ["--package-qualified", "--version-reviewed"];
+  const args = ["--package-qualified"];
   const bump = failedRelease(f, args);
   const old = structuredClone(f.state());
   const oldTag = git(f.root, "--git-dir", f.remote, "rev-parse", "refs/tags/v4.0.1");
@@ -210,15 +208,6 @@ await test("a failed unpublished release can be replaced twice without changing 
     "Do not copy prior generated notes",
   );
 
-  const allReviews = readFileSync(join(f.root, "review.log"), "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => readRecord(JSON.parse(line)));
-  assert.deepEqual(
-    allReviews.map(({ phase }) => phase),
-    ["pre-commit", "pre-push", "pre-commit", "pre-push", "pre-commit", "pre-push"],
-  );
-  assert.ok(allReviews.every(({ leaked }) => readArray(leaked).length === 0));
   assert.deepEqual(f.state().releases, failedRecords.releases);
   assert.deepEqual(f.state().runs, failedRecords.runs);
   assert.deepEqual(f.state().artifacts, failedRecords.artifacts);
