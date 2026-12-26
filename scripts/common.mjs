@@ -25,7 +25,6 @@ import { delimiter, dirname, join, resolve } from "node:path";
  * @property {readonly string[]} [nodes]
  * @property {readonly string[]} [extraPlatforms]
  * @property {Record<string,number>} [contractTimeoutMs]
- * @property {boolean} [versionQualification]
  * @property {boolean} [releaseQualification]
  */
 

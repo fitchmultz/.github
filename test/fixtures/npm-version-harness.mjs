@@ -33,14 +33,13 @@ function command(executable, args, cwd) {
 /** @param {string} cwd @param {...string} args */
 const git = (cwd, ...args) => command("git", args, cwd);
 
-/** @param {import("node:test").TestContext} t @param {{unreleased?:boolean,repo?:string,packageName?:string,versionReview?:boolean,exports?:object}} [options] */
+/** @param {import("node:test").TestContext} t @param {{unreleased?:boolean,repo?:string,packageName?:string,exports?:object}} [options] */
 function fixture(
   t,
   {
     unreleased = true,
     repo = repository,
     packageName = "pi-oracle",
-    versionReview = false,
     exports: manifestExports,
   } = {},
 ) {
@@ -75,38 +74,6 @@ function fixture(
     join(source, "CHANGELOG.md"),
     `# Changes\n\n${unreleased ? "## Unreleased\n\n### Changed\n\nA real pending change.\nA second pending change.\n\n" : ""}## 4.0.0\n\nPrevious release.\n`,
   );
-  if (versionReview) {
-    mkdirSync(join(source, "scripts"), { recursive: true });
-    writeFileSync(
-      join(source, "scripts", "release-review.mjs"),
-      `
-import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-const root = ${JSON.stringify(root)}, remote = ${JSON.stringify(remote)}, phase = process.argv[2];
-const git = (...args) => {
-  const result = spawnSync("git", args, { encoding: "utf8" });
-  if (result.status !== 0) throw new Error(result.stderr);
-  return result.stdout.trim();
-};
-const receipt = process.argv[process.argv.indexOf("--receipt") + 1];
-const baseIndex = process.argv.indexOf("--base");
-appendFileSync(join(root, "review.log"), JSON.stringify({
-  phase,
-  head: git("rev-parse", "HEAD"),
-  staged: git("diff", "--cached", "--name-only"),
-  base: baseIndex < 0 ? null : process.argv[baseIndex + 1],
-  remoteMain: git("--git-dir", remote, "rev-parse", "refs/heads/main"),
-  leaked: ["GH_TOKEN", "RELEASE_GH_TOKEN"].filter((key) => process.env[key]),
-  zai: process.env.ZAI_API_KEY,
-  automation: process.env.PI_RELEASE_REVIEW_AUTOMATION_VERSIONER,
-}) + "\\n");
-if (existsSync(join(root, \`deny-\${phase}\`))) process.exit(7);
-mkdirSync(dirname(receipt), { recursive: true });
-writeFileSync(receipt, JSON.stringify({ status: "passed" }));
-`,
-    );
-  }
   git(source, "init", "--quiet", "--initial-branch=main");
   git(source, "config", "user.name", "Release test");
   git(source, "config", "user.email", "release-test@example.invalid");
@@ -152,13 +119,6 @@ writeFileSync(receipt, JSON.stringify({ status: "passed" }));
     FAKE_GITHUB_REMOTE: remote,
     FAKE_GITHUB_LOG: log,
   };
-  if (versionReview) {
-    Object.assign(env, {
-      RUNNER_TEMP: root,
-      ZAI_API_KEY: "zai-fixture",
-      PI_RELEASE_REVIEW_SKILL: join(root, "skill.md"),
-    });
-  }
   const state = () => {
     const data = read(statePath);
     const registry = readRecord(data.registry);
