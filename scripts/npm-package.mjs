@@ -137,13 +137,15 @@ function packedFiles(tarball, directory, env) {
   );
 }
 
-// The manifest as an installation sees it. npm installs devDependencies only from a package's own root, and Pi
-// reads neither them nor scripts from an installed package.
+// Ignore project tooling and root-only dependency settings, but keep install hooks.
 /** @param {string} file */
 function installedManifest(file) {
   const manifest = readObject(file);
   delete manifest.version;
   delete manifest.devDependencies;
+  delete manifest.overrides;
+  delete manifest.packageManager;
+  delete manifest.devEngines;
   if (manifest.scripts !== null && typeof manifest.scripts === "object") {
     const scripts = Object.fromEntries(
       Object.entries(manifest.scripts).filter(([name]) => installScripts.has(name)),
@@ -171,8 +173,8 @@ function sameFile(candidate, published) {
 /**
  * Names the first packed file that differs between the `candidate` and `published` tarballs, or returns null when
  * an installation of either is the same package: every file has the same bytes and executable bits, apart from
- * `CHANGELOG.md`, `changelog.d/` and the manifest fields no installation uses (`version`, `devDependencies` and the
- * scripts npm runs only in the package's own directory). Both tarballs are extracted beneath `directory`.
+ * `CHANGELOG.md`, `changelog.d/` and the manifest fields excluded by installedManifest.
+ * Both tarballs are extracted beneath `directory`.
  */
 /** @param {string} candidate @param {string} published @param {string} directory @param {NodeJS.ProcessEnv} env */
 export function packageDifference(candidate, published, directory, env) {
