@@ -189,10 +189,10 @@ fs.writeFileSync(path, fs.readFileSync(path, "utf8").replace(/^\\* /gm, "- "));
   );
 });
 
-await test("direct release commit ships current main, holds while release is incomplete, and advances after publication", (t) => {
+await test("manual releases ship current main and queued merges wait for the next schedule after publication", (t) => {
   const f = fixture(t);
   const second = f.advance("Another main merge", "- Newly merged changelog note.");
-  const committed = f.reconcile();
+  const committed = f.reconcile("workflow_dispatch");
   success(committed);
   assert.match(
     committed.stdout,
@@ -377,6 +377,8 @@ await test("direct release commit ships current main, holds while release is inc
 
   completeRelease(f, bump, "4.0.1", f.first, "sha512-verified-bytes");
   success(f.reconcile("workflow_run"));
+  assert.equal(f.ref("main"), later, "Release completion must not start another version");
+  success(f.reconcile("schedule"));
   const nextBump = f.ref("main");
   assert.notEqual(nextBump, later);
   assert.equal(
@@ -505,6 +507,7 @@ await test("a package is the published one only when every installed file and ma
       scripts: { test: "node --test", postinstall: "node index.js" },
       dependencies: { typebox: "1.0.0" },
       devDependencies: { oxlint: "1.0.0" },
+      overrides: { minimatch: "10.2.1" },
     });
     writeFileSync(join(directory, "index.js"), "export const copied = true;\n");
     writeFileSync(join(directory, "bin", "copy.sh"), "#!/bin/sh\n");
@@ -542,6 +545,17 @@ await test("a package is the published one only when every installed file and ma
       null,
     ],
     [
+      "a root override bump",
+      (_directory, manifest) => manifest({ overrides: { minimatch: "10.2.2" } }),
+      null,
+    ],
+    [
+      "project tooling requirements",
+      (_directory, manifest) =>
+        manifest({ packageManager: "npm@12.2.3", devEngines: { runtime: { name: "node" } } }),
+      null,
+    ],
+    [
       "a changed file",
       (directory) => writeFileSync(join(directory, "index.js"), "export const copied = false;\n"),
       "index.js differs",
@@ -564,6 +578,11 @@ await test("a package is the published one only when every installed file and ma
     [
       "a runtime dependency",
       (_directory, manifest) => manifest({ dependencies: { typebox: "1.0.1" } }),
+      "package.json differs",
+    ],
+    [
+      "a runtime engine requirement",
+      (_directory, manifest) => manifest({ engines: { node: ">=24" } }),
       "package.json differs",
     ],
     [

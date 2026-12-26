@@ -19,7 +19,7 @@ If a check fails, download the `qualification-*` artifacts from the Actions run 
 
 ## Automatic npm releases
 
-For packages configured for automatic releases, a merge to `main` triggers a comparison with the latest published package. If the files users install changed, the release app commits a patch version, lockfile update and changelog entry. Changes confined to tests or CI usually wait for the next release.
+For packages configured for automatic releases, scheduled and manual runs compare `main` with the latest published package. If the files users install changed, the release app commits a patch version, lockfile update and changelog entry. Merges during publication wait for the next scheduled or manual run.
 
 The workflow tests one candidate package against both Pi hosts before publishing to npm and GitHub. [Release coverage](docs/npm-releases.md#reuse-pr-qualification) can reuse a green pull request's matrix when the version bump preserves the tested source and inputs. Package-specific candidate checks still apply.
 

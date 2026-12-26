@@ -425,9 +425,6 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
           `Superseding unpublished ${entry.npmPackage}@${replacement.version} from ${replacement.source}; preserving its release records`,
         );
       }
-      if (recovery) {
-        await validateRecovery(recovery);
-      }
       /** @param {Commit & {source:string}} bump */
       async function previousBump(bump) {
         const bumpManifest = identity(
@@ -464,7 +461,12 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
           git(source, ["rev-parse", `refs/tags/v${version}^{commit}`]) === released
         );
       }
-      function latestRelease() {
+      async function releaseBaseline() {
+        if (recovery) {
+          await validateRecovery(recovery);
+        } else if (latestBump) {
+          return previousBump(latestBump);
+        }
         const releasedVersion = data.latest;
         const tag = `v${releasedVersion}`;
         assert.ok(
@@ -485,8 +487,9 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         );
         return { released, releasedVersion };
       }
-      const baseline = latestBump && !recovery ? await previousBump(latestBump) : latestRelease();
-      if (!baseline) {
+      const baseline = await releaseBaseline();
+      // Release completion can finalize a draft, but queued changes wait for the next batch.
+      if (!baseline || process.env.GITHUB_EVENT_NAME === "workflow_run") {
         return;
       }
       const { released, releasedVersion } = baseline;
