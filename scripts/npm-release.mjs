@@ -306,6 +306,19 @@ async function plan() {
   console.log(`${manifest.name}@${manifest.version}: ${action} ${ref}`);
 }
 
+/** @param {string} prefix @param {(root: string, env: NodeJS.ProcessEnv) => Promise<void>} execute */
+async function isolatedRelease(prefix, execute) {
+  let root;
+  try {
+    root = mkdtempSync(join(tmpdir(), prefix));
+    await execute(root, isolatedEnvironment(root));
+  } finally {
+    if (root !== undefined) {
+      rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
+    }
+  }
+}
+
 async function select() {
   assert.ok(
     present(values.source) && present(values.output) && present(values["source-ref"]),
@@ -327,9 +340,8 @@ async function select() {
     present(process.env.GH_TOKEN),
     "Selecting a release candidate requires GitHub access to drafts",
   );
-  const root = mkdtempSync(join(tmpdir(), "npm-select-"));
-  const env = isolatedEnvironment(root);
-  try {
+  const destination = resolve(values.output);
+  await isolatedRelease("npm-select-", async (root, env) => {
     /** @type {Gh} */
     const gh = (args, options = {}) =>
       run("gh", args, {
@@ -380,7 +392,6 @@ async function select() {
         "Published bytes differ from the saved draft",
       );
     }
-    const destination = resolve(values.output);
     mkdirSync(destination, { recursive: true });
     for (const file of ["release.json", "release-notes.md", recovered.candidate.filename]) {
       cpSync(join(recovered.directory, file), join(destination, file));
@@ -390,9 +401,7 @@ async function select() {
       sha256: recovered.candidate.sha256,
       "receipt-sha256": sha256(join(destination, "release.json")),
     });
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 }
 
 async function prepare() {
@@ -402,15 +411,14 @@ async function prepare() {
   );
   const source = resolve(values.source);
   const destination = resolve(values.output);
+  const fork = resolve(values.fork);
   const { manifest, ref } = sourceIdentity(source);
   const releaseSource = values["release-source"] ?? "";
   assert.match(releaseSource, /^[a-f0-9]{40}$/, "prepare requires an exact release source");
   run("git", ["merge-base", "--is-ancestor", releaseSource, ref], { cwd: source, quiet: true });
   const notes = releaseNotes(source, manifest.version);
   mkdirSync(destination, { recursive: true });
-  const root = mkdtempSync(join(tmpdir(), "npm-release-"));
-  const env = isolatedEnvironment(root);
-  try {
+  await isolatedRelease("npm-release-", async (root, env) => {
     const official = await prepareHost(
       join(root, "official", "host"),
       "official",
@@ -461,7 +469,6 @@ async function prepare() {
     identity(packedManifest(tarball, env));
     /** @type {Record<string,unknown>} */
     const hosts = {};
-    const fork = resolve(values.fork);
     for (const flavor of ["official", "fork"]) {
       /** @type {Awaited<ReturnType<typeof prepareHost>>} */
       const host =
@@ -512,9 +519,7 @@ async function prepare() {
         `## npm release candidate\n\n${manifest.name}@${manifest.version}\n\nCommit: \`${ref}\`\n\nTarball SHA-256: \`${hash}\`\n\nThe **same tarball** loaded through both official and fork bundled Pi CLIs. Package-specific release qualification and publication are separate steps.\n`,
       );
     }
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
-  }
+  });
 }
 
 /** @param {NodeJS.ProcessEnv} isolated */
@@ -560,9 +565,7 @@ function existingRef(request, versionTag, source) {
 }
 async function publish() {
   const { directory, forkDirectory } = publicationInputs();
-  const root = mkdtempSync(join(tmpdir(), "npm-publish-"));
-  const env = isolatedEnvironment(root);
-  try {
+  await isolatedRelease("npm-publish-", async (root, env) => {
     const candidate = verifyArtifact(directory, env);
     assert.equal(
       process.env.GITHUB_SHA,
@@ -756,9 +759,7 @@ async function publish() {
         );
       }
     }
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
-  }
+  });
 }
 
 try {
@@ -781,7 +782,7 @@ Options:
   --qualification PATH       Same-run qualification.json for publish
   -h, --help                 Show this help
 
-plan and select are read-only; select needs GitHub access to drafts. prepare builds or requalifies the selected tarball without publication credentials. qualify writes a run-bound receipt after package gates. publish runs only in GitHub Actions and creates npm/GitHub releases. Existing packages use OIDC only; an absent enabled @fitchmultz/REPO requires NPM_BOOTSTRAP_TOKEN for its first publication.
+plan and select are read-only; select needs GitHub access to drafts. prepare builds or requalifies the selected tarball without publication credentials. qualify writes a run-bound receipt after package gates. publish runs only in GitHub Actions and creates npm/GitHub releases. Existing packages use OIDC only; a new scoped channel needs npmBootstrap in fleet.json and NPM_BOOTSTRAP_TOKEN for its first publication.
 Exit codes: 0 = success, 1 = invalid input, failed gate, or release failure.`);
   } else {
     assert.equal(

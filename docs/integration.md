@@ -15,7 +15,7 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
    }
    ```
 
-2. Add `.github/workflows/pi-compatibility.yml` calling `@main` (the reusable workflow pins its own commit SHA per run via `job.workflow_sha`; third-party Actions stay SHA-pinned):
+2. Add `.github/workflows/pi-compatibility.yml`. Replace `FULL_AUTOMATION_SHA` with the reviewed 40-character commit SHA from `fitchmultz/.github` in every external workflow call. The reusable workflow checks out its own code at `job.workflow_sha`.
 
    ```yaml
    name: Pi compatibility
@@ -30,10 +30,24 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
 
    jobs:
      compatibility:
-       uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
+       uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@FULL_AUTOMATION_SHA
    ```
 
 3. Require the successful `compatibility` aggregate check in branch protection. See [qualification](qualification.md) for host lanes/budgets and [npm releases](npm-releases.md) for automatic publishing.
+
+## Engineering baseline
+
+Any repository can add this job independently of Pi qualification and publishing. Pin the workflow to a reviewed full SHA as above. It needs `contents: read` and exposes one job named `baseline`.
+
+```yaml
+jobs:
+  baseline:
+    uses: fitchmultz/.github/.github/workflows/baseline.yml@FULL_AUTOMATION_SHA
+```
+
+Public callers default to `ubuntu-latest`. Private callers default to the isolated Linux runner. To select that runner explicitly, set `with: { runs-on: '["self-hosted","Linux","home-linux-isolated"]' }`. The input also accepts a single Linux x64 runner label.
+
+Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow installs dependencies from each tracked `package-lock.json` outside `node_modules`, including nested packages. The gate follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options, runs type-aware Oxlint and Oxfmt, and checks shell scripts, composite action shell steps and workflows. Cargo workspaces need committed lockfiles for Clippy; Python sources get both Ruff checks. No `fleet.json` entry is required.
 
 ## Security updates
 

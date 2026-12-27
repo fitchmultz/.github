@@ -2,7 +2,7 @@ import { readRecord, records, string } from "../scripts/common.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -86,6 +86,14 @@ await test("only evidence for every required host, platform and Node major can c
   assert.equal(complete([pass, { ...pass, node: "v24.22.0" }]), false);
   assert.equal(complete([pass, { ...fork, platform: "darwin" }]), false);
   assert.equal(complete([pass, { ...fork, node: "v26.13.1" }]), false);
+  assert.equal(complete([pass, { ...fork, source: "c".repeat(40) }]), false);
+  assert.equal(
+    complete([
+      { ...pass, source: "" },
+      { ...fork, source: "" },
+    ]),
+    false,
+  );
   const [unknown] = failureReports([{ ...pass, repo: "retired" }], run, inventory);
   assert.ok(unknown);
   assert.equal(unknown.complete, false);
@@ -172,7 +180,14 @@ await test("the reporter retires removed entries only on the current default bra
     { number: 130, state: "open", body: "<!-- pi-compatibility:infrastructure -->" },
   ];
   try {
-    for (const { ref, defaultBranch, mayRetire } of [
+    for (const { ref, defaultBranch, mayRetire, conclusion = "failure" } of [
+      { ref: "refs/heads/main", defaultBranch: "main", mayRetire: false, conclusion: "success" },
+      {
+        ref: "refs/heads/main",
+        defaultBranch: "main",
+        mayRetire: false,
+        conclusion: "download-failed",
+      },
       { ref: "refs/heads/candidate", defaultBranch: "main", mayRetire: false },
       { ref: "refs/heads/main", defaultBranch: "main", mayRetire: true },
       { ref: "refs/heads/trunk", defaultBranch: "trunk", mayRetire: true },
@@ -180,6 +195,9 @@ await test("the reporter retires removed entries only on the current default bra
       { ref: "refs/heads/main", defaultBranch: "", mayRetire: false },
       { ref: "", defaultBranch: "main", mayRetire: false },
     ]) {
+      if (conclusion !== "success") {
+        writeFileSync(join(root, "qualification.json"), JSON.stringify(pass));
+      }
       const result = spawnSync(
         process.execPath,
         [
@@ -199,7 +217,7 @@ await test("the reporter retires removed entries only on the current default bra
           }
           return { ok: true, json: async () => response };
         };
-        process.argv = [process.execPath, ${JSON.stringify(script)}, ${JSON.stringify(root)}, "failure"];
+        process.argv = [process.execPath, ${JSON.stringify(script)}, ${JSON.stringify(root)}, "${conclusion}"];
         await import(pathToFileURL(${JSON.stringify(script)}));
         writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
       `,
@@ -216,7 +234,13 @@ await test("the reporter retires removed entries only on the current default bra
           },
         },
       );
-      assert.equal(result.status, 0, result.stderr);
+      if (conclusion !== "failure") {
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /no qualification evidence/i);
+        assert.doesNotMatch(result.stdout, /PASS/);
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+      }
       const calls = records(JSON.parse(readFileSync(callsFile, "utf8"))).map((call) => ({
         url: string(call.url),
         method: call.method,
@@ -228,7 +252,7 @@ await test("the reporter retires removed entries only on the current default bra
           assert.deepEqual(
             mutations,
             [],
-            `do not retire from ${ref === "" ? "an unknown ref" : ref} with default branch ${defaultBranch === "" ? "unknown" : defaultBranch}`,
+            `do not retire from ref "${ref}" with default branch "${defaultBranch}"`,
           );
           continue;
         }

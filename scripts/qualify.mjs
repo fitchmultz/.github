@@ -236,7 +236,7 @@ try {
       { env, timeout: 40_000 },
     );
     if (metadata === null) {
-      // First publication is a legal rollout state, not an incompatibility; there is no release to verify yet.
+      // Only a channel explicitly enrolled for its first publication can reach this branch.
       report.published = {
         name: entry.npmPackage,
         version: null,

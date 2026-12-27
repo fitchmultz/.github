@@ -1,0 +1,57 @@
+name: Engineering baseline
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Linux x64 runner label or JSON array of labels
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on || github.event.repository.private && fromJSON('["self-hosted","Linux","home-linux-isolated"]') || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: automation
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          check-latest: true
+          package-manager-cache: false
+      - name: Allow Oxlint's sparse virtual arenas in isolated VMs
+        if: runner.environment == 'self-hosted'
+        run: sudo sysctl -w vm.overcommit_memory=1
+      - run: bash automation/scripts/install-baseline-tools.sh
+      - name: Install the pinned quality tools
+        working-directory: automation
+        run: npm ci --ignore-scripts
+      - name: Install caller dependencies for type checking
+        working-directory: source
+        shell: bash
+        run: |
+          git ls-files -z -- ':(glob)**/package-lock.json' ':(exclude,glob)**/node_modules/**' |
+            while IFS= read -r -d '' lock; do
+              npm ci --prefix "$(dirname -- "$lock")" --ignore-scripts </dev/null
+            done
+      - name: Add Rust checks to the selected toolchain
+        if: hashFiles('source/**/Cargo.toml') != ''
+        working-directory: source
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup component add rustfmt clippy
+      - name: Check tracked sources
+        working-directory: source
+        run: node ../automation/scripts/check-baseline.mjs

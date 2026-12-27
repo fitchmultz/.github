@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import fleet from "../fleet.json" with { type: "json" };
 import childProcess, { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import {
+import fs, {
   appendFileSync,
   copyFileSync,
   existsSync,
@@ -755,10 +756,11 @@ await test("downloaded artifact checksum, commit and manifest mismatches fail be
   }
 });
 
-await test("active owned scoped channels can plan a first patch without inventing a previous latest", async (t) => {
+await test("published scoped channels reject a missing registry release", async (t) => {
   for (const [repo, version] of /** @type {const} */ ([
     ["pi-subagents", "0.44.4"],
     ["pi-mcp-adapter", "4.1.1"],
+    ["pi-apply-edits", "1.1.35"],
   ])) {
     const f = versionCommit(
       fixture(t, version, undefined, `fitchmultz/${repo}`, `@fitchmultz/${repo}`),
@@ -768,21 +770,30 @@ await test("active owned scoped channels can plan a first patch without inventin
       data: null,
       args: ["--source-ref", f.ref],
     });
-    assert.equal(result.failed, false, result.errors);
-    assert.deepEqual(result.outputs, {
-      release: "true",
-      source: f.ref,
-      version,
-      "release-source": f.trigger,
-      "official-version": "9.8.7",
-      "fork-ref": forkRef,
-    });
+    refused(result, /HTTP 404/);
     assert.equal(existsSync(join(f.source, "published")), false);
     assert.equal(exec("git", ["status", "--porcelain"], f.source), "");
   }
 });
 
+/** @param {import("node:test").TestContext} t */
+function bootstrapChannel(t) {
+  const channel = {
+    repo: "pi-unpublished",
+    kind: "extension",
+    npmPackage: "@fitchmultz/pi-unpublished",
+    npmRelease: "automatic",
+    npmBootstrap: true,
+    releaseQualification: true,
+  };
+  fleet.push(channel);
+  t.after(() => {
+    assert.equal(fleet.pop(), channel);
+  });
+}
+
 await test("first-publication absence never relaxes namespace, registry, merged-source or notes guards", async (t) => {
+  bootstrapChannel(t);
   t.mock.method(timers, "setTimeout", async () => undefined);
   for (const kind of /** @type {const} */ ([
     "unscoped",
@@ -797,9 +808,9 @@ await test("first-publication absence never relaxes namespace, registry, merged-
     429,
     503,
   ])) {
-    const repo = kind === "unscoped" ? repository : "fitchmultz/pi-mcp-adapter";
+    const repo = kind === "unscoped" ? repository : "fitchmultz/pi-unpublished";
     const scopedName =
-      kind === "namespace" ? "@someone-else/pi-mcp-adapter" : "@fitchmultz/pi-mcp-adapter";
+      kind === "namespace" ? "@someone-else/pi-unpublished" : "@fitchmultz/pi-unpublished";
     const packageName = kind === "unscoped" ? name : scopedName;
     let f = fixture(
       t,
@@ -813,7 +824,7 @@ await test("first-publication absence never relaxes namespace, registry, merged-
       if (kind === "private") {
         manifest.private = true;
       } else {
-        readRecord(manifest.repository).url = "git+https://github.com/other/pi-mcp-adapter.git";
+        readRecord(manifest.repository).url = "git+https://github.com/other/pi-unpublished.git";
       }
       writeJson(join(f.source, "package.json"), manifest);
       exec("git", ["add", "."], f.source);
@@ -848,10 +859,13 @@ await test("first-publication absence never relaxes namespace, registry, merged-
 
 /** @param {import("node:test").TestContext} t */
 function publicationFixture(t, existing = false) {
+  if (!existing) {
+    bootstrapChannel(t);
+  }
   const f = versionCommit(
     existing
       ? fixture(t)
-      : fixture(t, "4.1.1", undefined, "fitchmultz/pi-mcp-adapter", "@fitchmultz/pi-mcp-adapter"),
+      : fixture(t, "4.1.1", undefined, "fitchmultz/pi-unpublished", "@fitchmultz/pi-unpublished"),
   );
   const { directory, candidate, fork } = artifact(f);
 
@@ -922,6 +936,29 @@ function publicationFixture(t, existing = false) {
     metadata: packument,
   };
 }
+
+await test("release commands remove their temporary roots on isolated profile setup failure", async (t) => {
+  const f = publicationFixture(t, true);
+  const allocate = fs.mkdtempSync;
+  const mock = t.mock.method(fs, "mkdtempSync", () => {
+    const path = allocate(join(f.root, "isolated-"));
+    writeFileSync(join(path, "home"), "blocks profile creation");
+    return path;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  for (const command of ["select", "prepare", "publish"]) {
+    const result = await invoke(t, f, command, {
+      environment: f.environment,
+      args: [...f.args, "--output", join(f.root, "candidate"), "--qualification", f.qualification],
+    });
+    refused(result, /ENOTDIR/);
+    assert.equal(existsSync(string(mock.mock.calls.at(-1)?.result)), false, command);
+  }
+});
 
 await test("an unfinished published draft selects its original release bytes before qualification", async (t) => {
   for (const mode of ["matching", "changed-digest"]) {

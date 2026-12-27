@@ -168,6 +168,7 @@ await test("releaseFetch retries transient GET socket drops and 5xx gateway erro
 
   const exhaustedGateway = await releaseFetch("npm", `${base}/permanent-503`);
   assert.equal(exhaustedGateway.status, 503);
+  assert.equal(exhaustedGateway.bodyUsed, true);
 
   await assert.rejects(
     releaseFetch("Pi Durable", `${base}/socket-post`, { method: "POST", body: "{}" }),
@@ -180,6 +181,7 @@ await test("releaseFetch retries transient GET socket drops and 5xx gateway erro
     body: "{}",
   });
   assert.equal(postGateway.status, 502);
+  assert.equal(postGateway.bodyUsed, true);
   assert.equal(postStatusCalls, 1);
   assert.deepEqual(delays, [200, 600, 200, 600, 200, 600]);
 });

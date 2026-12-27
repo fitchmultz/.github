@@ -13,6 +13,9 @@
     "test:native": "node --test test/*.native.mjs",
     "check:renovate": "renovate-config-validator --strict --no-global pi-extensions.json renovate.json",
     "check:quality": "node scripts/check-quality.mjs",
+    "check": "node scripts/check-quality.mjs check",
+    "lint": "node scripts/check-quality.mjs lint",
+    "format:check": "node scripts/check-quality.mjs format:check",
     "qualify": "node scripts/qualify.mjs"
   },
   "devDependencies": {
@@ -23,7 +26,8 @@
     "oxlint": "1.98.0",
     "renovate": "45.40.4",
     "tsrs": "7.1.0-rc.5",
-    "typescript": "7.1.2"
+    "typescript": "7.1.2",
+    "yaml": "2.9.1"
   },
   "overrides": {
     "glob@>=9.0.0 <=14.0.5": "^14.0.6",
