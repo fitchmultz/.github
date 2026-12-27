@@ -49,6 +49,32 @@ await test("host resolution recovers from transient gateway failures through the
   assert.equal(delay.mock.callCount(), 4);
 });
 
+await test("host resolution recovers from a sustained 503 burst with exponential backoff", async (t) => {
+  const version = "9.8.7";
+  const official = officialHost(version);
+  const main = "https://api.github.com/repos/fitchmultz/pi/commits/main";
+  const forkRef = "b".repeat(40);
+  const sourceLockUrl = `https://raw.githubusercontent.com/earendil-works/pi/${"a".repeat(40)}/packages/coding-agent/install-lock/package-lock.json`;
+  let sourceAttempts = 0;
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
+    if (url === sourceLockUrl) {
+      sourceAttempts++;
+      if (sourceAttempts <= 4) {
+        return new Response(null, { status: 503 });
+      }
+    }
+    return url === main ? Response.json({ sha: forkRef }) : official(url);
+  });
+  assert.deepEqual(await resolveHostTargets(), { officialVersion: version, forkRef });
+  assert.equal(sourceAttempts, 5);
+  assert.deepEqual(delays, [500, 1000, 2000, 4000]);
+});
+
 await test("installer source lock reports the final HTTP error after bounded retries", async (t) => {
   const official = officialHost();
   for (const status of [503, 404]) {
@@ -65,7 +91,7 @@ await test("installer source lock reports the final HTTP error after bounded ret
       await assert.rejects(resolveHostTargets({ host: "official" }), {
         message: `Official installer input: ${sourceLock} (HTTP ${status})`,
       });
-      assert.equal(attempts, status === 503 ? 3 : 1);
+      assert.equal(attempts, status === 503 ? 5 : 1);
     });
   }
 });

@@ -370,7 +370,7 @@ await test("failed or invalid maintained-main resolution emits no qualification 
     assert.deepEqual(result.outputs, {});
     assert.deepEqual(
       result.requests,
-      options.mainStatus === 503 ? [mainUrl, mainUrl, mainUrl] : [mainUrl],
+      options.mainStatus === 503 ? [mainUrl, mainUrl, mainUrl, mainUrl, mainUrl] : [mainUrl],
     );
   }
 });

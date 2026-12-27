@@ -1639,9 +1639,9 @@ await test("post-publication verification fails closed on HTTP, identity, integr
           kind === "exact-expiry" ? /exact version HTTP 404/ : message,
         );
       } else if (kind === "metadata-503" || kind === "network") {
-        assert.equal(elapsed, 800, "only the two transport backoffs should run");
-        assert.equal(exactRequests, kind === "network" ? 3 : 1);
-        assert.equal(packageRequests, kind === "metadata-503" ? 4 : 1);
+        assert.equal(elapsed, 7500, "only the four transport backoffs should run");
+        assert.equal(exactRequests, kind === "network" ? 5 : 1);
+        assert.equal(packageRequests, kind === "metadata-503" ? 6 : 1);
       } else {
         assert.equal(elapsed, 0, "permanent failures must not be retried");
         assert.equal(exactRequests, 1);
