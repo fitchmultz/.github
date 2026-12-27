@@ -49,14 +49,14 @@ export function failureReports(qualifications, runUrl, inventory = fleet) {
     );
     const failures = results.filter((result) => result.result !== "passed");
     const entry = inventory.find((item) => item.repo === repo);
-    const staticComplete = results.every(
-      (lane) =>
-        lane.runtimeOnly !== true ||
-        results.some((result) => result.lane === "static" && result.source === lane.source),
-    );
+    const source = results[0]?.source;
     const complete =
       entry !== undefined &&
-      staticComplete &&
+      source !== undefined &&
+      /^[a-f0-9]{40}$/.test(source) &&
+      results.every((result) => result.source === source) &&
+      (!results.some((lane) => lane.runtimeOnly === true) ||
+        results.some((lane) => lane.lane === "static")) &&
       fleetLanes(entry).every(({ host, os, node }) =>
         results.some(
           (result) =>
@@ -156,6 +156,35 @@ function statusLabel(report) {
   }
   return report.complete ? "PASS" : "INCOMPLETE";
 }
+
+/** @param {string} directory @param {string} conclusion @param {string} runUrl */
+function canaryReports(directory, conclusion, runUrl) {
+  const artifacts =
+    conclusion === "download-failed" ? [] : globSync("**/qualification.json", { cwd: directory });
+  const qualifications = artifacts.map((file) =>
+    evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8"))),
+  );
+  /** @type {Report[]} */
+  const reports = failureReports(qualifications, runUrl);
+  const incomplete = fleet
+    .filter((entry) => !reports.some((report) => report.repo === entry.repo && report.complete))
+    .map((entry) => entry.repo);
+  const missing = qualifications.length === 0;
+  const invalid = missing || (conclusion === "success" && incomplete.length > 0);
+  const diagnostic = missing
+    ? "No qualification evidence was downloaded."
+    : `Incomplete or inconsistent source evidence: ${incomplete.join(", ")}.`;
+  // Resolver/build/runner failures can happen before any per-repository evidence exists.
+  reports.push({
+    key: "<!-- pi-compatibility:infrastructure -->",
+    failed: invalid || (conclusion !== "success" && !reports.some((report) => report.failed)),
+    complete: conclusion === "success" && !invalid,
+    title: "Pi compatibility: fleet qualification infrastructure",
+    body: `<!-- pi-compatibility:infrastructure -->\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}. ${invalid ? diagnostic : ""} A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
+  });
+  return { reports, error: invalid ? diagnostic : undefined };
+}
+
 async function main() {
   const [directory, conclusion] = process.argv.slice(2);
   assert.ok(
@@ -169,19 +198,11 @@ async function main() {
     "Canary reports belong in the automation repository",
   );
   const runUrl = `https://github.com/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)}`;
-  const qualifications = globSync("**/qualification.json", { cwd: directory }).map((file) =>
-    evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8"))),
-  );
-  /** @type {Report[]} */
-  const reports = failureReports(qualifications, runUrl);
-  // Resolver/build/runner failures can happen before any per-repository evidence exists.
-  reports.push({
-    key: "<!-- pi-compatibility:infrastructure -->",
-    failed: conclusion !== "success" && !reports.some((report) => report.failed),
-    complete: conclusion === "success",
-    title: "Pi compatibility: fleet qualification infrastructure",
-    body: `<!-- pi-compatibility:infrastructure -->\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}. A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
-  });
+  const { reports, error } = canaryReports(directory, conclusion, runUrl);
+  if (error !== undefined) {
+    console.error(error);
+    process.exitCode = 1;
+  }
   /** @param {string} path @param {string} [method] @param {object} [body] */
   async function github(path, method = "GET", body) {
     const response = await releaseFetch(
@@ -251,7 +272,8 @@ async function main() {
         }
       }
     }
-    for (const duplicate of duplicates) {
+    const superseded = report.complete ? duplicates : [];
+    for (const duplicate of superseded) {
       await github(`issues/${String(duplicate.number)}/comments`, "POST", {
         body: `Superseded by ${canonical ? `#${String(canonical.number)}` : "the repository's single compatibility issue"}, which now tracks ${report.repo ?? "this report"} across all hosts. Latest run: ${runUrl}`,
       });
@@ -261,11 +283,13 @@ async function main() {
       });
     }
     console.log(
-      `${statusLabel(report)} ${report.title}${canonical ? ` (#${String(canonical.number)})` : ""}${duplicates.length > 0 ? `; superseded ${duplicates.map((issue) => `#${String(issue.number)}`).join(", ")}` : ""}`,
+      `${statusLabel(report)} ${report.title}${canonical ? ` (#${String(canonical.number)})` : ""}${superseded.length > 0 ? `; superseded ${superseded.map((issue) => `#${String(issue.number)}`).join(", ")}` : ""}`,
     );
   }
   const canRetire =
-    present(defaultBranch) && process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
+    error === undefined &&
+    present(defaultBranch) &&
+    process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
   for (const { repo, issue } of canRetire ? retiredIssues(issues) : []) {
     await github(`issues/${String(issue.number)}/comments`, "POST", {
       body: `fitchmultz/${repo} is no longer in this canary revision's fleet.json. Closing this automation-owned tracking issue as not planned, not as a passing compatibility check. The last qualification evidence above is retained. Latest canary: ${runUrl}`,

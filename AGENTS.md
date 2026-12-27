@@ -17,6 +17,7 @@ Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm
 3. `pi-canary.yml` reuses compatibility checks and passes results to `scripts/report-canary.mjs`. See `test/reports.test.mjs`.
 4. `npm-release-bump.yml` → `scripts/npm-version.mjs` for version reconciliation and `scripts/npm-version-files.mjs` for the staged metadata, changelog and source comparisons. `npm-release-coverage.yml` → `scripts/release-coverage.mjs` matches green PR receipts to the version commit’s parent tree and pinned inputs (`test/release-coverage.test.mjs`). `npm-release.yml`, `npm-release-plan.yml`, `npm-release-prepare.yml` and `npm-release-qualified.yml` coordinate `scripts/npm-release.mjs`, `scripts/npm-release-evidence.mjs` and `.github/actions/npm-publish/action.yml`. See `test/npm-version*.test.mjs` and `test/npm-release.test.mjs`.
 5. `ci.yml` → `scripts/ci.mjs` determines which repositories to recheck for changes here. See `test/ci.test.mjs`.
+6. `baseline.yml` → `scripts/check-baseline.mjs` shares Git inventory and strict project checks with `scripts/check-quality.mjs`. It works independently of `fleet.json`. Pin external callers to one reviewed 40-character SHA. See `test/check-baseline.test.mjs`.
 
 ## Documentation map
 
@@ -34,5 +35,5 @@ Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm
 
 ## Verification
 
-- Run fast checks for the change locally: relevant `node --test` files, `npm run check:quality` for JS/TS, `shellcheck scripts/*.sh` for shell and `actionlint` for workflows. For docs only, run `npx --no-install oxfmt --check .` without live package or release runs.
+- Run fast checks for the change locally: relevant `node --test` files, `npm run check:quality` for JS/TS and `node scripts/check-baseline.mjs` for the tracked baseline including composite actions. For workflows use `actionlint -shellcheck "$(command -v shellcheck)" -ignore 'property "workflow_(sha|repository)" is not defined'`. For docs only, run `npx --no-install oxfmt --check .` without live package or release runs.
 - Inspect [Automation CI](.github/workflows/ci.yml) on the exact revision for the full suite, configuration checks, native CLI tests and selected fleet lanes. Verify the scope decision and any skips. Run checks locally when CI does not cover them or local hardware is required; see [local reproduction](docs/development.md#local-checks).

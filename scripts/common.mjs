@@ -21,6 +21,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
  * @property {string} [kind]
  * @property {string} [npmPackage]
  * @property {string} [npmRelease]
+ * @property {boolean} [npmBootstrap]
  * @property {string} [os]
  * @property {readonly string[]} [nodes]
  * @property {readonly string[]} [extraPlatforms]
@@ -101,15 +102,15 @@ export function entryFromManifest(repo, manifest) {
     ...(macOnly ? { os: "macos-latest" } : {}),
   };
 }
-// An enabled owned scoped channel has no registry entry until its first protected publication.
-// The owned scoped name also proves that npmPackage is a non-empty string.
+// Only explicitly bootstrapping channels may lack a registry release.
 /**
  * @param {FleetEntry | undefined} entry
  * @param {string} [name]
  * @returns {boolean}
  */
 export const awaitsFirstPublication = (entry, name = entry?.npmPackage) =>
-  entry?.npmPackage !== undefined &&
+  entry?.npmBootstrap === true &&
+  entry.npmPackage !== undefined &&
   name === entry.npmPackage &&
   name === `@fitchmultz/${entry.repo}` &&
   entry.npmRelease === "automatic";
@@ -384,9 +385,11 @@ export function isolatedEnvironment(directory) {
 /**
  * Includes tracked paths missing from disk so staging can remove their cloned copies.
  * @param {string} source
+ * @param {boolean} [trackedOnly]
  */
-export function worktreePaths(source) {
-  const paths = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+export function worktreePaths(source, trackedOnly = false) {
+  const others = trackedOnly ? [] : ["--others", "--exclude-standard"];
+  const paths = run("git", ["ls-files", "-z", "--cached", ...others], {
     cwd: source,
     quiet: true,
   });

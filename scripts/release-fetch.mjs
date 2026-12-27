@@ -30,8 +30,15 @@ async function retryAfter(delay, signal) {
 }
 
 /** @param {Response} response @param {number|undefined} delay @param {AbortSignal|null|undefined} signal */
-function shouldRetry(response, delay, signal) {
-  return TRANSIENT_STATUSES.has(response.status) && delay !== undefined && signal?.aborted !== true;
+async function retryResponse(response, delay, signal) {
+  // Callers use only the status on errors, including registry visibility polls.
+  if (response.ok) {
+    return false;
+  }
+  await response.body?.cancel().catch(() => {
+    /* Preserve the HTTP failure even if the stream already failed. */
+  });
+  return TRANSIENT_STATUSES.has(response.status) && retryAfter(delay, signal);
 }
 /** @param {string} service @param {string | URL} input @param {NonNullable<Parameters<typeof fetch>[1]>} [options] */
 export async function releaseFetch(service, input, options = {}) {
@@ -51,14 +58,7 @@ export async function releaseFetch(service, input, options = {}) {
         cause,
       });
     }
-    const delay = delays[attempt];
-    if (!shouldRetry(response, delay, options.signal)) {
-      return response;
-    }
-    await response.body?.cancel().catch(() => {
-      /* Disposal failure does not prevent a retry. */
-    });
-    if (!(await retryAfter(delay, options.signal))) {
+    if (!(await retryResponse(response, delays[attempt], options.signal))) {
       return response;
     }
   }

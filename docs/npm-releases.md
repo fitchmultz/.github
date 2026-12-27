@@ -4,6 +4,8 @@
 
 Publishes packages in [`fleet.json`](../fleet.json) with `npmRelease: "automatic"` to their declared `npmPackage`.
 
+Pin all external workflow calls to the same reviewed 40-character automation commit. A missing registry release is an error, including for scoped packages. Only a new, owned `@fitchmultz/REPO` may temporarily set `npmBootstrap: true` for its first protected publication. Remove it immediately after publication.
+
 ## Pipeline
 
 1. **Installable-diff gate (`npm-version.mjs reconcile`):** Scheduled and manual runs of `npm-version.yml` build and pack `main`, then compare packed files, executable bits and runtime manifest fields against the latest published npm tarball. Changes confined to `CHANGELOG.md`, `changelog.d/`, version metadata, non-install scripts, `devDependencies`, `overrides`, `packageManager` or `devEngines` wait for the next package-affecting change. Changes to built files, install hooks or runtime requirements such as `engines` still count.
@@ -22,7 +24,7 @@ Publishes packages in [`fleet.json`](../fleet.json) with `npmRelease: "automatic
 
 ## Reuse PR qualification
 
-Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main` alongside preparation with `actions: read`, `contents: read` and `pull-requests: read`. Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref` and `automation-ref` unchanged (automation defaults to the called workflow SHA). Pass the same pins to preparation, checks and publishing. All release stages after planning require the original `release-source`.
+Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml@FULL_AUTOMATION_SHA` alongside preparation with `actions: read`, `contents: read` and `pull-requests: read`. Replace `FULL_AUTOMATION_SHA` with the reviewed commit. Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref` and `automation-ref` unchanged (automation defaults to the called workflow SHA). Pass the same pins to preparation, checks and publishing. All release stages after planning require the original `release-source`.
 
 The default PR workflow is `.github/workflows/pi-compatibility.yml`. Its successful aggregate uploads `qualification-receipt.json` in `qualification-receipt` with `testedSha`, `testedTree`, `prHead`, `prBase`, `officialVersion`, `forkRef`, `automationRef`, `lanes` (objects with string `os`, `host`, `node`) and `extra` (default `{}`). Custom PR workflows can emit the same receipt, set `workflow-path` and `receipt-name`, provide a JSON array in `required-lanes` instead of the fleet matrix, and bind additional inputs such as an editor commit via `extra-json`.
 

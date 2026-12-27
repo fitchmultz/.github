@@ -39,16 +39,15 @@ jobs:
           node-version: '24'
           check-latest: true
           package-manager-cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        # Resolver/build failures can legitimately leave no qualification artifact.
-        continue-on-error: true
+      - id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: qualification-*
           path: evidence
       - name: Update one compatibility issue per repository and close it once required lanes pass
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-          QUALIFICATION: ${{ needs.qualify.result }}
-        run: |
-          mkdir -p evidence
-          node scripts/report-canary.mjs evidence "$QUALIFICATION"
+          # Never treat a partial download as passing evidence.
+          QUALIFICATION: ${{ steps.download.outcome == 'success' && needs.qualify.result || 'download-failed' }}
+        run: node scripts/report-canary.mjs evidence "$QUALIFICATION"

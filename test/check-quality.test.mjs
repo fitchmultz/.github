@@ -77,6 +77,8 @@ await test(
     const config = join(root, "tsconfig.json");
     const primary = readObject(config);
     delete readRecord(primary.compilerOptions).exactOptionalPropertyTypes;
+    delete readRecord(primary.compilerOptions).erasableSyntaxOnly;
+    readRecord(primary.compilerOptions).lib = ["ES2024"];
     writeProject(config, primary);
     const observer = join(root, "scripts/observer/tsconfig.json");
     const secondary = readObject(observer);
@@ -90,7 +92,10 @@ await test(
     const result = runQuality(originalCommon);
     assert.equal(result.status, 1, result.stdout);
     assert.doesNotMatch(result.stdout, /: exit [^0]/);
-    assert.match(result.stdout, /^\.\/tsconfig\.json: .*exactOptionalPropertyTypes/m);
+    assert.match(
+      result.stdout,
+      /^\.\/tsconfig\.json: .*exactOptionalPropertyTypes.*erasableSyntaxOnly.*ESNext\.Disposable/m,
+    );
     assert.match(
       result.stdout,
       /^scripts\/observer\/tsconfig\.json: .*strict.*noUncheckedIndexedAccess.*exactOptionalPropertyTypes/m,

@@ -93,12 +93,17 @@ const scoped = {
 };
 const unscoped = { repo: "pi-oracle", npmPackage: "pi-oracle", npmRelease: "automatic" };
 
-await test("only an enabled owned scoped channel may await its first publication", () => {
-  assert.equal(awaitsFirstPublication(scoped), true);
-  assert.equal(awaitsFirstPublication({ repo: scoped.repo, npmPackage: scoped.npmPackage }), false);
-  assert.equal(awaitsFirstPublication(unscoped), false);
-  assert.equal(awaitsFirstPublication({ ...scoped, npmPackage: "@someone/pi-mcp-adapter" }), false);
-  assert.equal(awaitsFirstPublication(scoped, "pi-mcp-adapter"), false);
+await test("only an explicitly bootstrapping owned channel may await its first publication", () => {
+  const pending = { ...scoped, npmBootstrap: true };
+  assert.equal(awaitsFirstPublication(scoped), false);
+  assert.equal(awaitsFirstPublication(pending), true);
+  assert.equal(awaitsFirstPublication({ ...pending, npmRelease: "off" }), false);
+  assert.equal(awaitsFirstPublication({ ...unscoped, npmBootstrap: true }), false);
+  assert.equal(
+    awaitsFirstPublication({ ...pending, npmPackage: "@someone/pi-mcp-adapter" }),
+    false,
+  );
+  assert.equal(awaitsFirstPublication(pending, "pi-mcp-adapter"), false);
   assert.equal(awaitsFirstPublication(undefined, "@fitchmultz/pi-mcp-adapter"), false);
 });
 
@@ -115,7 +120,13 @@ await test("published metadata normalizes npm records and permits only an owned 
   fake(
     `echo '{"error":{"code":"E404","summary":"Not Found"}}'; echo 'npm error code E404' >&2; exit 1`,
   );
-  assert.equal(publishedMetadata(scoped, [], { env }), null);
+  for (const repo of ["pi-subagents", "pi-mcp-adapter", "pi-apply-edits"]) {
+    assert.throws(
+      () => publishedMetadata({ ...scoped, repo, npmPackage: `@fitchmultz/${repo}` }, [], { env }),
+      /npm exited 1/,
+    );
+  }
+  assert.equal(publishedMetadata({ ...scoped, npmBootstrap: true }, [], { env }), null);
   assert.throws(() => publishedMetadata(unscoped, [], { env }), /npm exited 1/);
   fake(`echo 'npm error code ETIMEDOUT' >&2; exit 1`);
   assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);

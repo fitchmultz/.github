@@ -119,27 +119,12 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm rebuild re2
       - run: npm run check:renovate
-      - name: Check maintained shell scripts
-        run: |
-          # SC2337 requires ShellCheck 0.12 or newer.
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.xz" \
-            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
-          echo "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP" shellcheck-v0.12.0/shellcheck
-          "$RUNNER_TEMP/shellcheck-v0.12.0/shellcheck" scripts/*.sh
-      - name: Validate native workflow syntax
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -ignore 'property "workflow_(sha|repository)" is not defined'
-      - name: Check the strict compiler, semantic lint and format scope
-        if: ${{ !cancelled() }}
-        run: npm run check:quality
+      - run: bash scripts/install-baseline-tools.sh
+      - name: Check shell scripts, composite actions, workflows and strict JS and TS quality
+        run: node scripts/check-baseline.mjs
       - name: Test the quality policy and lint plugin
         if: ${{ !cancelled() }}
-        run: node --test test/check-quality.test.mjs
+        run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs
 
   fleet:
     needs: [scope, hosts]

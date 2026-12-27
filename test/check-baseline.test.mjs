@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { readRecord, records, string } from "../scripts/common.mjs";
+
+const script = fileURLToPath(new URL("../scripts/check-baseline.mjs", import.meta.url));
+const installed = existsSync(new URL("../node_modules/yaml", import.meta.url));
+const options = { skip: !installed && "Runs in configuration after npm ci" };
+const link = "https://fitchhub.com/standards/agent-baseline.md";
+
+/** @param {import('node:test').TestContext} t */
+function checkout(t) {
+  const cwd = mkdtempSync(join(tmpdir(), "baseline-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd });
+  /** @param {string} path @param {string} content */
+  function track(path, content) {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true });
+    writeFileSync(join(cwd, path), content);
+    execFileSync("git", ["add", "--force", "--", path], { cwd });
+  }
+  /** @param {number} expected @param {NodeJS.ProcessEnv} [env] */
+  function run(expected, env = {}) {
+    const result = spawnSync(process.execPath, [script], {
+      cwd,
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+    });
+    const log = result.stdout + result.stderr;
+    assert.equal(result.status, expected, log);
+    return log;
+  }
+  return { cwd, track, run };
+}
+
+await test(
+  "baseline requires the canonical link in a tracked root instruction file",
+  options,
+  (t) => {
+    const { cwd, track, run } = checkout(t);
+    writeFileSync(join(cwd, "AGENTS.md"), link);
+    track("nested/AGENTS.md", link);
+    track("AGENTS.override.md", `${link}.old`);
+    assert.match(run(1), /AGENTS/);
+    track("AGENTS.override.md", `[Baseline](${link})`);
+    writeFileSync(join(cwd, "scratch.ts"), "not checked");
+    run(0);
+  },
+);
+
+await test(
+  "baseline checks actual nested TS project roots, effective options, lint and format",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".oxlintrc.json", '{"rules":{"no-debugger":"error"}}');
+    track("pkg/.oxlintrc.json", '{"rules":{"no-debugger":"off"}}');
+    track("pkg/index.ts", "export const value = 1;\n");
+    assert.match(run(1), /tsconfig/);
+    track("pkg/tsconfig.json", '{"extends":"../base.json","files":["index.ts"]}');
+    const compilerOptions = {
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      exactOptionalPropertyTypes: true,
+      erasableSyntaxOnly: true,
+      lib: ["es2024", "ESNext.Disposable"],
+    };
+    track("base.json", JSON.stringify({ compilerOptions: { ...compilerOptions, strict: false } }));
+    assert.match(run(1), /must enable strict/);
+    track("base.json", JSON.stringify({ compilerOptions }));
+    run(0);
+    track("tsconfig.json", '{"files":[],"references":[{"path":"./pkg"},{"path":"./extra.json"}]}');
+    assert.match(run(1), /extra\.json/);
+    track(
+      "extra.json",
+      '{"extends":"./base.json","files":["pkg/index.ts"],"compilerOptions":{"strict":false}}',
+    );
+    assert.match(run(1), /extra\.json: must enable strict/);
+    track("extra.json", '{"extends":"./base.json","files":["pkg/index.ts"]}');
+    run(0);
+    track("pkg/index.ts", "debugger;\n");
+    assert.match(run(1), /no-debugger/);
+    track("pkg/index.ts", "export const value=1\n");
+    assert.match(run(1), /format: exit 1/);
+    track("pkg/omitted.ts", "export const value = 2;\n");
+    assert.match(run(1), /missing project roots: pkg\/omitted.ts/);
+  },
+);
+
+await test(
+  "baseline installs root and nested locks without scanning node_modules",
+  options,
+  async (t) => {
+    const { cwd, track } = checkout(t);
+    const { parse } = await import("yaml");
+    const workflow = readRecord(
+      parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
+    );
+    const steps = records(readRecord(readRecord(workflow.jobs).baseline).steps);
+    const command = string(
+      steps.find((step) => step.name === "Install caller dependencies for type checking")?.run,
+    );
+    track("dep/package.json", '{"name":"dep","version":"1.0.0"}');
+    for (const directory of [".", "nested project"]) {
+      const dependency = directory === "." ? "./dep" : "../dep";
+      track(
+        join(directory, "package.json"),
+        JSON.stringify({
+          name: "fixture",
+          version: "1.0.0",
+          dependencies: { dep: `file:${dependency}` },
+        }),
+      );
+      const project = join(cwd, directory);
+      execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--package-lock-only"], {
+        cwd: project,
+      });
+      execFileSync("git", ["add", "package-lock.json"], { cwd: project });
+    }
+    track("vendor/node_modules/example/package-lock.json", "not a project");
+    execFileSync("bash", ["-eo", "pipefail", "-c", command], {
+      cwd,
+      env: { ...process.env, npm_config_offline: "true" },
+    });
+    for (const directory of [".", "nested project"]) {
+      assert.ok(existsSync(join(cwd, directory, "node_modules/dep/package.json")), directory);
+    }
+  },
+);
+
+await test(
+  "baseline checks shell outside scripts, composite Bash and workflow steps with the selected tools",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track("tools/has spaces.sh", "#!/bin/sh\necho $1\n");
+    assert.match(run(1), /SC2086/);
+    track("tools/has spaces.sh", '#!/bin/sh\necho "$1"\n');
+    track("bin/check", "#!/usr/bin/env bash\necho $1\n");
+    assert.match(run(1), /SC2086/);
+    track("bin/check", '#!/usr/bin/env bash\necho "$1"\n');
+    const action = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n";
+    track(".github/actions/nested/action.yaml", `${action}        echo $1\n`);
+    assert.match(run(1), /SC2086/);
+    track(".github/actions/nested/action.yaml", `${action}        echo "$1"\n`);
+    const workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n";
+    track(".github/workflows/ci.yml", `${workflow}      - run: echo $1\n`);
+    assert.match(run(1), /SC2086/);
+    track(".github/workflows/ci.yml", `${workflow}      - run: echo "$1"\n`);
+    run(0);
+    assert.match(run(1, { SHELLCHECK: "/missing/shellcheck" }), /ENOENT/);
+    assert.match(run(1, { ACTIONLINT: "/missing/actionlint" }), /ENOENT/);
+  },
+);
+
+await test(
+  "baseline checks nested Cargo workspaces once and runs both Ruff checks",
+  options,
+  (t) => {
+    const { cwd, track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track("native/Cargo.toml", '[workspace]\nmembers = ["lib"]\nresolver = "2"\n');
+    track(
+      "native/lib/Cargo.toml",
+      '[package]\nname = "example"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    track("native/lib/src/lib.rs", "pub fn example() { let unused = 1; }\n");
+    execFileSync("cargo", ["generate-lockfile", "--offline"], { cwd: join(cwd, "native") });
+    execFileSync("git", ["add", "native/Cargo.lock"], { cwd });
+    assert.match(run(1), /cargo fmt/);
+    track("native/lib/src/lib.rs", "pub fn example() {\n    let unused = 1;\n}\n");
+    assert.match(run(1), /unused variable/);
+    track("native/lib/src/lib.rs", "pub fn example() {}\n");
+    track("tools/example.py", "import sys\n");
+    assert.match(run(1), /F401/);
+    track("tools/example.py", "value=1\n");
+    assert.match(run(1), /would be reformatted/i);
+    track("tools/example.py", "value = 1\n");
+    assert.equal(run(0).match(/\$ cargo clippy /g)?.length, 1);
+  },
+);

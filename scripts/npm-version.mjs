@@ -217,6 +217,9 @@ async function fastForwardMain(sha, token = process.env.RELEASE_GH_TOKEN) {
     },
     body: JSON.stringify({ sha, force: false }),
   });
+  if (response.ok) {
+    await response.body?.cancel();
+  }
   if (response.status === 422) {
     return false;
   }
@@ -352,20 +355,21 @@ async function publishSignedCommit(source, main, message, deletedPaths, localTre
 /** @typedef {{source:string,entry:Channel,repository:string,appSlug:string,recovery:Recovery|undefined}} VersionRequest */
 /** @param {VersionRequest} options */
 async function reconcile({ source, entry, repository, appSlug, recovery }) {
-  const root = mkdtempSync(join(tmpdir(), "npm-version-git-"));
-  /** @type {NodeJS.ProcessEnv} */
-  const appEnv = {
-    ...process.env,
-    GH_TOKEN: process.env.RELEASE_GH_TOKEN,
-    HOME: root,
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_TERMINAL_PROMPT: "0",
-  };
-  /** @param {string[]} args */
-  const scopedGit = (args) => git(source, args, { env: appEnv });
-  /** @param {string} sha */
-  const inspectCommit = (sha) => request(`commits/${sha}`, { token: process.env.GH_TOKEN });
+  let root;
   try {
+    root = mkdtempSync(join(tmpdir(), "npm-version-git-"));
+    /** @type {NodeJS.ProcessEnv} */
+    const appEnv = {
+      ...process.env,
+      GH_TOKEN: process.env.RELEASE_GH_TOKEN,
+      HOME: root,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    /** @param {string[]} args */
+    const scopedGit = (args) => git(source, args, { env: appEnv });
+    /** @param {string} sha */
+    const inspectCommit = (sha) => request(`commits/${sha}`, { token: process.env.GH_TOKEN });
     scopedGit(["config", "user.name", `${appSlug}[bot]`]);
     scopedGit(["config", "user.email", `${appSlug}[bot]@users.noreply.github.com`]);
 
@@ -630,7 +634,9 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
       }
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    if (root !== undefined) {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 
