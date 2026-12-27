@@ -127,9 +127,14 @@ function retryAfterDelay(header) {
 const exponentialDelay = (attempt) =>
   Math.min(RETRY_BASE_DELAY_MS * 2 ** attempt, RETRY_MAX_DELAY_MS);
 
-/** @param {Response} response @param {number} attempt */
-function responseDelay(response, attempt) {
-  if (!TRANSIENT_STATUSES.has(response.status)) {
+/**
+ * @param {ReleaseRequest} request
+ * @param {Response} response
+ * @param {number} attempt
+ * @returns {number|undefined}
+ */
+function responseDelay(request, response, attempt) {
+  if (!hasRetry(request, attempt) || !TRANSIENT_STATUSES.has(response.status)) {
     return;
   }
   if (RETRY_AFTER_STATUSES.has(response.status)) {
@@ -203,19 +208,6 @@ async function fetchAttempt(request, input, options, attempt) {
   }
 }
 
-/**
- * @param {ReleaseRequest} request
- * @param {Response} response
- * @param {number} attempt
- * @returns {number|undefined}
- */
-function responseRetryDelay(request, response, attempt) {
-  if (!hasRetry(request, attempt)) {
-    return;
-  }
-  return responseDelay(response, attempt);
-}
-
 /** @param {Response} response */
 async function discardResponse(response) {
   // Callers use only the status on errors, including registry visibility polls.
@@ -242,7 +234,7 @@ export async function releaseFetch(service, input, options = {}) {
     if (response.ok) {
       return response;
     }
-    const delay = responseRetryDelay(request, response, attempt);
+    const delay = responseDelay(request, response, attempt);
     await discardResponse(response);
     if (delay === undefined) {
       return response;
