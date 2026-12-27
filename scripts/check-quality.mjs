@@ -32,6 +32,7 @@ const strictFamily = [
   "strictNullChecks",
   "strictFunctionTypes",
   "strictBindCallApply",
+  "strictBuiltinIteratorReturn",
   "strictPropertyInitialization",
   "noImplicitThis",
   "useUnknownInCatchVariables",

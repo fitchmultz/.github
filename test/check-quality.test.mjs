@@ -108,14 +108,18 @@ await test(
     const options = readRecord(project.compilerOptions);
     options.strictFunctionTypes = false;
     options.strictBindCallApply = false;
+    options.strictBuiltinIteratorReturn = false;
     writeProject(config, project);
     const result = runQuality(originalCommon);
     assert.equal(result.status, 1, result.stdout);
     assert.doesNotMatch(result.stdout, /: exit [^0]/);
-    assert.match(result.stdout, /^\.\/tsconfig\.json: .*strictFunctionTypes.*strictBindCallApply/m);
     assert.match(
       result.stdout,
-      /^scripts\/observer\/tsconfig\.json: .*strictFunctionTypes.*strictBindCallApply/m,
+      /^\.\/tsconfig\.json: .*strictFunctionTypes.*strictBindCallApply.*strictBuiltinIteratorReturn/m,
+    );
+    assert.match(
+      result.stdout,
+      /^scripts\/observer\/tsconfig\.json: .*strictFunctionTypes.*strictBindCallApply.*strictBuiltinIteratorReturn/m,
     );
   },
 );
