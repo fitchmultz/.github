@@ -31,6 +31,9 @@ const ASCTIME_DATE = new RegExp(
   `^${WEEKDAY} ${MONTH} (0[1-9]|[12]\\d|3[01]| \\d) ${TIME} (\\d{4})$`,
 );
 
+/** @typedef {{ year: number, month: number, day: number, hour: number, minute: number, second: number }} DateParts */
+/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined }} ReleaseRequest */
+
 /** @param {string} service @param {string|URL} input */
 function requestUrl(service, input) {
   // Native fetch echoes invalid or credential-bearing URLs in its errors.
@@ -44,104 +47,80 @@ function requestUrl(service, input) {
 }
 
 /**
- * @param {number} year
- * @param {number} month
- * @param {number} day
- * @param {number} hour
- * @param {number} minute
- * @param {number} second
+ * @param {DateParts} parts
  * @returns {number|undefined}
  */
-function utcDateTimestamp(year, month, day, hour, minute, second) {
-  if (
-    month < 0 ||
-    day < 1 ||
-    day > 31 ||
-    hour < 0 ||
-    hour > 23 ||
-    minute < 0 ||
-    minute > 59 ||
-    second < 0 ||
-    second > 59
-  ) {
-    return undefined;
-  }
+function utcDateTimestamp({ year, month, day, hour, minute, second }) {
   const timestamp = Date.UTC(year, month, day, hour, minute, second);
-  if (Number.isNaN(timestamp)) {
-    return undefined;
-  }
   const date = new Date(timestamp);
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month ||
-    date.getUTCDate() !== day ||
-    date.getUTCHours() !== hour ||
-    date.getUTCMinutes() !== minute ||
-    date.getUTCSeconds() !== second
-  ) {
-    return undefined;
-  }
-  return timestamp;
+  const matches =
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hour &&
+    date.getUTCMinutes() === minute &&
+    date.getUTCSeconds() === second;
+  return matches ? timestamp : undefined;
 }
 
 /** @param {string} value @returns {number|undefined} */
 function parseHttpDate(value) {
   const imf = IMF_FIXDATE.exec(value);
   if (imf !== null) {
-    return utcDateTimestamp(
-      Number(imf[3]),
-      MONTH_NAMES.indexOf(String(imf[2])),
-      Number(String(imf[1]).trim()),
-      Number(imf[4]),
-      Number(imf[5]),
-      Number(imf[6]),
-    );
+    return utcDateTimestamp({
+      year: Number(imf[3]),
+      month: MONTH_NAMES.indexOf(String(imf[2])),
+      day: Number(String(imf[1]).trim()),
+      hour: Number(imf[4]),
+      minute: Number(imf[5]),
+      second: Number(imf[6]),
+    });
   }
   const rfc850 = RFC850_DATE.exec(value);
   if (rfc850 !== null) {
     const shortYear = Number(rfc850[3]);
     const year = (shortYear < 50 ? 2000 : 1900) + shortYear;
-    return utcDateTimestamp(
+    return utcDateTimestamp({
       year,
-      MONTH_NAMES.indexOf(String(rfc850[2])),
-      Number(String(rfc850[1]).trim()),
-      Number(rfc850[4]),
-      Number(rfc850[5]),
-      Number(rfc850[6]),
-    );
+      month: MONTH_NAMES.indexOf(String(rfc850[2])),
+      day: Number(String(rfc850[1]).trim()),
+      hour: Number(rfc850[4]),
+      minute: Number(rfc850[5]),
+      second: Number(rfc850[6]),
+    });
   }
   const asctime = ASCTIME_DATE.exec(value);
   if (asctime !== null) {
-    return utcDateTimestamp(
-      Number(asctime[6]),
-      MONTH_NAMES.indexOf(String(asctime[1])),
-      Number(String(asctime[2]).trim()),
-      Number(asctime[3]),
-      Number(asctime[4]),
-      Number(asctime[5]),
-    );
+    return utcDateTimestamp({
+      year: Number(asctime[6]),
+      month: MONTH_NAMES.indexOf(String(asctime[1])),
+      day: Number(String(asctime[2]).trim()),
+      hour: Number(asctime[3]),
+      minute: Number(asctime[4]),
+      second: Number(asctime[5]),
+    });
   }
-  return undefined;
+  return;
 }
 
 /**
- * Parses an HTTP Retry-After seconds value or HTTP-date into a bounded millisecond delay.
+ * Parses a valid HTTP Retry-After seconds value or HTTP-date into its millisecond delay.
  * @param {string|null} header
  * @returns {number|undefined}
  */
 function retryAfterDelay(header) {
   if (header === null) {
-    return undefined;
+    return;
   }
   const value = header.trim();
   if (/^\d+(?:\.\d+)?$/.test(value)) {
-    return Math.min(Number(value) * 1000, RETRY_MAX_DELAY_MS);
+    return Number(value) * 1000;
   }
   const timestamp = parseHttpDate(value);
   if (timestamp === undefined) {
-    return undefined;
+    return;
   }
-  return Math.min(Math.max(timestamp - Date.now(), 0), RETRY_MAX_DELAY_MS);
+  return Math.max(timestamp - Date.now(), 0);
 }
 
 /** @param {number} attempt */
@@ -151,12 +130,13 @@ const exponentialDelay = (attempt) =>
 /** @param {Response} response @param {number} attempt */
 function responseDelay(response, attempt) {
   if (!TRANSIENT_STATUSES.has(response.status)) {
-    return undefined;
+    return;
   }
   if (RETRY_AFTER_STATUSES.has(response.status)) {
     const delay = retryAfterDelay(response.headers.get("retry-after"));
     if (delay !== undefined) {
-      return delay;
+      // Waiting longer than the retry budget would fire requests into an active limit.
+      return delay <= RETRY_MAX_DELAY_MS ? delay : undefined;
     }
   }
   return exponentialDelay(attempt);
@@ -183,38 +163,96 @@ function transportError(service, method, url, cause) {
   });
 }
 
+/**
+ * @param {ReleaseRequest} request
+ * @param {unknown} cause
+ */
+function transportFailure(request, cause) {
+  /** @type {unknown} */
+  const reason = request.signal?.aborted === true ? request.signal.reason : cause;
+  return transportError(request.service, request.method, request.url, reason);
+}
+
+/** @param {ReleaseRequest} request @param {number} attempt */
+const hasRetry = (request, attempt) => request.retryable && attempt < MAX_RETRIES;
+
+/**
+ * @param {ReleaseRequest} request
+ * @param {number} attempt
+ * @returns {Promise<boolean>}
+ */
+async function retryTransportFailure(request, attempt) {
+  return hasRetry(request, attempt) && (await wait(exponentialDelay(attempt), request.signal));
+}
+
+/**
+ * @param {ReleaseRequest} request
+ * @param {string | URL} input
+ * @param {NonNullable<Parameters<typeof fetch>[1]>} options
+ * @param {number} attempt
+ * @returns {Promise<Response|undefined>}
+ */
+async function fetchAttempt(request, input, options, attempt) {
+  try {
+    return await fetch(input, options);
+  } catch (cause) {
+    if (await retryTransportFailure(request, attempt)) {
+      return;
+    }
+    throw transportFailure(request, cause);
+  }
+}
+
+/**
+ * @param {ReleaseRequest} request
+ * @param {Response} response
+ * @param {number} attempt
+ * @returns {number|undefined}
+ */
+function responseRetryDelay(request, response, attempt) {
+  if (!hasRetry(request, attempt)) {
+    return;
+  }
+  return responseDelay(response, attempt);
+}
+
+/** @param {Response} response */
+async function discardResponse(response) {
+  // Callers use only the status on errors, including registry visibility polls.
+  await response.body?.cancel().catch(() => {
+    /* Preserve the HTTP failure even if the stream already failed. */
+  });
+}
+
 /** @param {string} service @param {string | URL} input @param {NonNullable<Parameters<typeof fetch>[1]>} [options] */
 export async function releaseFetch(service, input, options = {}) {
   const method = options.method ?? "GET";
-  const url = requestUrl(service, input);
-  const retryable = ["GET", "HEAD"].includes(method.toUpperCase());
-  const signal = options.signal;
+  const request = {
+    service,
+    method,
+    url: requestUrl(service, input),
+    retryable: ["GET", "HEAD"].includes(method.toUpperCase()),
+    signal: options.signal,
+  };
   for (let attempt = 0; ; attempt++) {
-    let response;
-    try {
-      response = await fetch(input, options);
-    } catch (cause) {
-      if (retryable && attempt < MAX_RETRIES && (await wait(exponentialDelay(attempt), signal))) {
-        continue;
-      }
-      throw transportError(service, method, url, signal?.aborted === true ? signal.reason : cause);
+    const response = await fetchAttempt(request, input, options, attempt);
+    if (response === undefined) {
+      continue;
     }
     if (response.ok) {
       return response;
     }
-    const delay = retryable && attempt < MAX_RETRIES ? responseDelay(response, attempt) : undefined;
-    // Callers use only the status on errors, including registry visibility polls.
-    await response.body?.cancel().catch(() => {
-      /* Preserve the HTTP failure even if the stream already failed. */
-    });
+    const delay = responseRetryDelay(request, response, attempt);
+    await discardResponse(response);
     if (delay === undefined) {
       return response;
     }
-    if (!(await wait(delay, signal))) {
-      if (signal?.aborted === true) {
-        throw transportError(service, method, url, signal.reason);
-      }
-      return response;
+    if (await wait(delay, request.signal)) {
+      continue;
     }
+    if (request.signal?.aborted === true) {
+      throw transportFailure(request, request.signal.reason);
+    }
+    return response;
   }
 }

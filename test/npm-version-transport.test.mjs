@@ -194,6 +194,7 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
   t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
     delays.push(delay);
   });
+  /** @type {Map<string, { status: number, header?: string }>} */
   const retryFailures = new Map([
     ["/429-seconds", { status: 429, header: "2" }],
     ["/503-date", { status: 503, header: new Date(now + 3_000).toUTCString() }],
@@ -204,6 +205,10 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     ["/503-feb-29", { status: 503, header: "Sat, 29 Feb 2025 00:00:02 GMT" }],
     ["/503-feb-31", { status: 503, header: "Sat, 31 Feb 2026 00:00:00 GMT" }],
     ["/503-seconds", { status: 503, header: "1.5" }],
+    ["/503-exact-budget", { status: 503, header: "8" }],
+    ["/503-date-exact-budget", { status: 503, header: new Date(now + 8_000).toUTCString() }],
+    ["/503-missing", { status: 503 }],
+    ["/429-missing", { status: 429 }],
     ["/503-invalid", { status: 503, header: "not-a-date" }],
     ["/503-negative", { status: 503, header: "-5" }],
     ["/503-negative-one", { status: 503, header: "-1" }],
@@ -211,23 +216,37 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     ["/503-plus", { status: 503, header: "+5" }],
     ["/503-dotted", { status: 503, header: "1.2.3" }],
   ]);
+  /** @type {Map<string, { status: number, header: string }>} */
+  const stopFailures = new Map([
+    ["/503-huge", { status: 503, header: "999" }],
+    ["/429-retry-after-60", { status: 429, header: "60" }],
+    ["/503-retry-after-60", { status: 503, header: "60" }],
+    ["/429-huge-date", { status: 429, header: new Date(now + 60_000).toUTCString() }],
+    ["/503-huge-date", { status: 503, header: new Date(now + 999_000).toUTCString() }],
+  ]);
   /** @type {Map<string, number>} */
   const calls = new Map();
   const server = createServer((incoming, outgoing) => {
     const path = incoming.url ?? "";
     const count = (calls.get(path) ?? 0) + 1;
     calls.set(path, count);
-    if (path === "/503-huge") {
-      outgoing.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "999" });
+    const stopFailure = stopFailures.get(path);
+    if (stopFailure !== undefined) {
+      outgoing.writeHead(stopFailure.status, {
+        "Content-Type": "text/plain",
+        "Retry-After": stopFailure.header,
+      });
       outgoing.end("retry");
       return;
     }
     const failure = retryFailures.get(path);
     if (failure !== undefined && count === 1) {
-      outgoing.writeHead(failure.status, {
-        "Content-Type": "text/plain",
-        "Retry-After": failure.header,
-      });
+      /** @type {Record<string, string>} */
+      const headers = { "Content-Type": "text/plain" };
+      if (failure.header !== undefined) {
+        headers["Retry-After"] = failure.header;
+      }
+      outgoing.writeHead(failure.status, headers);
       outgoing.end("retry");
       return;
     }
@@ -251,6 +270,10 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     ["/503-feb-29", 500],
     ["/503-feb-31", 500],
     ["/503-seconds", 1500],
+    ["/503-exact-budget", 8000],
+    ["/503-date-exact-budget", 8000],
+    ["/503-missing", 500],
+    ["/429-missing", 500],
     ["/503-invalid", 500],
     ["/503-negative", 500],
     ["/503-negative-one", 500],
@@ -265,11 +288,19 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     assert.deepEqual(delays, [expectedDelay], path);
   }
 
-  delays.length = 0;
-  const bounded = await releaseFetch("GitHub", `${base}/503-huge`);
-  assert.equal(bounded.status, 503);
-  assert.equal(calls.get("/503-huge"), 5);
-  assert.deepEqual(delays, [8000, 8000, 8000, 8000]);
+  for (const [path, expectedStatus] of /** @type {const} */ ([
+    ["/503-huge", 503],
+    ["/429-retry-after-60", 429],
+    ["/503-retry-after-60", 503],
+    ["/429-huge-date", 429],
+    ["/503-huge-date", 503],
+  ])) {
+    delays.length = 0;
+    const response = await releaseFetch("GitHub", `${base}${path}`);
+    assert.equal(response.status, expectedStatus, path);
+    assert.equal(calls.get(path), 1, path);
+    assert.deepEqual(delays, [], path);
+  }
 });
 
 await test("releaseFetch rejects with the caller timeout reason when aborted during backoff", async (t) => {
