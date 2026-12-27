@@ -20,6 +20,7 @@ import {
   readRecord,
   spawnCapture,
   string,
+  writeAll,
   worktreePaths,
 } from "./common.mjs";
 
@@ -104,13 +105,13 @@ async function check(output, label, script, args, { quiet = false, cwd = root } 
     },
   });
   if (result.stderr !== "") {
-    output.error(result.stderr);
+    await output.error(result.stderr);
   }
   if (!quiet) {
-    output.write(result.stdout);
+    await output.write(result.stdout);
   }
   const exit = result.error === undefined ? String(result.status) : result.error.message;
-  output.log(`${label}: exit ${exit}${result.signal === null ? "" : ` (${result.signal})`}`);
+  await output.log(`${label}: exit ${exit}${result.signal === null ? "" : ` (${result.signal})`}`);
   return { passed: result.status === 0, stdout: result.stdout };
 }
 
@@ -266,7 +267,7 @@ async function buildGraph(files, projects, output) {
     { quiet: true, cwd: directory.path },
   );
   if (!build.passed) {
-    output.errorLine(build.stdout);
+    await output.errorLine(build.stdout);
   }
   return {
     passed: build.passed,
@@ -280,7 +281,7 @@ async function effectiveProject(project, output) {
     quiet: true,
   });
   if (!shown.passed) {
-    output.errorLine(`${project} ${shown.stdout}`);
+    await output.errorLine(`${project} ${shown.stdout}`);
   }
   const effective = shown.passed ? readRecord(JSON.parse(shown.stdout), configMessage) : {};
   const roots = new Set(
@@ -309,16 +310,16 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
     return passed;
   }
   const compiler = graph ?? (await checkProgram(project, expected, output));
-  output.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
+  await output.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
   const missingEntrypoints = expected.filter((file) => !compiler.program.has(file));
   for (const file of missingEntrypoints) {
-    output.log(`scope: ${file} is outside the compiler program`);
+    await output.log(`scope: ${file} is outside the compiler program`);
   }
 
   // Imported helpers can also belong to another project. Check roots against each owner.
   const unrooted = expected.filter((file) => !roots.has(file));
   if (unrooted.length > 0) {
-    output.log(`${project} is missing project roots: ${unrooted.join(" ")}`);
+    await output.log(`${project} is missing project roots: ${unrooted.join(" ")}`);
   }
   const disabled = [
     ...[
@@ -334,7 +335,7 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
     ...strictFamily.filter((option) => options[option] === false),
   ];
   if (disabled.length > 0) {
-    output.log(`${project}: must enable ${disabled.join(", ")}`);
+    await output.log(`${project}: must enable ${disabled.join(", ")}`);
   }
   // A file can be present in the program without being checked.
   const unchecked = expected.filter(
@@ -344,7 +345,7 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
       (/\.d\.[cm]?ts$/.test(file) && options.skipLibCheck === true),
   );
   if (unchecked.length > 0) {
-    output.log(`${project} skips type checking: ${unchecked.join(" ")}`);
+    await output.log(`${project} skips type checking: ${unchecked.join(" ")}`);
   }
 
   return [
@@ -393,7 +394,7 @@ async function typecheckSolution({ files, configs, sources }, output) {
   }
   const missing = sources.filter((file) => !projects.some(({ roots }) => roots.has(file)));
   if (missing.length > 0) {
-    output.errorLine(`tsconfig: missing project roots: ${missing.join(" ")}`);
+    await output.errorLine(`tsconfig: missing project roots: ${missing.join(" ")}`);
   }
   const graph = new Set(
     projects.flatMap(({ project, references }) =>
@@ -439,7 +440,7 @@ async function lintSources(sources, output) {
   const linted = new Set(lintFiles.stdout.trimEnd().split(/\r?\n/));
   const unlinted = sources.filter((file) => !linted.has(file));
   for (const file of unlinted) {
-    output.log(`scope: ${file} is outside the lint selection`);
+    await output.log(`scope: ${file} is outside the lint selection`);
   }
   const results = await concurrently(output, [
     async (report) => (await check(report, "lint", oxlint, lintArgs)).passed,
@@ -495,6 +496,14 @@ export async function checkQuality(scope, task = "all", reporter = consoleReport
   return results.every((passed) => passed);
 }
 
-if (import.meta.main && !(await checkQuality(inventory(false), process.argv[2]))) {
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    if (!(await checkQuality(inventory(false), process.argv[2]))) {
+      process.exitCode = 1;
+    }
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    await writeAll(process.stderr, `${failure.stack ?? failure.message}\n`);
+    process.exitCode = 1;
+  }
 }

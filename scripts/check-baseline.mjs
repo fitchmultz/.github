@@ -10,6 +10,7 @@ import {
   records,
   spawnCapture,
   string,
+  writeAll,
 } from "./common.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
@@ -26,11 +27,11 @@ const ruff = process.env.RUFF ?? "ruff";
  * @returns {Promise<string>}
  */
 async function run(report, command, args, { quiet = false, timeout = 600_000, ...options } = {}) {
-  report.log(`$ ${command} ${args.join(" ")}`);
+  await report.log(`$ ${command} ${args.join(" ")}`);
   const result = await spawnCapture(command, args, { timeout, ...options });
   if (!quiet || result.status !== 0) {
-    report.write(result.stdout);
-    report.error(result.stderr);
+    await report.write(result.stdout);
+    await report.error(result.stderr);
   }
   if (result.error !== undefined) {
     throw result.error;
@@ -54,7 +55,7 @@ async function checkComposite(file, report) {
     }
     const shell = string(step.shell, `${file}: missing step shell`).split(/\s+/)[0];
     if (shell === "bash" || shell === "sh") {
-      report.log(`${file}: step ${index + 1}`);
+      await report.log(`${file}: step ${index + 1}`);
       // GitHub substitutes expressions before passing the script to the selected shell.
       const input = string(step.run).replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
       await run(report, shellcheck, ["-s", shell, "-"], { input });
@@ -177,5 +178,6 @@ if (!quality.passed) {
   process.exitCode = 1;
 }
 if (failure !== undefined) {
-  throw failure;
+  await writeAll(process.stderr, `${failure.stack ?? failure.message}\n`);
+  process.exitCode = 1;
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,7 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { readRecord, records, string } from "../scripts/common.mjs";
+import { readRecord, records, spawnCapture, string } from "../scripts/common.mjs";
 
 const script = fileURLToPath(new URL("../scripts/check-baseline.mjs", import.meta.url));
 const installed = existsSync(new URL("../node_modules/yaml", import.meta.url));
@@ -303,5 +304,38 @@ await test(
     assert.match(run(1), /would be reformatted/i);
     track("tools/example.py", "value = 1\n");
     assert.equal(run(0).match(/\$ cargo clippy /g)?.length, 1);
+  },
+);
+
+await test(
+  "baseline drains piped output over a pipe buffer before exiting on a failed check",
+  options,
+  async (t) => {
+    const { cwd, track } = checkout(t);
+    track("AGENTS.md", link);
+    track("tools/example.py", "value = 1\n");
+    const bin = join(cwd, "bin");
+    mkdirSync(bin, { recursive: true });
+    const fakeRuff = join(bin, "ruff");
+    writeFileSync(
+      fakeRuff,
+      `#!/usr/bin/env node
+if (process.argv[2] !== "check") {
+  process.exit(0);
+}
+process.stdout.write("o".repeat(300000) + "\\nRUFF-STDOUT-TAIL\\n");
+process.stderr.write("e".repeat(300000) + "\\nRUFF-STDERR-TAIL\\n");
+process.exitCode = 1;
+`,
+    );
+    chmodSync(fakeRuff, 0o755);
+    const result = await spawnCapture(process.execPath, [script], {
+      cwd,
+      env: { ...process.env, RUFF: fakeRuff },
+    });
+    assert.equal(result.status, 1);
+    assert.ok(result.stdout.includes(`${"o".repeat(300000)}\nRUFF-STDOUT-TAIL\n`));
+    assert.ok(result.stderr.includes(`${"e".repeat(300000)}\nRUFF-STDERR-TAIL\n`));
+    assert.ok(result.stderr.indexOf("RUFF-STDERR-TAIL") < result.stderr.indexOf("ruff exited 1"));
   },
 );

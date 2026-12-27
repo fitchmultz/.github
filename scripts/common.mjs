@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -237,31 +237,89 @@ export function run(command, args, { quiet = false, ...options } = {}) {
 
 /**
  * @typedef {object} Reporter
- * @property {(text: string) => void} write Write raw text to stdout.
- * @property {(line: string) => void} log Write one line to stdout.
- * @property {(text: string) => void} error Write raw text to stderr.
- * @property {(line: string) => void} errorLine Write one line to stderr.
+ * @property {(text: string) => Promise<void>} write Write raw text to stdout.
+ * @property {(line: string) => Promise<void>} log Write one line to stdout.
+ * @property {(text: string) => Promise<void>} error Write raw text to stderr.
+ * @property {(line: string) => Promise<void>} errorLine Write one line to stderr.
  */
+
+/**
+ * Writes a complete chunk to a stream and waits for the write callback and any drain.
+ * @param {NodeJS.WritableStream} stream
+ * @param {string} chunk
+ * @returns {Promise<void>}
+ */
+export async function writeAll(stream, chunk) {
+  if (chunk === "") {
+    return;
+  }
+  /** @type {Promise<void>} */
+  const written = new Promise((complete, fail) => {
+    let settled = false;
+    let flushed = false;
+    let drained = false;
+    const cleanup = () => {
+      stream.off("drain", onDrain);
+      stream.off("error", onError);
+    };
+    /** @param {Error} [error] */
+    const finish = (error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      if (error === undefined) {
+        complete();
+      } else {
+        fail(error);
+      }
+    };
+    const maybeFinish = () => {
+      if (flushed && drained) {
+        finish();
+      }
+    };
+    const onDrain = () => {
+      drained = true;
+      maybeFinish();
+    };
+    /** @param {Error} error */
+    const onError = (error) => {
+      finish(error);
+    };
+    /** @param {Error | null | undefined} error */
+    const onWritten = (error) => {
+      if (error !== null && error !== undefined) {
+        finish(error);
+        return;
+      }
+      flushed = true;
+      maybeFinish();
+    };
+    stream.once("error", onError);
+    const accepted = stream.write(chunk, onWritten);
+    if (accepted) {
+      drained = true;
+      maybeFinish();
+    } else {
+      stream.once("drain", onDrain);
+    }
+  });
+  await written;
+}
 
 /** @type {Reporter} */
 export const consoleReporter = {
-  write: (text) => {
-    process.stdout.write(text);
-  },
-  log: (line) => {
-    console.log(line);
-  },
-  error: (text) => {
-    process.stderr.write(text);
-  },
-  errorLine: (line) => {
-    console.error(line);
-  },
+  write: (text) => writeAll(process.stdout, text),
+  log: (line) => writeAll(process.stdout, `${line}\n`),
+  error: (text) => writeAll(process.stderr, text),
+  errorLine: (line) => writeAll(process.stderr, `${line}\n`),
 };
 
 /**
  * Buffers stdout and stderr independently so concurrent checks can replay deterministic output.
- * @returns {{ reporter: Reporter, replay: (target: Reporter) => void }}
+ * @returns {{ reporter: Reporter, replay: (target: Reporter) => Promise<void> }}
  */
 export function bufferedReporter() {
   /** @type {string[]} */
@@ -270,47 +328,34 @@ export function bufferedReporter() {
   const stderr = [];
   return {
     reporter: {
-      write: (text) => {
+      write: async (text) => {
         if (text !== "") {
           stdout.push(text);
         }
       },
-      log: (line) => {
+      log: async (line) => {
         stdout.push(`${line}\n`);
       },
-      error: (text) => {
+      error: async (text) => {
         if (text !== "") {
           stderr.push(text);
         }
       },
-      errorLine: (line) => {
+      errorLine: async (line) => {
         stderr.push(`${line}\n`);
       },
     },
-    replay: (target) => {
+    replay: async (target) => {
       const out = stdout.join("");
       const err = stderr.join("");
       if (out !== "") {
-        target.write(out);
+        await target.write(out);
       }
       if (err !== "") {
-        target.error(err);
+        await target.error(err);
       }
     },
   };
-}
-
-/**
- * @template T
- * @param {Promise<T>} promise
- * @returns {Promise<{ ok: true, value: T } | { ok: false, error: Error }>}
- */
-async function settle(promise) {
-  try {
-    return { ok: true, value: await promise };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
-  }
 }
 
 /**
@@ -322,23 +367,27 @@ async function settle(promise) {
  * @returns {Promise<T[]>}
  */
 export async function concurrently(target, tasks) {
-  const pending = tasks.map((task) => {
-    const { reporter, replay } = bufferedReporter();
-    return { replay, settled: settle(task(reporter)) };
-  });
-  const outcomes = await Promise.all(
-    pending.map(async ({ replay, settled }) => ({ replay, outcome: await settled })),
+  const buffers = tasks.map(() => bufferedReporter());
+  const outcomes = await Promise.allSettled(
+    tasks.map(async (task, index) => {
+      const buffer = buffers[index];
+      assert.ok(buffer !== undefined, "Missing buffered reporter");
+      return task(buffer.reporter);
+    }),
   );
   /** @type {T[]} */
   const values = [];
   /** @type {Error | undefined} */
   let failure;
-  for (const { replay, outcome } of outcomes) {
-    replay(target);
-    if (outcome.ok) {
+  for (const [index, outcome] of outcomes.entries()) {
+    const buffer = buffers[index];
+    if (buffer !== undefined) {
+      await buffer.replay(target);
+    }
+    if (outcome.status === "fulfilled") {
       values.push(outcome.value);
     } else if (failure === undefined) {
-      failure = outcome.error;
+      failure = toFailure(outcome.reason);
     }
   }
   if (failure !== undefined) {
@@ -346,6 +395,12 @@ export async function concurrently(target, tasks) {
   }
   return values;
 }
+
+/**
+ * @param {unknown} reason
+ * @returns {Error}
+ */
+const toFailure = (reason) => (reason instanceof Error ? reason : new Error(String(reason)));
 
 /**
  * @typedef {object} CapturedResult
@@ -363,51 +418,38 @@ export async function concurrently(target, tasks) {
  * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, input?: string, timeout?: number }} [options]
  * @returns {Promise<CapturedResult>}
  */
-export async function spawnCapture(command, args, options = {}) {
+export function spawnCapture(command, args, options = {}) {
   const timeout =
     options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
-  const child = spawn(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    stdio: ["pipe", "pipe", "pipe"],
-    timeout,
+  return new Promise((complete) => {
+    const child = execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd,
+        env: options.env,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        timeout,
+      },
+      (error, stdout, stderr) => {
+        const exitFailure = error !== null && typeof error.code === "number";
+        const failed = error !== null && !exitFailure;
+        complete({
+          status: failed ? null : child.exitCode,
+          signal: child.signalCode,
+          stdout: typeof stdout === "string" ? stdout : "",
+          stderr: typeof stderr === "string" ? stderr : "",
+          error: failed ? error : undefined,
+        });
+      },
+    );
+    const stdin = child.stdin;
+    if (stdin !== null) {
+      stdin.on("error", () => undefined);
+      stdin.end(options.input);
+    }
   });
-  /** @type {Buffer[]} */
-  const stdout = [];
-  /** @type {Buffer[]} */
-  const stderr = [];
-  /**
-   * @param {Buffer[]} chunks
-   * @returns {(chunk: Buffer) => void}
-   */
-  const collect = (chunks) => (chunk) => {
-    chunks.push(chunk);
-  };
-  child.stdout.on("data", collect(stdout));
-  child.stderr.on("data", collect(stderr));
-  child.stdin.on("error", () => undefined);
-  /**
-   * @type {Promise<{
-   *   status: number | null,
-   *   signal: NodeJS.Signals | null,
-   *   error: Error | undefined
-   * }>}
-   */
-  const closed = new Promise((complete) => {
-    child.once("error", (error) => {
-      complete({ status: null, signal: null, error });
-    });
-    child.once("close", (status, signal) => {
-      complete({ status, signal, error: undefined });
-    });
-  });
-  child.stdin.end(options.input);
-  const result = await closed;
-  return {
-    ...result,
-    stdout: Buffer.concat(stdout).toString("utf8"),
-    stderr: Buffer.concat(stderr).toString("utf8"),
-  };
 }
 
 /**
