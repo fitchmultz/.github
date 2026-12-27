@@ -183,7 +183,167 @@ await test("releaseFetch retries transient GET socket drops and 5xx gateway erro
   assert.equal(postGateway.status, 502);
   assert.equal(postGateway.bodyUsed, true);
   assert.equal(postStatusCalls, 1);
-  assert.deepEqual(delays, [200, 600, 200, 600, 200, 600]);
+  assert.deepEqual(delays, [500, 1000, 500, 1000, 500, 1000, 2000, 4000]);
+});
+
+await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503 responses", async (t) => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.method(Date, "now", () => now);
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  /** @type {Map<string, { status: number, header?: string }>} */
+  const retryFailures = new Map([
+    ["/429-seconds", { status: 429, header: "2" }],
+    ["/503-date", { status: 503, header: new Date(now + 3_000).toUTCString() }],
+    ["/429-date", { status: 429, header: new Date(now + 4_000).toUTCString() }],
+    ["/429-rfc850", { status: 429, header: "Thursday, 01-Jan-26 00:00:02 GMT" }],
+    ["/503-asctime", { status: 503, header: "Thu Jan  1 00:00:02 2026" }],
+    ["/503-asctime-padded", { status: 503, header: "Thu Jan 01 00:00:02 2026" }],
+    ["/503-feb-29", { status: 503, header: "Sat, 29 Feb 2025 00:00:02 GMT" }],
+    ["/503-feb-31", { status: 503, header: "Sat, 31 Feb 2026 00:00:00 GMT" }],
+    ["/503-rfc850-feb-31", { status: 503, header: "Saturday, 31-Feb-26 00:00:00 GMT" }],
+    ["/503-hour-24", { status: 503, header: "Thu, 01 Jan 2026 24:00:00 GMT" }],
+    ["/503-second-60", { status: 503, header: "Thu, 01 Jan 2026 00:00:60 GMT" }],
+    ["/503-wrong-weekday", { status: 503, header: "Fri, 01 Jan 2026 00:00:02 GMT" }],
+    ["/503-five-digit-year", { status: 503, header: "Sat, 01 Jan 10000 00:00:00 GMT" }],
+    ["/503-iso", { status: 503, header: "2026-01-01T00:00:02Z" }],
+    ["/503-seconds", { status: 503, header: "1.5" }],
+    ["/503-exact-budget", { status: 503, header: "8" }],
+    ["/503-date-exact-budget", { status: 503, header: new Date(now + 8_000).toUTCString() }],
+    ["/503-missing", { status: 503 }],
+    ["/429-missing", { status: 429 }],
+    ["/503-invalid", { status: 503, header: "not-a-date" }],
+    ["/503-negative", { status: 503, header: "-5" }],
+    ["/503-negative-one", { status: 503, header: "-1" }],
+    ["/503-list", { status: 503, header: "2, 5" }],
+    ["/503-plus", { status: 503, header: "+5" }],
+    ["/503-dotted", { status: 503, header: "1.2.3" }],
+  ]);
+  /** @type {Map<string, { status: number, header: string }>} */
+  const stopFailures = new Map([
+    ["/503-huge", { status: 503, header: "999" }],
+    ["/429-retry-after-60", { status: 429, header: "60" }],
+    ["/503-retry-after-60", { status: 503, header: "60" }],
+    ["/429-huge-date", { status: 429, header: new Date(now + 60_000).toUTCString() }],
+    ["/503-huge-date", { status: 503, header: new Date(now + 999_000).toUTCString() }],
+  ]);
+  /** @type {Map<string, number>} */
+  const calls = new Map();
+  const server = createServer((incoming, outgoing) => {
+    const path = incoming.url ?? "";
+    const count = (calls.get(path) ?? 0) + 1;
+    calls.set(path, count);
+    const stopFailure = stopFailures.get(path);
+    if (stopFailure !== undefined) {
+      outgoing.writeHead(stopFailure.status, {
+        "Content-Type": "text/plain",
+        "Retry-After": stopFailure.header,
+      });
+      outgoing.end("retry");
+      return;
+    }
+    const failure = retryFailures.get(path);
+    if (failure !== undefined && count === 1) {
+      /** @type {Record<string, string>} */
+      const headers = { "Content-Type": "text/plain" };
+      if (failure.header !== undefined) {
+        headers["Retry-After"] = failure.header;
+      }
+      outgoing.writeHead(failure.status, headers);
+      outgoing.end("retry");
+      return;
+    }
+    outgoing.writeHead(200, { "Content-Type": "application/json" });
+    outgoing.end(JSON.stringify({ ok: true, attempts: count }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${address.port}`;
+
+  for (const [path, expectedDelay] of /** @type {const} */ ([
+    ["/429-seconds", 2000],
+    ["/503-date", 3000],
+    ["/429-date", 4000],
+    ["/429-rfc850", 2000],
+    ["/503-asctime", 2000],
+    ["/503-asctime-padded", 2000],
+    ["/503-feb-29", 500],
+    ["/503-feb-31", 500],
+    ["/503-rfc850-feb-31", 500],
+    ["/503-hour-24", 500],
+    ["/503-second-60", 500],
+    ["/503-wrong-weekday", 500],
+    ["/503-five-digit-year", 500],
+    ["/503-iso", 500],
+    ["/503-seconds", 1500],
+    ["/503-exact-budget", 8000],
+    ["/503-date-exact-budget", 8000],
+    ["/503-missing", 500],
+    ["/429-missing", 500],
+    ["/503-invalid", 500],
+    ["/503-negative", 500],
+    ["/503-negative-one", 500],
+    ["/503-list", 500],
+    ["/503-plus", 500],
+    ["/503-dotted", 500],
+  ])) {
+    delays.length = 0;
+    const response = await releaseFetch("GitHub", `${base}${path}`);
+    assert.equal(response.status, 200, path);
+    assert.equal(calls.get(path), 2, path);
+    assert.deepEqual(delays, [expectedDelay], path);
+  }
+
+  for (const [path, expectedStatus] of /** @type {const} */ ([
+    ["/503-huge", 503],
+    ["/429-retry-after-60", 429],
+    ["/503-retry-after-60", 503],
+    ["/429-huge-date", 429],
+    ["/503-huge-date", 503],
+  ])) {
+    delays.length = 0;
+    const response = await releaseFetch("GitHub", `${base}${path}`);
+    assert.equal(response.status, expectedStatus, path);
+    assert.equal(calls.get(path), 1, path);
+    assert.deepEqual(delays, [], path);
+  }
+});
+
+await test("releaseFetch rejects with the caller timeout reason when aborted during backoff", async (t) => {
+  let requests = 0;
+  const server = createServer((_incoming, outgoing) => {
+    requests++;
+    outgoing.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "1" });
+    outgoing.end("unavailable");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  t.after(() => server.close());
+  const timeoutError = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  const controller = new AbortController();
+  t.mock.method(timers, "setTimeout", async () => {
+    controller.abort(timeoutError);
+    throw new DOMException("The operation was aborted", "AbortError");
+  });
+  await assert.rejects(
+    releaseFetch("npm", `http://127.0.0.1:${address.port}/backoff`, {
+      signal: controller.signal,
+    }),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.cause, timeoutError);
+      return true;
+    },
+  );
+  assert.equal(requests, 1);
 });
 
 await test("GitHub request diagnostics do not echo invalid URLs or URL credentials rejected by native fetch", () => {
