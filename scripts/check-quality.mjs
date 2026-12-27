@@ -137,6 +137,30 @@ async function directivesAbsent(files, output) {
 }
 
 /**
+ * Runs the baseline suppression policy with the automation copy of the rule plugin,
+ * independently from the caller's own Oxlint configuration.
+ * @param {readonly string[]} files
+ * @param {Reporter} output
+ * @returns {Promise<boolean>}
+ */
+async function baselinePolicy(files, output) {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "baseline-policy-"));
+  const config = join(directory.path, "oxlint.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      categories: Object.fromEntries(categories.map((category) => [category, "off"])),
+      jsPlugins: [join(automation, "scripts", "oxlint-ts-comments.mjs")],
+      options: { respectEslintDisableDirectives: false },
+      rules: { "repo-policy/ban-ts-comment": "error" },
+    }),
+  );
+  return (
+    await check(output, "baseline lint", oxlint, ["-c", config, ...lintSelection, "--", ...files])
+  ).passed;
+}
+
+/**
  * TypeScript's include globs don't read Git ignores. Select roots from Git while still
  * following imports. Keep the temporary project local so TypeScript can resolve @types/node.
  * @param {string} project
@@ -158,7 +182,7 @@ async function checkProgram(project, files, output) {
     output,
     "compiler membership",
     tsc,
-    ["-p", directory.path, "--listFilesOnly", ...listingOptions],
+    ["-p", directory.path, "--listFilesOnly", "--noEmit", ...listingOptions],
     { quiet: true },
   );
   return {
@@ -441,16 +465,26 @@ async function lintSources(sources, output) {
   for (const file of unlinted) {
     output.log(`scope: ${file} is outside the lint selection`);
   }
-  const results = await concurrently(output, [
-    async (report) => (await check(report, "lint", oxlint, lintArgs)).passed,
-    (report) => directivesAbsent(sources, report),
-  ]);
-  const lint = results[0];
-  const directives = results[1];
+  /** @type {((reporter: Reporter) => Promise<boolean>)[]} */
+  const tasks = [
+    async (/** @type {Reporter} */ report) =>
+      (await check(report, "lint", oxlint, lintArgs)).passed,
+    (/** @type {Reporter} */ report) => directivesAbsent(sources, report),
+    ...(root === automation
+      ? []
+      : [(/** @type {Reporter} */ report) => baselinePolicy(sources, report)]),
+  ];
+  const [lint, directives, baseline] = await concurrently(output, tasks);
   if (existsSync(join(root, "oxlint-suppressions.json"))) {
     throw new Error("Remove bulk Oxlint suppressions");
   }
-  return lintFiles.passed && unlinted.length === 0 && lint === true && directives === true;
+  return (
+    lintFiles.passed &&
+    unlinted.length === 0 &&
+    lint === true &&
+    directives === true &&
+    (root === automation || baseline === true)
+  );
 }
 
 /**

@@ -4,7 +4,7 @@
 
 Publishes packages in [`fleet.json`](../fleet.json) with `npmRelease: "automatic"` to their declared `npmPackage`.
 
-Pin all external workflow calls to the same reviewed 40-character automation commit. A missing registry release is an error, including for scoped packages. Only a new, owned `@fitchmultz/REPO` may temporarily set `npmBootstrap: true` for its first protected publication. Remove it immediately after publication.
+Call first-party reusable workflows in `fitchmultz/.github` at `@main`; each workflow checks out its own resolved `job.workflow_sha` for the run (`automation-ref` remains an optional override), while third-party Actions stay pinned to full commit SHAs. A missing registry release is an error, including for scoped packages. Only a new, owned `@fitchmultz/REPO` may temporarily set `npmBootstrap: true` for its first protected publication. Remove it immediately after publication.
 
 ## Pipeline
 
@@ -24,7 +24,7 @@ Pin all external workflow calls to the same reviewed 40-character automation com
 
 ## Reuse PR qualification
 
-Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml@FULL_AUTOMATION_SHA` alongside preparation with `actions: read`, `contents: read` and `pull-requests: read`. Replace `FULL_AUTOMATION_SHA` with the reviewed commit. Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref` and `automation-ref` unchanged (automation defaults to the called workflow SHA). Pass the same pins to preparation, checks and publishing. All release stages after planning require the original `release-source`.
+Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main` alongside preparation with `actions: read`, `contents: read` and `pull-requests: read`. Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref` and `automation-ref` unchanged (automation defaults to the called workflow SHA). Pass the same inputs to preparation, checks and publishing. All release stages after planning require the original `release-source`.
 
 The default PR workflow is `.github/workflows/pi-compatibility.yml`. Its successful aggregate uploads `qualification-receipt.json` in `qualification-receipt` with `testedSha`, `testedTree`, `prHead`, `prBase`, `officialVersion`, `forkRef`, `automationRef`, `lanes` (objects with string `os`, `host`, `node`) and `extra` (default `{}`). Custom PR workflows can emit the same receipt, set `workflow-path` and `receipt-name`, provide a JSON array in `required-lanes` instead of the fleet matrix, and bind additional inputs such as an editor commit via `extra-json`.
 
@@ -40,7 +40,7 @@ if: >-
 
 ## Recovery and superseding a failed version
 
-Idempotent `GET`/`HEAD` calls retry transient `502`/`503`/`504` and transport errors (logging only sanitized method + public endpoint, never headers/tokens). Scheduled and manual `main` runs reconcile unfinished releases without overwriting published npm bytes (if npm already serves matching tarball bytes while the GitHub Release is still draft, `workflow_run` automatically requests up to two `rerun-failed-jobs` attempts while artifacts remain live).
+Idempotent `GET`/`HEAD` calls retry transient `429`/`502`/`503`/`504` responses and transport errors with bounded exponential backoff and honor `Retry-After` on `429`/`503` (logging only sanitized method + public endpoint, never headers/tokens). Scheduled and manual `main` runs reconcile unfinished releases without overwriting published npm bytes (if npm already serves matching tarball bytes while the GitHub Release is still draft, `workflow_run` automatically requests up to two `rerun-failed-jobs` attempts while artifacts remain live).
 
 To replace a failed **unpublished** automatic version after merging a fix to `main`, dispatch `npm-version.yml` with the failed Bot version commit SHA (not `pi-npm-source`):
 

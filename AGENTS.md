@@ -17,7 +17,7 @@ Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm
 3. `pi-canary.yml` reuses compatibility checks and passes results to `scripts/report-canary.mjs`. See `test/reports.test.mjs`.
 4. `npm-release-bump.yml` → `scripts/npm-version.mjs` for version reconciliation and `scripts/npm-version-files.mjs` for the staged metadata, changelog and source comparisons. `npm-release-coverage.yml` → `scripts/release-coverage.mjs` matches green PR receipts to the version commit’s parent tree and pinned inputs (`test/release-coverage.test.mjs`). `npm-release.yml`, `npm-release-plan.yml`, `npm-release-prepare.yml` and `npm-release-qualified.yml` coordinate `scripts/npm-release.mjs`, `scripts/npm-release-evidence.mjs` and `.github/actions/npm-publish/action.yml`. See `test/npm-version*.test.mjs` and `test/npm-release.test.mjs`.
 5. `ci.yml` → `scripts/ci.mjs` determines which repositories to recheck for changes here. See `test/ci.test.mjs`.
-6. `baseline.yml` → `scripts/check-baseline.mjs` shares Git inventory and strict project checks with `scripts/check-quality.mjs`. It works independently of `fleet.json`. Pin external callers to one reviewed 40-character SHA. See `test/check-baseline.test.mjs`.
+6. `baseline.yml` → `scripts/check-baseline.mjs` shares Git inventory and strict project checks with `scripts/check-quality.mjs`. It works independently of `fleet.json`. External callers reference reusable workflows at `@main`; each run checks out its own resolved `job.workflow_sha`. See `test/check-baseline.test.mjs`.
 
 ## Documentation map
 
@@ -30,7 +30,7 @@ Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm
 - Change shared behavior here. Caller workflows, package manifests, lockfiles, `check:compat` or paired `check:static`/`check:runtime`, live release checks and repository settings belong downstream. `pi-extensions.json` disables Renovate; it doesn't enable Dependabot.
 - Reuse resolved host identities across jobs. Missing evidence cannot count as a pass. Only default-branch canary runs may retire removed repositories' trackers. Keep publication limited to configured packages and never overwrite published bytes.
 - Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md). `scripts/check-quality.mjs` enforces strict TypeScript, type-aware Oxlint (with zero disable or `@ts-*` suppression comments), and Oxfmt across maintained JS/TS, the Pi observer and tests. Keep the [upstream fork-packing snapshots](test/fixtures/fork-pack/README.md) byte-for-byte unchanged.
-- Pin external actions and reusable workflows to full commit SHAs, container images to digests and downloaded tools to verified checksums. Required checks must propagate failures to `automation`.
+- Pin third-party actions to full commit SHAs, container images to digests and downloaded tools to verified checksums. First-party reusable workflows in `fitchmultz/.github` are called at `@main` and check out their own resolved `job.workflow_sha`; `automation-ref` is an optional override. Required checks must propagate failures to `automation`.
 - Oxfmt also covers maintained JSON, YAML and Markdown. npm owns the lockfile. `scripts/ci.mjs` skips fleet checks for documentation-only edits.
 
 ## Verification
