@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md) · [Qualification reference](qualification.md)
 
-Use Node `^24.24.0` or `^26.15.0` and the `npm` version in `packageManager` for full local validation:
+Use Node `^24.24.0` or `^26.15.0` and the `npm` version in `packageManager`. Pick the checks relevant to the change and inspect Automation CI for the full suite.
 
 ## Local checks
 
@@ -12,6 +12,7 @@ npm rebuild re2
 npm test
 npm run check:renovate
 npm run check:quality
+shellcheck scripts/*.sh
 actionlint
 PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native
 
@@ -41,11 +42,11 @@ node scripts/select-development-host.mjs --source /path/to/extension \
 
 ## CI scope
 
-`node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 24/26 unit+native tests, Renovate validation, `actionlint`, and `check:quality`:
+`node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 24/26 unit+native tests, Renovate validation, ShellCheck, `actionlint`, and `check:quality`:
 
-- **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, repo lint/format/TS configs & quality scripts, npm-release workflows/actions/scripts, canary/observer scripts, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification`.
+- **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, repo lint/format/TS configs and quality scripts, release-only tooling, canary reporting, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification`.
 - **Targeted fleet:** Adding or editing compatibility fields on specific `fleet.json` entries runs only those `fitchmultz/<repo>` entries; editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the `scope -> fleet -> automation` handoff.
-- **Full fleet (`repository: all`, all Linux/macOS lanes in `fleet.json`):** Compatibility workflows, host/qualification/DNS/matrix scripts, `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, unknown paths, and all manual `workflow_dispatch` runs. Main pushes intentionally skip fleet execution because the merged PR already qualified the tree and the daily canary re-qualifies.
+- **Full fleet (`repository: all`, all Linux/macOS lanes in `fleet.json`):** Compatibility workflows and their runtime dependencies (including the CLI observer, npm packaging and release fetching), `package.json`, `package-lock.json`, unreadable `fleet.json` diffs, unknown paths, and all manual `workflow_dispatch` runs. Main pushes intentionally skip fleet execution because the merged PR already qualified the tree and the daily canary re-qualifies.
 
 ```sh
 node scripts/ci.mjs scope --event push --base "$(git rev-parse HEAD^)" --head "$(git rev-parse HEAD)"

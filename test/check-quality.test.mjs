@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readObject, readRecord, writeJson } from "../scripts/common.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const hasToolchain =
@@ -58,8 +59,66 @@ function qualityFixture(t) {
       encoding: "utf8",
     });
   };
-  return { root, git, originalCommon, runQuality, observerPath };
+  /** @param {string} path @param {Record<string, unknown>} project */
+  const writeProject = (path, project) => {
+    writeJson(path, project);
+    execFileSync(process.execPath, [join(root, "node_modules/oxfmt/bin/oxfmt"), "--write", path], {
+      cwd: root,
+    });
+  };
+  return { root, git, originalCommon, runQuality, observerPath, writeProject };
 }
+
+await test(
+  "quality rejects weakened compiler options in each effective project",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { root, originalCommon, runQuality, writeProject } = qualityFixture(t);
+    const config = join(root, "tsconfig.json");
+    const primary = readObject(config);
+    delete readRecord(primary.compilerOptions).exactOptionalPropertyTypes;
+    writeProject(config, primary);
+    const observer = join(root, "scripts/observer/tsconfig.json");
+    const secondary = readObject(observer);
+    secondary.compilerOptions = {
+      ...readRecord(secondary.compilerOptions),
+      strict: false,
+      strictNullChecks: true, // Keep type-aware lint working independently of the policy check.
+      noUncheckedIndexedAccess: false,
+    };
+    writeProject(observer, secondary);
+    const result = runQuality(originalCommon);
+    assert.equal(result.status, 1, result.stdout);
+    assert.doesNotMatch(result.stdout, /: exit [^0]/);
+    assert.match(result.stdout, /^\.\/tsconfig\.json: .*exactOptionalPropertyTypes/m);
+    assert.match(
+      result.stdout,
+      /^scripts\/observer\/tsconfig\.json: .*strict.*noUncheckedIndexedAccess.*exactOptionalPropertyTypes/m,
+    );
+  },
+);
+
+await test(
+  "quality rejects explicit strict-family overrides even with strict enabled",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { root, originalCommon, runQuality, writeProject } = qualityFixture(t);
+    const config = join(root, "tsconfig.json");
+    const project = readObject(config);
+    const options = readRecord(project.compilerOptions);
+    options.strictFunctionTypes = false;
+    options.strictBindCallApply = false;
+    writeProject(config, project);
+    const result = runQuality(originalCommon);
+    assert.equal(result.status, 1, result.stdout);
+    assert.doesNotMatch(result.stdout, /: exit [^0]/);
+    assert.match(result.stdout, /^\.\/tsconfig\.json: .*strictFunctionTypes.*strictBindCallApply/m);
+    assert.match(
+      result.stdout,
+      /^scripts\/observer\/tsconfig\.json: .*strictFunctionTypes.*strictBindCallApply/m,
+    );
+  },
+);
 
 await test(
   "quality follows the Git working tree, including staged and new files",
