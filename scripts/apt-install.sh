@@ -96,5 +96,7 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 fi
 
-sudo apt-get -o Acquire::Retries=3 update --error-on=any
-sudo apt-get -o Acquire::Retries=3 install -y "$@"
+if ! sudo apt-get -o Acquire::Retries=3 install -y "$@"; then
+  sudo apt-get -o Acquire::Retries=3 update --error-on=any
+  sudo apt-get -o Acquire::Retries=3 install -y "$@"
+fi

@@ -13,11 +13,13 @@ import { delimiter, join } from "node:path";
 import test from "node:test";
 import {
   awaitsFirstPublication,
+  concurrently,
   entryFromManifest,
   fleetLanes,
   isolatedEnvironment,
   publishedMetadata,
   runnerPlatform,
+  spawnCapture,
 } from "../scripts/common.mjs";
 
 await test("runnerPlatform maps Linux and macOS lanes and rejects unsupported platforms", () => {
@@ -199,4 +201,58 @@ await test("fleetLanes resolves diagonal defaults, explicit full matrices, and m
     entryFromManifest("mac", { os: ["darwin"], pi: { extensions: ["./index.ts"] } }),
     { repo: "mac", kind: "extension", os: "macos-latest" },
   );
+});
+
+await test("concurrently captures synchronous throws and replays every buffered output", async () => {
+  /** @type {string[]} */
+  const stdout = [];
+  /** @type {string[]} */
+  const stderr = [];
+  /** @type {import("../scripts/common.mjs").Reporter} */
+  const reporter = {
+    write: (text) => {
+      stdout.push(text);
+    },
+    log: (line) => {
+      stdout.push(`${line}\n`);
+    },
+    error: (text) => {
+      stderr.push(text);
+    },
+    errorLine: (line) => {
+      stderr.push(`${line}\n`);
+    },
+  };
+  const thrown = new Error("synchronous task failure");
+  await assert.rejects(
+    concurrently(reporter, [
+      async (output) => {
+        output.log("first");
+        return "first";
+      },
+      () => {
+        throw thrown;
+      },
+      async (output) => {
+        output.error("third-error");
+        throw new Error("asynchronous task failure");
+      },
+    ]),
+    (error) => error === thrown,
+  );
+  assert.deepEqual(stdout, ["first\n"]);
+  assert.deepEqual(stderr, ["third-error"]);
+});
+
+await test("spawnCapture fails with a bounded error above the 64 MiB subprocess output limit", async () => {
+  const chunkSize = 256 * 1024;
+  const result = await spawnCapture(process.execPath, [
+    "-e",
+    `const chunk = "x".repeat(${String(chunkSize)}); for (let index = 0; index < 257; index += 1) process.stdout.write(chunk);`,
+  ]);
+  assert.ok(result.error !== undefined);
+  assert.match(result.error.message, /maxBuffer/);
+  assert.equal(result.status, null);
+  assert.ok(result.stdout.length <= 64 * 1024 * 1024);
+  assert.ok(result.stdout.length > 0);
 });

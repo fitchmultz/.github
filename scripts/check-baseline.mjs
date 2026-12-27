@@ -3,14 +3,46 @@ import { closeSync, lstatSync, openSync, readFileSync, readSync } from "node:fs"
 import { basename, dirname, extname } from "node:path";
 import { parse } from "yaml";
 import { checkQuality, inventory } from "./check-quality.mjs";
-import { readRecord, records, run, string } from "./common.mjs";
+import {
+  concurrently,
+  consoleReporter,
+  readRecord,
+  records,
+  spawnCapture,
+  string,
+} from "./common.mjs";
+
+/** @import { Reporter } from "./common.mjs" */
 
 const shellcheck = process.env.SHELLCHECK ?? "shellcheck";
 const actionlint = process.env.ACTIONLINT ?? "actionlint";
 const ruff = process.env.RUFF ?? "ruff";
 
-/** @param {string} file */
-function checkComposite(file) {
+/**
+ * @param {Reporter} report
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number }} [options]
+ * @returns {Promise<string>}
+ */
+async function run(report, command, args, { quiet = false, timeout = 600_000, ...options } = {}) {
+  report.log(`$ ${command} ${args.join(" ")}`);
+  const result = await spawnCapture(command, args, { timeout, ...options });
+  if (!quiet || result.status !== 0) {
+    report.write(result.stdout);
+    report.error(result.stderr);
+  }
+  if (result.error !== undefined) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    throw new Error(`${command} exited ${String(result.status)} (${result.signal ?? "no signal"})`);
+  }
+  return result.stdout;
+}
+
+/** @param {string} file @param {Reporter} report */
+async function checkComposite(file, report) {
   const action = readRecord(parse(readFileSync(file, "utf8")));
   const runs = readRecord(action.runs, `${file}: missing runs`);
   if (runs.using !== "composite") {
@@ -22,10 +54,10 @@ function checkComposite(file) {
     }
     const shell = string(step.shell, `${file}: missing step shell`).split(/\s+/)[0];
     if (shell === "bash" || shell === "sh") {
-      console.log(`${file}: step ${index + 1}`);
+      report.log(`${file}: step ${index + 1}`);
       // GitHub substitutes expressions before passing the script to the selected shell.
       const input = string(step.run).replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
-      run(shellcheck, ["-s", shell, "-"], { input });
+      await run(report, shellcheck, ["-s", shell, "-"], { input });
     }
   }
 }
@@ -49,47 +81,64 @@ function shellScript(file) {
   }
 }
 
-/** @param {readonly string[]} files */
-function checkShell(files) {
+/** @param {readonly string[]} files @param {Reporter} report */
+async function checkShell(files, report) {
   const scripts = files.filter(shellScript);
+  /** @type {((output: Reporter) => Promise<unknown>)[]} */
+  const tasks = [];
   if (scripts.length > 0) {
-    run(shellcheck, ["--", ...scripts]);
+    tasks.push((output) => run(output, shellcheck, ["--", ...scripts]));
   }
   for (const file of files.filter((path) => /(?:^|\/)action\.ya?ml$/.test(path))) {
-    checkComposite(file);
+    tasks.push((output) => checkComposite(file, output));
   }
   const workflows = files.filter((file) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file));
   if (workflows.length > 0) {
-    // actionlint silently skips its shell integration if the executable is missing.
-    run(shellcheck, ["--version"]);
-    run(actionlint, [
-      "-shellcheck",
-      shellcheck,
-      "-ignore",
-      'property "workflow_(sha|repository)" is not defined',
-      ...workflows,
-    ]);
+    tasks.push(async (output) => {
+      // actionlint silently skips its shell integration if the executable is missing.
+      await run(output, shellcheck, ["--version"]);
+      await run(output, actionlint, [
+        "-shellcheck",
+        shellcheck,
+        "-ignore",
+        'property "workflow_(sha|repository)" is not defined',
+        ...workflows,
+      ]);
+    });
   }
+  await concurrently(report, tasks);
 }
 
-/** @param {readonly string[]} files */
-function checkRust(files) {
+/** @param {readonly string[]} files @param {Reporter} report */
+async function checkRust(files, report) {
   /** @type {Set<string>} */
   const workspaces = new Set();
   for (const file of files.filter((path) => basename(path) === "Cargo.toml")) {
-    const manifest = run("cargo", ["locate-project", "--workspace", "--message-format", "plain"], {
-      cwd: dirname(file),
-      quiet: true,
-    }).trim();
+    const manifest = (
+      await run(report, "cargo", ["locate-project", "--workspace", "--message-format", "plain"], {
+        cwd: dirname(file),
+        quiet: true,
+      })
+    ).trim();
     workspaces.add(dirname(manifest));
   }
   for (const cwd of workspaces) {
-    run("cargo", ["fmt", "--all", "--check"], { cwd });
-    run("cargo", ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"], {
-      cwd,
-      timeout: 0,
-    });
+    await run(report, "cargo", ["fmt", "--all", "--check"], { cwd });
+    await run(
+      report,
+      "cargo",
+      ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      { cwd, timeout: 0 },
+    );
   }
+}
+
+/** @param {readonly string[]} python @param {Reporter} report */
+async function checkPython(python, report) {
+  await concurrently(report, [
+    (output) => run(output, ruff, ["check", "--", ...python]),
+    (output) => run(output, ruff, ["format", "--check", "--", ...python]),
+  ]);
 }
 
 const scope = inventory(true);
@@ -104,13 +153,30 @@ assert.ok(
   ),
   "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md",
 );
-checkShell(files);
-if (!checkQuality(scope)) {
+const python = files.filter((file) => /\.pyi?$/.test(file));
+const quality = { passed: true };
+/** @type {((report: Reporter) => Promise<unknown>)[]} */
+const tasks = [
+  (report) => checkShell(files, report),
+  async (report) => {
+    quality.passed = await checkQuality(scope, "all", report);
+  },
+  (report) => checkRust(files, report),
+];
+if (python.length > 0) {
+  tasks.push((report) => checkPython(python, report));
+}
+/** @type {Error | undefined} */
+let failure;
+try {
+  await concurrently(consoleReporter, tasks);
+} catch (error) {
+  failure = error instanceof Error ? error : new Error(String(error));
+}
+if (!quality.passed) {
   process.exitCode = 1;
 }
-checkRust(files);
-const python = files.filter((file) => /\.pyi?$/.test(file));
-if (python.length > 0) {
-  run(ruff, ["check", "--", ...python]);
-  run(ruff, ["format", "--check", "--", ...python]);
+if (failure !== undefined) {
+  process.stderr.write(`${failure.stack ?? failure.message}\n`);
+  process.exitCode = 1;
 }

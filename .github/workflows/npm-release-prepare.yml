@@ -148,7 +148,7 @@ jobs:
         id: package-cache
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ inputs.automation-ref || job.workflow_sha }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/catalog/sources.snapshot.json.br', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ hashFiles('automation/package.json', 'automation/scripts/pack-fork.mjs', 'automation/scripts/common.mjs') }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/catalog/sources.snapshot.json.br', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
       - name: Use the reviewed automation npm
         if: steps.package-cache.outputs.cache-hit != 'true'
         run: |

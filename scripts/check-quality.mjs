@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import {
   constants,
   cpSync,
@@ -14,7 +13,17 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readArray, readRecord, string, worktreePaths } from "./common.mjs";
+import {
+  concurrently,
+  consoleReporter,
+  readArray,
+  readRecord,
+  spawnCapture,
+  string,
+  worktreePaths,
+} from "./common.mjs";
+
+/** @import { Reporter } from "./common.mjs" */
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
@@ -78,41 +87,41 @@ const oxlint = tool("oxlint");
 
 /**
  * Runs one native check from the repository root and reports its actual exit.
+ * @param {Reporter} output
  * @param {string} label
  * @param {string} script
  * @param {readonly string[]} args
- * @param {boolean} [quiet] Return stdout without printing it.
- * @param {string} [cwd]
- * @returns {{ passed: boolean, stdout: string }}
+ * @param {{ quiet?: boolean, cwd?: string }} [options]
+ * @returns {Promise<{ passed: boolean, stdout: string }>}
  */
-function check(label, script, args, quiet = false, cwd = root) {
-  const result = spawnSync(process.execPath, [script, ...args], {
+async function check(output, label, script, args, { quiet = false, cwd = root } = {}) {
+  const result = await spawnCapture(process.execPath, [script, ...args], {
     cwd,
     // The type-aware Oxlint subprocess needs the pinned tsrs even in a separate checkout.
     env: {
       ...process.env,
       PATH: `${join(automation, "node_modules/.bin")}${delimiter}${process.env.PATH ?? ""}`,
     },
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "inherit"],
   });
-  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  if (result.stderr !== "") {
+    output.error(result.stderr);
+  }
   if (!quiet) {
-    process.stdout.write(stdout);
+    output.write(result.stdout);
   }
   const exit = result.error === undefined ? String(result.status) : result.error.message;
-  console.log(`${label}: exit ${exit}${result.signal === null ? "" : ` (${result.signal})`}`);
-  return { passed: result.status === 0, stdout };
+  output.log(`${label}: exit ${exit}${result.signal === null ? "" : ` (${result.signal})`}`);
+  return { passed: result.status === 0, stdout: result.stdout };
 }
 
 /**
  * Lints `files` with every rule off, so Oxlint reports each directive it would honor as unused.
  * The strict scope has no recorded quality exception that could authorize a directive.
+ * @param {Reporter} output
  * @param {readonly string[]} files
- * @returns {boolean}
+ * @returns {Promise<boolean>}
  */
-function directivesAbsent(files) {
+async function directivesAbsent(files, output) {
   using directory = mkdtempDisposableSync(join(tmpdir(), "strict-quality-"));
   const config = join(directory.path, "directives.json");
   writeFileSync(
@@ -122,7 +131,9 @@ function directivesAbsent(files) {
       options: { reportUnusedDisableDirectives: "error", respectEslintDisableDirectives: true },
     }),
   );
-  return check("directives", oxlint, ["-c", config, ...lintSelection, "--", ...files]).passed;
+  return (
+    await check(output, "directives", oxlint, ["-c", config, ...lintSelection, "--", ...files])
+  ).passed;
 }
 
 /**
@@ -130,8 +141,9 @@ function directivesAbsent(files) {
  * following imports. Keep the temporary project local so TypeScript can resolve @types/node.
  * @param {string} project
  * @param {readonly string[]} files
+ * @param {Reporter} output
  */
-function checkProgram(project, files) {
+async function checkProgram(project, files, output) {
   using directory = mkdtempDisposableSync(join(dirname(join(root, project)), ".quality-"));
   writeFileSync(
     join(directory.path, "tsconfig.json"),
@@ -141,12 +153,13 @@ function checkProgram(project, files) {
       files: files.map((file) => join(root, file)),
     }),
   );
-  const compiler = check("compiler", tsc, ["-p", directory.path, "--noEmit"]);
-  const membership = check(
+  const compiler = await check(output, "compiler", tsc, ["-p", directory.path, "--noEmit"]);
+  const membership = await check(
+    output,
     "compiler membership",
     tsc,
     ["-p", directory.path, "--listFilesOnly", ...listingOptions],
-    true,
+    { quiet: true },
   );
   return {
     passed: compiler.passed && membership.passed,
@@ -210,9 +223,10 @@ function dependencyEntries(directory, modules, outputs) {
  * References are not inherited through extends. Build the original configs together:
  * --noEmit breaks composite imports (TS6310) and still writes build info.
  * @param {readonly string[]} files
- * @param {readonly ReturnType<typeof effectiveProject>[]} projects
+ * @param {readonly Awaited<ReturnType<typeof effectiveProject>>[]} projects
+ * @param {Reporter} output
  */
-function buildGraph(files, projects) {
+async function buildGraph(files, projects, output) {
   using directory = mkdtempDisposableSync(join(tmpdir(), "quality-build-"));
   const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
   for (const file of files) {
@@ -238,7 +252,8 @@ function buildGraph(files, projects) {
       symlinkSync(target, destination, "dir");
     }
   }
-  const build = check(
+  const build = await check(
+    output,
     "compiler graph",
     tsc,
     [
@@ -248,11 +263,10 @@ function buildGraph(files, projects) {
       ...listingOptions,
       ...projects.map(({ project }) => project),
     ],
-    true,
-    directory.path,
+    { quiet: true, cwd: directory.path },
   );
   if (!build.passed) {
-    console.error(build.stdout);
+    output.errorLine(build.stdout);
   }
   return {
     passed: build.passed,
@@ -260,11 +274,13 @@ function buildGraph(files, projects) {
   };
 }
 
-/** @param {string} project */
-function effectiveProject(project) {
-  const shown = check("compiler config", tsc, ["-p", project, "--showConfig"], true);
+/** @param {string} project @param {Reporter} output */
+async function effectiveProject(project, output) {
+  const shown = await check(output, "compiler config", tsc, ["-p", project, "--showConfig"], {
+    quiet: true,
+  });
   if (!shown.passed) {
-    console.error(project, shown.stdout);
+    output.errorLine(`${project} ${shown.stdout}`);
   }
   const effective = shown.passed ? readRecord(JSON.parse(shown.stdout), configMessage) : {};
   const roots = new Set(
@@ -282,22 +298,27 @@ function effectiveProject(project) {
   return { project, roots, options, references, passed: shown.passed };
 }
 
-/** @param {ReturnType<typeof effectiveProject>} config @param {readonly string[]} expected @param {ReturnType<typeof buildGraph>} [graph] */
-function verifyProject({ project, roots, options, passed }, expected, graph) {
+/**
+ * @param {Awaited<ReturnType<typeof effectiveProject>>} config
+ * @param {readonly string[]} expected
+ * @param {Reporter} output
+ * @param {Awaited<ReturnType<typeof buildGraph>>} [graph]
+ */
+async function verifyProject({ project, roots, options, passed }, expected, output, graph) {
   if (!passed || expected.length === 0) {
     return passed;
   }
-  const compiler = graph ?? checkProgram(project, expected);
-  console.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
+  const compiler = graph ?? (await checkProgram(project, expected, output));
+  output.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
   const missingEntrypoints = expected.filter((file) => !compiler.program.has(file));
   for (const file of missingEntrypoints) {
-    console.log(`scope: ${file} is outside the compiler program`);
+    output.log(`scope: ${file} is outside the compiler program`);
   }
 
   // Imported helpers can also belong to another project. Check roots against each owner.
   const unrooted = expected.filter((file) => !roots.has(file));
   if (unrooted.length > 0) {
-    console.log(`${project} is missing project roots: ${unrooted.join(" ")}`);
+    output.log(`${project} is missing project roots: ${unrooted.join(" ")}`);
   }
   const disabled = [
     ...[
@@ -313,7 +334,7 @@ function verifyProject({ project, roots, options, passed }, expected, graph) {
     ...strictFamily.filter((option) => options[option] === false),
   ];
   if (disabled.length > 0) {
-    console.log(`${project}: must enable ${disabled.join(", ")}`);
+    output.log(`${project}: must enable ${disabled.join(", ")}`);
   }
   // A file can be present in the program without being checked.
   const unchecked = expected.filter(
@@ -323,7 +344,7 @@ function verifyProject({ project, roots, options, passed }, expected, graph) {
       (/\.d\.[cm]?ts$/.test(file) && options.skipLibCheck === true),
   );
   if (unchecked.length > 0) {
-    console.log(`${project} skips type checking: ${unchecked.join(" ")}`);
+    output.log(`${project} skips type checking: ${unchecked.join(" ")}`);
   }
 
   return [
@@ -332,29 +353,39 @@ function verifyProject({ project, roots, options, passed }, expected, graph) {
     unrooted.length === 0,
     disabled.length === 0,
     unchecked.length === 0,
-  ].every(Boolean);
+  ].every((result) => result);
 }
 
-/** @param {ReturnType<typeof inventory>} scope */
-function typecheck({ files, configs, sources }) {
-  if (root === automation) {
-    const primary = verifyProject(
-      effectiveProject("./tsconfig.json"),
-      sources.filter((path) => !path.startsWith("scripts/observer/")),
-    );
-    const observer = verifyProject(
-      effectiveProject("scripts/observer/tsconfig.json"),
-      sources.filter((path) => path.startsWith("scripts/observer/")),
-    );
-    return primary && observer;
-  }
+/**
+ * @param {readonly string[]} sources
+ * @param {Reporter} output
+ */
+async function typecheckAutomation(sources, output) {
+  const primary = await verifyProject(
+    await effectiveProject("./tsconfig.json", output),
+    sources.filter((path) => !path.startsWith("scripts/observer/")),
+    output,
+  );
+  const observer = await verifyProject(
+    await effectiveProject("scripts/observer/tsconfig.json", output),
+    sources.filter((path) => path.startsWith("scripts/observer/")),
+    output,
+  );
+  return primary && observer;
+}
+
+/**
+ * @param {ReturnType<typeof inventory>} scope
+ * @param {Reporter} output
+ */
+async function typecheckSolution({ files, configs, sources }, output) {
   // A solution can have no roots and reference arbitrarily named project files.
   // Expand the graph once, without writing build outputs or .tsbuildinfo into the checkout.
   const paths = new Set(configs);
-  /** @type {ReturnType<typeof effectiveProject>[]} */
+  /** @type {Awaited<ReturnType<typeof effectiveProject>>[]} */
   const projects = [];
   for (const path of paths) {
-    const project = effectiveProject(path);
+    const project = await effectiveProject(path, output);
     projects.push(project);
     for (const reference of project.references) {
       paths.add(reference);
@@ -362,7 +393,7 @@ function typecheck({ files, configs, sources }) {
   }
   const missing = sources.filter((file) => !projects.some(({ roots }) => roots.has(file)));
   if (missing.length > 0) {
-    console.error(`tsconfig: missing project roots: ${missing.join(" ")}`);
+    output.errorLine(`tsconfig: missing project roots: ${missing.join(" ")}`);
   }
   const graph = new Set(
     projects.flatMap(({ project, references }) =>
@@ -371,66 +402,107 @@ function typecheck({ files, configs, sources }) {
   );
   const build =
     graph.size > 0
-      ? buildGraph(
+      ? await buildGraph(
           files,
           projects.filter(({ project }) => graph.has(project)),
+          output,
         )
       : undefined;
-  const results = projects.map((project) =>
-    verifyProject(
-      project,
-      sources.filter((file) => project.roots.has(file)),
-      graph.has(project.project) ? build : undefined,
-    ),
-  );
-  return missing.length === 0 && build?.passed !== false && results.every(Boolean);
+  const results = [];
+  for (const project of projects) {
+    results.push(
+      await verifyProject(
+        project,
+        sources.filter((file) => project.roots.has(file)),
+        output,
+        graph.has(project.project) ? build : undefined,
+      ),
+    );
+  }
+  return missing.length === 0 && build?.passed !== false && results.every((result) => result);
 }
 
-/** @param {readonly string[]} sources */
-function lintSources(sources) {
+/** @param {ReturnType<typeof inventory>} scope @param {Reporter} output */
+async function typecheck(scope, output) {
+  return root === automation
+    ? typecheckAutomation(scope.sources, output)
+    : typecheckSolution(scope, output);
+}
+
+/** @param {readonly string[]} sources @param {Reporter} output */
+async function lintSources(sources, output) {
   const config = root === automation ? ["-c", ".oxlintrc.json"] : [];
   const lintArgs = [...config, "--type-aware", ...lintSelection, "--", ...sources];
-  const lintFiles = check("lint scope", oxlint, ["--debug=files", ...lintArgs], true);
+  const lintFiles = await check(output, "lint scope", oxlint, ["--debug=files", ...lintArgs], {
+    quiet: true,
+  });
   const linted = new Set(lintFiles.stdout.trimEnd().split(/\r?\n/));
   const unlinted = sources.filter((file) => !linted.has(file));
   for (const file of unlinted) {
-    console.log(`scope: ${file} is outside the lint selection`);
+    output.log(`scope: ${file} is outside the lint selection`);
   }
-  const lint = check("lint", oxlint, lintArgs).passed;
-  const directives = directivesAbsent(sources);
+  const results = await concurrently(output, [
+    async (report) => (await check(report, "lint", oxlint, lintArgs)).passed,
+    (report) => directivesAbsent(sources, report),
+  ]);
+  const lint = results[0];
+  const directives = results[1];
   if (existsSync(join(root, "oxlint-suppressions.json"))) {
     throw new Error("Remove bulk Oxlint suppressions");
   }
-  return lintFiles.passed && unlinted.length === 0 && lint && directives;
+  return lintFiles.passed && unlinted.length === 0 && lint === true && directives === true;
 }
 
-/** @param {ReturnType<typeof inventory>} scope @param {string} [task] */
-export function checkQuality(scope, task = "all") {
+/**
+ * @param {ReturnType<typeof inventory>} scope
+ * @param {string} [task]
+ * @param {Reporter} [reporter]
+ */
+export async function checkQuality(scope, task = "all", reporter = consoleReporter) {
   const { sources, records } = scope;
   if (!["all", "check", "lint", "format:check"].includes(task)) {
     throw new Error(`Unknown quality check: ${task}`);
   }
   /** @param {string} name */
   const skip = (name) => task !== "all" && task !== name;
-  const compiler = skip("check") || typecheck(scope);
-  if (sources.length === 0) {
-    return compiler;
+  /** @type {((output: Reporter) => Promise<boolean>)[]} */
+  const tasks = [];
+  if (!skip("check")) {
+    tasks.push((output) => typecheck(scope, output));
   }
-  const lint = skip("lint") || lintSources(sources);
-  const config = root === automation ? ["-c", ".oxfmtrc.json"] : [];
-  const format =
-    skip("format:check") ||
-    check("format", tool("oxfmt"), [
-      "--check",
-      ...config,
-      ...selection,
-      "--",
-      ...sources,
-      ...records,
-    ]).passed;
-  return compiler && lint && format;
+  if (sources.length > 0) {
+    if (!skip("lint")) {
+      tasks.push((output) => lintSources(sources, output));
+    }
+    if (!skip("format:check")) {
+      const config = root === automation ? ["-c", ".oxfmtrc.json"] : [];
+      tasks.push(
+        async (output) =>
+          (
+            await check(output, "format", tool("oxfmt"), [
+              "--check",
+              ...config,
+              ...selection,
+              "--",
+              ...sources,
+              ...records,
+            ])
+          ).passed,
+      );
+    }
+  }
+  const results = await concurrently(reporter, tasks);
+  return results.every((passed) => passed);
 }
 
-if (import.meta.main && !checkQuality(inventory(false), process.argv[2])) {
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    if (!(await checkQuality(inventory(false), process.argv[2]))) {
+      process.exitCode = 1;
+    }
+  } catch (error) {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    process.stderr.write(`${failure.stack ?? failure.message}\n`);
+    process.exitCode = 1;
+  }
 }

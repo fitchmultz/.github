@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -233,6 +233,165 @@ export function run(command, args, { quiet = false, ...options } = {}) {
     throw new Error(`${command} exited ${String(result.status)} (${result.signal ?? "no signal"})`);
   }
   return result.stdout;
+}
+
+/**
+ * @typedef {object} Reporter
+ * @property {(text: string) => void} write Write raw text to stdout.
+ * @property {(line: string) => void} log Write one line to stdout.
+ * @property {(text: string) => void} error Write raw text to stderr.
+ * @property {(line: string) => void} errorLine Write one line to stderr.
+ */
+
+/** @type {Reporter} */
+export const consoleReporter = {
+  write: (text) => {
+    process.stdout.write(text);
+  },
+  log: (line) => {
+    console.log(line);
+  },
+  error: (text) => {
+    process.stderr.write(text);
+  },
+  errorLine: (line) => {
+    console.error(line);
+  },
+};
+
+/**
+ * Buffers stdout and stderr independently so concurrent checks can replay deterministic output.
+ * @returns {{ reporter: Reporter, replay: (target: Reporter) => void }}
+ */
+export function bufferedReporter() {
+  /** @type {string[]} */
+  const stdout = [];
+  /** @type {string[]} */
+  const stderr = [];
+  return {
+    reporter: {
+      write: (text) => {
+        if (text !== "") {
+          stdout.push(text);
+        }
+      },
+      log: (line) => {
+        stdout.push(`${line}\n`);
+      },
+      error: (text) => {
+        if (text !== "") {
+          stderr.push(text);
+        }
+      },
+      errorLine: (line) => {
+        stderr.push(`${line}\n`);
+      },
+    },
+    replay: (target) => {
+      const out = stdout.join("");
+      const err = stderr.join("");
+      if (out !== "") {
+        target.write(out);
+      }
+      if (err !== "") {
+        target.error(err);
+      }
+    },
+  };
+}
+
+/**
+ * Runs tasks concurrently and replays each task's buffered output in task order.
+ * Every task settles and every output replays before the first failure in task order is thrown.
+ * @template T
+ * @param {Reporter} target
+ * @param {readonly ((reporter: Reporter) => Promise<T>)[]} tasks
+ * @returns {Promise<T[]>}
+ */
+export async function concurrently(target, tasks) {
+  const buffers = tasks.map(() => bufferedReporter());
+  const outcomes = await Promise.allSettled(
+    tasks.map(async (task, index) => {
+      const buffer = buffers[index];
+      assert.ok(buffer !== undefined, "Missing buffered reporter");
+      return task(buffer.reporter);
+    }),
+  );
+  /** @type {T[]} */
+  const values = [];
+  /** @type {Error | undefined} */
+  let failure;
+  for (const [index, outcome] of outcomes.entries()) {
+    const buffer = buffers[index];
+    if (buffer !== undefined) {
+      buffer.replay(target);
+    }
+    if (outcome.status === "fulfilled") {
+      values.push(outcome.value);
+    } else if (failure === undefined) {
+      failure = toFailure(outcome.reason);
+    }
+  }
+  if (failure !== undefined) {
+    throw failure;
+  }
+  return values;
+}
+
+/**
+ * @param {unknown} reason
+ * @returns {Error}
+ */
+const toFailure = (reason) => (reason instanceof Error ? reason : new Error(String(reason)));
+
+/**
+ * @typedef {object} CapturedResult
+ * @property {number | null} status
+ * @property {NodeJS.Signals | null} signal
+ * @property {string} stdout
+ * @property {string} stderr
+ * @property {Error | undefined} error
+ */
+
+/**
+ * Spawns a command asynchronously and buffers stdout and stderr.
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, input?: string, timeout?: number }} [options]
+ * @returns {Promise<CapturedResult>}
+ */
+export function spawnCapture(command, args, options = {}) {
+  const timeout =
+    options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
+  return new Promise((complete) => {
+    const child = execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd,
+        env: options.env,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        timeout,
+      },
+      (error, stdout, stderr) => {
+        const exitFailure = error !== null && typeof error.code === "number";
+        const failed = error !== null && !exitFailure;
+        complete({
+          status: failed ? null : child.exitCode,
+          signal: child.signalCode,
+          stdout: typeof stdout === "string" ? stdout : "",
+          stderr: typeof stderr === "string" ? stderr : "",
+          error: failed ? error : undefined,
+        });
+      },
+    );
+    const stdin = child.stdin;
+    if (stdin !== null) {
+      stdin.on("error", () => undefined);
+      stdin.end(options.input);
+    }
+  });
 }
 
 /**

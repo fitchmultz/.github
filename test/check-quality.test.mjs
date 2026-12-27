@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { readObject, readRecord, writeJson } from "../scripts/common.mjs";
+import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/common.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const hasToolchain =
@@ -165,7 +165,7 @@ await test(
 await test(
   "strict quality gate rejects @ts-* suppression comments and disable directives in checked .mjs files",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
-  (t) => {
+  async (t) => {
     const { originalCommon, runQuality, observerPath } = qualityFixture(t);
 
     const allowed = runQuality(`// @ts-check\n${originalCommon}`);
@@ -194,8 +194,17 @@ await test(
       },
     ];
 
-    for (const { name, content } of rejected) {
-      const result = runQuality(content);
+    const rejectedResults = await Promise.all(
+      rejected.map(async ({ name, content }) => {
+        const fixture = qualityFixture(t);
+        writeFileSync(join(fixture.root, "scripts/common.mjs"), content);
+        const result = await spawnCapture(process.execPath, ["scripts/check-quality.mjs"], {
+          cwd: fixture.root,
+        });
+        return { name, result };
+      }),
+    );
+    for (const { name, result } of rejectedResults) {
       assert.equal(result.status, 1, `${name} must fail check:quality\n${result.stdout}`);
       assert.match(result.stdout, /^lint: exit 1$/m, `${name} must fail lint\n${result.stdout}`);
       assert.match(

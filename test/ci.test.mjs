@@ -67,6 +67,27 @@ await test("static selects only a different, exact npm pin before installing and
   }
 });
 
+await test("fork-package cache keys hash every pack-fork script input instead of the workflow revision", () => {
+  const source = readFileSync(new URL("../scripts/pack-fork.mjs", import.meta.url), "utf8");
+  const imports = [...source.matchAll(/from "(\.[^"]+)"/g)].flatMap((match) =>
+    match[1] === undefined ? [] : [match[1]],
+  );
+  assert.ok(imports.includes("./common.mjs"));
+  for (const workflow of ["pi-compatibility.yml", "npm-release-prepare.yml"]) {
+    const text = readFileSync(new URL(`../.github/workflows/${workflow}`, import.meta.url), "utf8");
+    const key = text.match(/^\s+key: (pi-fork-[^\n]+)$/m)?.[1];
+    assert.ok(key !== undefined && key !== "");
+    assert.doesNotMatch(key, /automation-ref|workflow_sha/);
+    for (const input of [
+      "automation/package.json",
+      "automation/scripts/pack-fork.mjs",
+      ...imports.map((path) => `automation/scripts/${path.slice(2)}`),
+    ]) {
+      assert.ok(key.includes(input), `${workflow} cache key must hash ${input}`);
+    }
+  }
+});
+
 const gate = {
   SCOPE: "success",
   HOSTS: "success",
