@@ -39,8 +39,9 @@ function parseHttpDate(value) {
     return;
   }
   const date = new Date(timestamp);
+  const utcYear = date.getUTCFullYear();
   const canonical = date.toUTCString();
-  if (value === canonical) {
+  if (utcYear >= 0 && utcYear <= 9999 && value === canonical) {
     return timestamp;
   }
   // Date.parse normalizes impossible dates and times instead of rejecting them;
