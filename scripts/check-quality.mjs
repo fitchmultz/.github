@@ -347,8 +347,15 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
   const disabled = [
     ...[
       "strict",
+      "noUnusedLocals",
+      "noUnusedParameters",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride",
       "noUncheckedIndexedAccess",
       "exactOptionalPropertyTypes",
+      "noUncheckedSideEffectImports",
+      "forceConsistentCasingInFileNames",
       "erasableSyntaxOnly",
     ].filter((option) => options[option] !== true),
     ...(readArray(options.lib ?? [], configMessage).includes("esnext.disposable")

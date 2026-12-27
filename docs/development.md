@@ -13,7 +13,7 @@ npm test
 npm run check:renovate
 npm run check:quality
 git ls-files -z '*.sh' | xargs -0 shellcheck
-actionlint -shellcheck "$(command -v shellcheck)" -ignore 'property "workflow_(sha|repository)" is not defined'
+actionlint -shellcheck "$(command -v shellcheck)" -ignore 'property "workflow_(sha|repository)" is not defined' -ignore 'unexpected key "queue" for "concurrency" section'
 node scripts/check-baseline.mjs
 PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native
 
@@ -32,7 +32,7 @@ Use ShellCheck 0.12.0 and actionlint 1.7.12. The baseline installation test also
 
 ## Strict quality scope
 
-Run `npm run check:quality` from the root after the frozen install. It uses the same Git inventory as local qualification: tracked files on disk and new, unignored files. It checks those paths against the original TypeScript project roots and Oxlint’s native file selection. For diagnostics, each compiler project starts from its Git inputs and follows imports, so an ignored scratch file is checked only if the project depends on it. The gate also runs semantic lint, rejects disable directives and checks formatting. Keep lint and compiler suppressions out of maintained code. There is no generated baseline.
+Run `npm run check:quality` from the root after the frozen install. It uses the same Git inventory as local qualification: tracked files on disk and new, unignored files. It checks those paths against the original TypeScript project roots and Oxlint’s native file selection. For diagnostics, each compiler project starts from its Git inputs and follows imports, so an ignored scratch file is checked only if the project depends on it. The gate also runs semantic lint, rejects disable directives, and checks formatting. Only [documented negative type tests](code-quality.md#this-repository) may suppress expected compiler errors. There is no generated baseline.
 
 The [quality record](code-quality.md) maps the root and observer projects. Keep production tools, fixtures and tests in their owning project. The CLI copies the observer and its model into the disposable profile; runtime SDK resolution belongs to the selected host, never the development installation. Refresh the [upstream fork fixture](../test/fixtures/fork-pack/README.md) only from its source.
 

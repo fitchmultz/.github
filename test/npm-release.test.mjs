@@ -609,6 +609,7 @@ await test("package-specific release qualifications cannot be bypassed by the sh
   for (const packageName of [
     "pi-subagents",
     "pi-agent-browser-native",
+    "pi-apply-edits",
     "pi-oracle",
     "pi-cursor-sdk",
     "pi-zai-mcp",

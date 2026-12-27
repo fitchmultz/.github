@@ -22,7 +22,7 @@ const ruff = process.env.RUFF ?? "ruff";
  * @param {Reporter} report
  * @param {string} command
  * @param {readonly string[]} args
- * @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number }} [options]
+ * @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number, env?: NodeJS.ProcessEnv }} [options]
  * @returns {Promise<string>}
  */
 async function run(report, command, args, { quiet = false, timeout = 600_000, ...options } = {}) {
@@ -102,6 +102,9 @@ async function checkShell(files, report) {
         shellcheck,
         "-ignore",
         'property "workflow_(sha|repository)" is not defined',
+        // actionlint 1.7.12: https://github.com/rhysd/actionlint/issues/657
+        "-ignore",
+        'unexpected key "queue" for "concurrency" section',
         ...workflows,
       ]);
     });
@@ -111,24 +114,26 @@ async function checkShell(files, report) {
 
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkRust(files, report) {
+  const env = { ...process.env, CARGO_BUILD_WARNINGS: "deny" };
   /** @type {Set<string>} */
   const workspaces = new Set();
   for (const file of files.filter((path) => basename(path) === "Cargo.toml")) {
     const manifest = (
       await run(report, "cargo", ["locate-project", "--workspace", "--message-format", "plain"], {
         cwd: dirname(file),
+        env,
         quiet: true,
       })
     ).trim();
     workspaces.add(dirname(manifest));
   }
   for (const cwd of workspaces) {
-    await run(report, "cargo", ["fmt", "--all", "--check"], { cwd });
+    await run(report, "cargo", ["fmt", "--all", "--check"], { cwd, env });
     await run(
       report,
       "cargo",
       ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
-      { cwd, timeout: 0 },
+      { cwd, env, timeout: 0 },
     );
   }
 }

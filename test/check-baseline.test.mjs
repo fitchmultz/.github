@@ -23,8 +23,15 @@ const options = { skip: !installed && "Runs in configuration after npm ci" };
 const link = "https://fitchhub.com/standards/agent-baseline.md";
 const compilerOptions = {
   strict: true,
+  noUnusedLocals: true,
+  noUnusedParameters: true,
+  noImplicitReturns: true,
+  noFallthroughCasesInSwitch: true,
+  noImplicitOverride: true,
   noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true,
+  noUncheckedSideEffectImports: true,
+  forceConsistentCasingInFileNames: true,
   erasableSyntaxOnly: true,
   lib: ["es2024", "ESNext.Disposable"],
 };
@@ -113,11 +120,12 @@ await test(
       "tsconfig.json",
       JSON.stringify({
         compilerOptions: { ...compilerOptions, allowJs: true, checkJs: true, noEmit: true },
-        files: ["index.ts", "module.mjs"],
+        files: ["index.ts", "module.mjs", "index.test-d.ts"],
       }),
     );
     track("index.ts", "export const value: number = 1;\n");
     track("module.mjs", "export const value = 1;\n");
+    track("index.test-d.ts", '// @ts-expect-error Requires a number\nMath.abs("bad");\n');
     run(0);
     track("module.mjs", "// @ts-nocheck\nexport const value = 1;\n");
     assert.match(run(1), /ban-ts-comment/);
@@ -133,7 +141,7 @@ await test(
   (t) => {
     const { track, run } = checkout(t);
     track("AGENTS.md", link);
-    track(".oxlintrc.json", '{"rules":{"no-unused-vars":"off","no-control-regex":"off"}}');
+    track(".oxlintrc.json", '{"rules":{"no-control-regex":"off"}}');
     track(
       "tsconfig.json",
       JSON.stringify({
@@ -142,7 +150,6 @@ await test(
       }),
     );
     const source =
-      "const unused = 1;\n" +
       "const pattern = /[\\x00-\\x1f]/;\n" +
       'export const value: number = pattern.test("a") ? 1 : 2;\n';
     track("index.ts", source);
@@ -440,7 +447,8 @@ await test(
     track(".github/actions/nested/action.yaml", `${action}        echo $1\n`);
     assert.match(run(1), /SC2086/);
     track(".github/actions/nested/action.yaml", `${action}        echo "$1"\n`);
-    const workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n";
+    const workflow =
+      "on: push\nconcurrency:\n  group: build\n  queue: max\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n";
     track(".github/workflows/ci.yml", `${workflow}      - run: echo $1\n`);
     assert.match(run(1), /SC2086/);
     track(".github/workflows/ci.yml", `${workflow}      - run: echo "$1"\n`);
@@ -457,10 +465,8 @@ await test(
     const { cwd, track, run } = checkout(t);
     track("AGENTS.md", link);
     track("native/Cargo.toml", '[workspace]\nmembers = ["lib"]\nresolver = "2"\n');
-    track(
-      "native/lib/Cargo.toml",
-      '[package]\nname = "example"\nversion = "0.1.0"\nedition = "2021"\n',
-    );
+    const manifest = '[package]\nname = "example"\nversion = "0.1.0"\nedition = "2021"\n';
+    track("native/lib/Cargo.toml", manifest);
     track("native/lib/src/lib.rs", "pub fn example() { let unused = 1; }\n");
     execFileSync("cargo", ["generate-lockfile", "--offline"], { cwd: join(cwd, "native") });
     execFileSync("git", ["add", "native/Cargo.lock"], { cwd });
@@ -468,6 +474,9 @@ await test(
     track("native/lib/src/lib.rs", "pub fn example() {\n    let unused = 1;\n}\n");
     assert.match(run(1), /unused variable/);
     track("native/lib/src/lib.rs", "pub fn example() {}\n");
+    track("native/lib/Cargo.toml", `${manifest}[lints.cargo]\nnonexistent_lint = "deny"\n`);
+    assert.match(run(1), /warnings are denied by `build.warnings`/);
+    track("native/lib/Cargo.toml", manifest);
     track("tools/example.py", "import sys\n");
     assert.match(run(1), /F401/);
     track("tools/example.py", "value=1\n");

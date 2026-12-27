@@ -145,15 +145,9 @@ jobs:
             extension/package-lock.json
             extension/package.json
       - &linux-setup
-        name: Configure Linux runner
-        if: runner.os == 'Linux'
-        run: |
-          # Isolated self-hosted VMs block direct UDP DNS (apt/HTTPS use the host proxy) and need overcommit for Oxlint's sparse virtual arenas.
-          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-            bash automation/scripts/setup-linux-dns.sh
-          else
-            sudo sysctl -w vm.overcommit_memory=1
-          fi
+        name: Configure hosted Linux DNS
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: bash automation/scripts/setup-linux-dns.sh
       - &apt-installer
         name: Check out the workflow's APT installer for pinned automation
         id: apt-installer

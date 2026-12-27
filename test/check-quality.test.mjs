@@ -76,6 +76,18 @@ await test(
     const { root, originalCommon, runQuality, writeProject } = qualityFixture(t);
     const config = join(root, "tsconfig.json");
     const primary = readObject(config);
+    const required = [
+      "noUnusedLocals",
+      "noUnusedParameters",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride",
+      "noUncheckedSideEffectImports",
+      "forceConsistentCasingInFileNames",
+    ];
+    for (const option of required) {
+      delete readRecord(primary.compilerOptions)[option];
+    }
     delete readRecord(primary.compilerOptions).exactOptionalPropertyTypes;
     delete readRecord(primary.compilerOptions).erasableSyntaxOnly;
     readRecord(primary.compilerOptions).lib = ["ES2024"];
@@ -92,6 +104,9 @@ await test(
     const result = runQuality(originalCommon);
     assert.equal(result.status, 1, result.stdout);
     assert.doesNotMatch(result.stdout, /: exit [^0]/);
+    for (const option of required) {
+      assert.ok(result.stdout.includes(option), result.stdout);
+    }
     assert.match(
       result.stdout,
       /^\.\/tsconfig\.json: .*exactOptionalPropertyTypes.*erasableSyntaxOnly.*ESNext\.Disposable/m,
@@ -159,6 +174,35 @@ await test(
     assert.match(changed.stdout, /\.github\/actions\/new tool\.mjs/);
     assert.match(changed.stdout, /docs\/scratch\.mjs.*Cannot find name 'missingName'/);
     assert.match(changed.stdout, /^lint: exit 1$/m);
+  },
+);
+
+await test(
+  "only dedicated negative type tests can explain an expected error",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { root, originalCommon, runQuality } = qualityFixture(t);
+    for (const suffix of ["test-d", "spec-d"]) {
+      for (const extension of ["ts", "mts", "cts"]) {
+        writeFileSync(
+          join(root, `example.${suffix}.${extension}`),
+          '// @ts-expect-error Not number\nMath.abs("bad");\n',
+        );
+      }
+    }
+    const allowed = runQuality(originalCommon);
+    assert.equal(allowed.status, 0, `${allowed.stdout}\n${allowed.stderr}`);
+    writeFileSync(
+      join(root, "example.test.ts"),
+      '// @ts-expect-error Not number\nMath.abs("bad");\n',
+    );
+    writeFileSync(
+      join(root, "example.spec-d.ts"),
+      '// @TS-NOCHECK\n// @ts-expect-error Too short\nMath.abs("bad");\n/* @ts-expect-error Not number\n * @ts-ignore */\n',
+    );
+    const rejected = runQuality(originalCommon);
+    assert.equal(rejected.status, 1, rejected.stdout);
+    assert.equal(rejected.stdout.match(/repo-policy.*ban-ts-comment/g)?.length, 4, rejected.stdout);
   },
 );
 

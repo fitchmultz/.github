@@ -24,6 +24,7 @@
     "kind": "extension",
     "npmPackage": "@fitchmultz/pi-apply-edits",
     "npmRelease": "automatic",
+    "releaseQualification": true,
     "nodes": ["24", "26"],
     "extraPlatforms": ["macos-latest"],
     "contractTimeoutMs": { "linux": 1200000, "darwin": 1800000 }

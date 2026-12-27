@@ -47,20 +47,18 @@ for (const file of ["package.json", "package-lock.json"]) {
     `Installer input differs from exact source: ${file}`,
   );
 }
-/** @param {unknown} value @returns {value is (options:Record<string,unknown>)=>unknown} */
-const isOperation = (value) => typeof value === "function";
-/** @param {string} file @param {string} name */
-async function forkOperation(file, name) {
+/** @param {string} file @param {string} name @param {Record<string, unknown>} options */
+async function forkOperation(file, name, options) {
   const api = readRecord(await import(pathToFileURL(join(source, "scripts", file)).href));
   const operation = api[name];
-  assert.ok(isOperation(operation), `Missing fork operation: ${name}`);
-  return operation;
+  assert.ok(typeof operation === "function", `Missing fork operation: ${name}`);
+  return readRecord(Reflect.apply(operation, undefined, [options]));
 }
-const produceArtifactSet = await forkOperation("package-artifacts.mjs", "produceArtifactSet");
-const wireConsumer = await forkOperation("local-package-install.mjs", "wireConsumer");
-const artifactSet = readRecord(
-  produceArtifactSet({ repoRoot: source, outDir: output, build: false }),
-);
+const artifactSet = await forkOperation("package-artifacts.mjs", "produceArtifactSet", {
+  repoRoot: source,
+  outDir: output,
+  build: false,
+});
 assert.deepEqual(artifactSet.source, { commit: ref, dirty: false });
 const packages = records(artifactSet.packages).map((pkg) => ({
   name: string(pkg.name),
@@ -74,9 +72,11 @@ for (const file of ["package.json", "package-lock.json"]) {
   copyFileSync(join(source, installSource, file), join(output, "install-lock", file));
 }
 copyFileSync(join(output, "install-lock/package.json"), join(output, "package.json"));
-const manifest = readRecord(
-  wireConsumer({ artifactSet, consumerDirectory: output, packageNames: [codingAgent] }),
-);
+const manifest = await forkOperation("local-package-install.mjs", "wireConsumer", {
+  artifactSet,
+  consumerDirectory: output,
+  packageNames: [codingAgent],
+});
 const lock = readObject(join(output, "install-lock/package-lock.json"));
 const installed = readRecord(lock.packages);
 readRecord(installed[""]).dependencies = manifest.dependencies;
