@@ -314,24 +314,53 @@ await test(
       parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
     );
     const steps = records(readRecord(readRecord(workflow.jobs).baseline).steps);
-    const command = string(steps.find((step) => step.name === "Resolve Node.js version")?.run);
+    const resolveIndex = steps.findIndex((step) => step.name === "Resolve Node.js version");
+    const command = string(steps[resolveIndex]?.run);
+    const automationSetupIndex = steps.findIndex(
+      (step) => step.name === "Use Node.js 26 for the baseline automation",
+    );
+    const automationInstallIndex = steps.findIndex(
+      (step) => step.name === "Install the pinned quality tools",
+    );
+    assert.ok(automationSetupIndex >= 0 && automationSetupIndex < resolveIndex);
+    assert.ok(automationInstallIndex >= 0 && automationInstallIndex < resolveIndex);
+    assert.match(
+      string(steps.find((step) => step.id === "automation_node")?.run),
+      /AUTOMATION_NODE="\$\(command -v node\)"/,
+    );
+    assert.match(
+      string(steps.find((step) => step.name === "Check tracked sources")?.run),
+      /steps\.automation_node\.outputs\.node/,
+    );
+    assert.match(command, /"\$AUTOMATION_NODE" -e/);
+    assert.doesNotMatch(command, /\b(?:python3|jq)\b/);
     /** @param {string} name @returns {string} */
     const directory = (name) => {
       const path = join(cwd, name);
       mkdirSync(path);
       return path;
     };
-    /** @param {string} path @param {string} [requested] */
-    const resolve = (path, requested = "") => {
+    /** @param {string} path @param {string} [requested] @param {NodeJS.ProcessEnv} [env] */
+    const execute = (path, requested = "", env = {}) => {
       const output = join(path, "github-output");
       writeFileSync(output, "");
-      const result = spawnSync("bash", ["-eo", "pipefail", "-c", command], {
+      return spawnSync("bash", ["-eo", "pipefail", "-c", command], {
         cwd: path,
-        env: { ...process.env, GITHUB_OUTPUT: output, REQUESTED_NODE_VERSION: requested },
+        env: {
+          ...process.env,
+          AUTOMATION_NODE: process.execPath,
+          GITHUB_OUTPUT: output,
+          REQUESTED_NODE_VERSION: requested,
+          ...env,
+        },
         encoding: "utf8",
       });
+    };
+    /** @param {string} path @param {string} [requested] */
+    const resolve = (path, requested = "") => {
+      const result = execute(path, requested);
       assert.equal(result.status, 0, result.stderr);
-      return readFileSync(output, "utf8");
+      return readFileSync(join(path, "github-output"), "utf8");
     };
     const nvmrc = directory("nvmrc");
     writeFileSync(join(nvmrc, ".nvmrc"), "lts/*\n# alias\n");
@@ -363,6 +392,33 @@ await test(
       }),
     );
     assert.equal(resolve(runtimeWhitespace), "version=24\n");
+    const runtimeObject = directory("runtime-object");
+    writeFileSync(
+      join(runtimeObject, "package.json"),
+      JSON.stringify({
+        devEngines: { runtime: { name: "node", version: " 22 " } },
+        engines: { node: "24" },
+      }),
+    );
+    assert.equal(resolve(runtimeObject), "version=22\n");
+    const runtimeObjectWhitespace = directory("runtime-object-whitespace");
+    writeFileSync(
+      join(runtimeObjectWhitespace, "package.json"),
+      JSON.stringify({
+        devEngines: { runtime: { name: "node", version: "   " } },
+        engines: { node: "20" },
+      }),
+    );
+    assert.equal(resolve(runtimeObjectWhitespace), "version=20\n");
+    const declaredAbsent = directory("declared-absent");
+    writeFileSync(join(declaredAbsent, "package.json"), JSON.stringify({ name: "fixture" }));
+    assert.equal(resolve(declaredAbsent), "version=26\n");
+    const invalid = directory("invalid");
+    writeFileSync(join(invalid, "package.json"), '{"engines":');
+    const invalidResult = execute(invalid);
+    assert.notEqual(invalidResult.status, 0);
+    assert.match(invalidResult.stderr, /Invalid package\.json/);
+    assert.equal(readFileSync(join(invalid, "github-output"), "utf8"), "");
     const explicit = directory("explicit");
     assert.equal(resolve(explicit, "lts/*"), "version=lts/*\n");
   },
