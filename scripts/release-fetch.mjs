@@ -6,32 +6,16 @@ const RETRY_AFTER_STATUSES = new Set([429, 503]);
 const RETRY_BASE_DELAY_MS = 500;
 const RETRY_MAX_DELAY_MS = 8_000;
 const MAX_RETRIES = 4;
-const WEEKDAY = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)";
-const LONG_WEEKDAY = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)";
-const MONTH_NAMES = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
+const LONG_WEEKDAYS = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
 ];
-const MONTH = `(${MONTH_NAMES.join("|")})`;
-const DAY = "(0[1-9]|[12]\\d|3[01])";
-const TIME = "([01]\\d|2[0-3]):([0-5]\\d):([0-5]\\d)";
-const IMF_FIXDATE = new RegExp(`^${WEEKDAY}, ${DAY} ${MONTH} (\\d{4}) ${TIME} GMT$`);
-const RFC850_DATE = new RegExp(`^${LONG_WEEKDAY}, ${DAY}-${MONTH}-(\\d{2}) ${TIME} GMT$`);
-const ASCTIME_DATE = new RegExp(
-  `^${WEEKDAY} ${MONTH} (0[1-9]|[12]\\d|3[01]| \\d) ${TIME} (\\d{4})$`,
-);
 
-/** @typedef {{ year: number, month: number, day: number, hour: number, minute: number, second: number }} DateParts */
 /** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined }} ReleaseRequest */
 
 /** @param {string} service @param {string|URL} input */
@@ -46,61 +30,33 @@ function requestUrl(service, input) {
   return url;
 }
 
-/**
- * @param {DateParts} parts
- * @returns {number|undefined}
- */
-function utcDateTimestamp({ year, month, day, hour, minute, second }) {
-  const timestamp = Date.UTC(year, month, day, hour, minute, second);
-  const date = new Date(timestamp);
-  const matches =
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month &&
-    date.getUTCDate() === day &&
-    date.getUTCHours() === hour &&
-    date.getUTCMinutes() === minute &&
-    date.getUTCSeconds() === second;
-  return matches ? timestamp : undefined;
-}
-
 /** @param {string} value @returns {number|undefined} */
 function parseHttpDate(value) {
-  const imf = IMF_FIXDATE.exec(value);
-  if (imf !== null) {
-    return utcDateTimestamp({
-      year: Number(imf[3]),
-      month: MONTH_NAMES.indexOf(String(imf[2])),
-      day: Number(String(imf[1]).trim()),
-      hour: Number(imf[4]),
-      minute: Number(imf[5]),
-      second: Number(imf[6]),
-    });
+  // RFC 9110 asctime-date omits the zone and is defined in GMT.
+  const candidate = value.endsWith("GMT") ? value : `${value} GMT`;
+  const timestamp = Date.parse(candidate);
+  if (Number.isNaN(timestamp)) {
+    return;
   }
-  const rfc850 = RFC850_DATE.exec(value);
-  if (rfc850 !== null) {
-    const shortYear = Number(rfc850[3]);
-    const year = (shortYear < 50 ? 2000 : 1900) + shortYear;
-    return utcDateTimestamp({
-      year,
-      month: MONTH_NAMES.indexOf(String(rfc850[2])),
-      day: Number(String(rfc850[1]).trim()),
-      hour: Number(rfc850[4]),
-      minute: Number(rfc850[5]),
-      second: Number(rfc850[6]),
-    });
+  const date = new Date(timestamp);
+  const canonical = date.toUTCString();
+  if (value === canonical) {
+    return timestamp;
   }
-  const asctime = ASCTIME_DATE.exec(value);
-  if (asctime !== null) {
-    return utcDateTimestamp({
-      year: Number(asctime[6]),
-      month: MONTH_NAMES.indexOf(String(asctime[1])),
-      day: Number(String(asctime[2]).trim()),
-      hour: Number(asctime[3]),
-      minute: Number(asctime[4]),
-      second: Number(asctime[5]),
-    });
-  }
-  return;
+  // Date.parse normalizes impossible dates and times instead of rejecting them;
+  // accept only legacy HTTP-date renderings of the parsed UTC instant.
+  const weekday = canonical.slice(0, 3);
+  const day = canonical.slice(5, 7);
+  const month = canonical.slice(8, 11);
+  const year = canonical.slice(12, 16);
+  const time = canonical.slice(17, 25);
+  const longWeekday = LONG_WEEKDAYS[date.getUTCDay()] ?? "";
+  const asctime = `${weekday} ${month} ${day} ${time} ${year}`;
+  const spacePaddedAsctime = `${weekday} ${month} ${day.replace(/^0/, " ")} ${time} ${year}`;
+  const rfc850 = `${longWeekday}, ${day}-${month}-${year.slice(2)} ${time} GMT`;
+  return value === asctime || value === spacePaddedAsctime || value === rfc850
+    ? timestamp
+    : undefined;
 }
 
 /**
