@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -233,6 +233,181 @@ export function run(command, args, { quiet = false, ...options } = {}) {
     throw new Error(`${command} exited ${String(result.status)} (${result.signal ?? "no signal"})`);
   }
   return result.stdout;
+}
+
+/**
+ * @typedef {object} Reporter
+ * @property {(text: string) => void} write Write raw text to stdout.
+ * @property {(line: string) => void} log Write one line to stdout.
+ * @property {(text: string) => void} error Write raw text to stderr.
+ * @property {(line: string) => void} errorLine Write one line to stderr.
+ */
+
+/** @type {Reporter} */
+export const consoleReporter = {
+  write: (text) => {
+    process.stdout.write(text);
+  },
+  log: (line) => {
+    console.log(line);
+  },
+  error: (text) => {
+    process.stderr.write(text);
+  },
+  errorLine: (line) => {
+    console.error(line);
+  },
+};
+
+/**
+ * Buffers stdout and stderr independently so concurrent checks can replay deterministic output.
+ * @returns {{ reporter: Reporter, replay: (target: Reporter) => void }}
+ */
+export function bufferedReporter() {
+  /** @type {string[]} */
+  const stdout = [];
+  /** @type {string[]} */
+  const stderr = [];
+  return {
+    reporter: {
+      write: (text) => {
+        if (text !== "") {
+          stdout.push(text);
+        }
+      },
+      log: (line) => {
+        stdout.push(`${line}\n`);
+      },
+      error: (text) => {
+        if (text !== "") {
+          stderr.push(text);
+        }
+      },
+      errorLine: (line) => {
+        stderr.push(`${line}\n`);
+      },
+    },
+    replay: (target) => {
+      const out = stdout.join("");
+      const err = stderr.join("");
+      if (out !== "") {
+        target.write(out);
+      }
+      if (err !== "") {
+        target.error(err);
+      }
+    },
+  };
+}
+
+/**
+ * @template T
+ * @param {Promise<T>} promise
+ * @returns {Promise<{ ok: true, value: T } | { ok: false, error: Error }>}
+ */
+async function settle(promise) {
+  try {
+    return { ok: true, value: await promise };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+  }
+}
+
+/**
+ * Runs tasks concurrently and replays each task's buffered output in task order.
+ * Every task settles and every output replays before the first failure in task order is thrown.
+ * @template T
+ * @param {Reporter} target
+ * @param {readonly ((reporter: Reporter) => Promise<T>)[]} tasks
+ * @returns {Promise<T[]>}
+ */
+export async function concurrently(target, tasks) {
+  const pending = tasks.map((task) => {
+    const { reporter, replay } = bufferedReporter();
+    return { replay, settled: settle(task(reporter)) };
+  });
+  const outcomes = await Promise.all(
+    pending.map(async ({ replay, settled }) => ({ replay, outcome: await settled })),
+  );
+  /** @type {T[]} */
+  const values = [];
+  /** @type {Error | undefined} */
+  let failure;
+  for (const { replay, outcome } of outcomes) {
+    replay(target);
+    if (outcome.ok) {
+      values.push(outcome.value);
+    } else if (failure === undefined) {
+      failure = outcome.error;
+    }
+  }
+  if (failure !== undefined) {
+    throw failure;
+  }
+  return values;
+}
+
+/**
+ * @typedef {object} CapturedResult
+ * @property {number | null} status
+ * @property {NodeJS.Signals | null} signal
+ * @property {string} stdout
+ * @property {string} stderr
+ * @property {Error | undefined} error
+ */
+
+/**
+ * Spawns a command asynchronously and buffers stdout and stderr.
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, input?: string, timeout?: number }} [options]
+ * @returns {Promise<CapturedResult>}
+ */
+export async function spawnCapture(command, args, options = {}) {
+  const timeout =
+    options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["pipe", "pipe", "pipe"],
+    timeout,
+  });
+  /** @type {Buffer[]} */
+  const stdout = [];
+  /** @type {Buffer[]} */
+  const stderr = [];
+  /**
+   * @param {Buffer[]} chunks
+   * @returns {(chunk: Buffer) => void}
+   */
+  const collect = (chunks) => (chunk) => {
+    chunks.push(chunk);
+  };
+  child.stdout.on("data", collect(stdout));
+  child.stderr.on("data", collect(stderr));
+  child.stdin.on("error", () => undefined);
+  /**
+   * @type {Promise<{
+   *   status: number | null,
+   *   signal: NodeJS.Signals | null,
+   *   error: Error | undefined
+   * }>}
+   */
+  const closed = new Promise((complete) => {
+    child.once("error", (error) => {
+      complete({ status: null, signal: null, error });
+    });
+    child.once("close", (status, signal) => {
+      complete({ status, signal, error: undefined });
+    });
+  });
+  child.stdin.end(options.input);
+  const result = await closed;
+  return {
+    ...result,
+    stdout: Buffer.concat(stdout).toString("utf8"),
+    stderr: Buffer.concat(stderr).toString("utf8"),
+  };
 }
 
 /**

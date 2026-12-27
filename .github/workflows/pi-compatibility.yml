@@ -316,7 +316,7 @@ jobs:
         id: package-cache
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ inputs.automation-ref || job.workflow_sha }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/catalog/sources.snapshot.json.br', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
+          key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ steps.fork.outputs.commit }}-${{ hashFiles('automation/package.json', 'automation/scripts/pack-fork.mjs', 'automation/scripts/common.mjs') }}-${{ hashFiles('fork/package-lock.json', 'fork/packages/ai/catalog/sources.snapshot.json.br', 'fork/packages/ai/src/providers/data/[!.]*.json') }}
       - name: Use the reviewed npm version
         if: steps.package-cache.outputs.cache-hit != 'true'
         run: &reviewed-npm |
@@ -402,9 +402,13 @@ jobs:
       - name: Install native offline test prerequisites (macOS)
         if: runner.os == 'macOS'
         run: |
-          for tool in fd ripgrep zstd; do
-            brew list "$tool" >/dev/null 2>&1 || brew install "$tool"
-          done
+          missing=()
+          command -v fd >/dev/null 2>&1 || missing+=(fd)
+          command -v rg >/dev/null 2>&1 || missing+=(ripgrep)
+          command -v zstd >/dev/null 2>&1 || missing+=(zstd)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"
+          fi
       - *skills-assets
       - *skills-cache
       - *skills-install

@@ -16,10 +16,17 @@ import test from "node:test";
 
 const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.url));
 
-/** @param {import("node:test").TestContext} t @param {{systemd?:boolean,hosted?:boolean,updateStatus?:number,useLockRoot?:boolean,installed?:Record<string,string>|null}} [options] */
+/** @param {import("node:test").TestContext} t @param {{systemd?:boolean,hosted?:boolean,updateStatus?:number,useLockRoot?:boolean,installed?:Record<string,string>|null,installFailures?:number}} [options] */
 function harness(
   t,
-  { systemd = true, hosted = false, updateStatus = 0, useLockRoot = true, installed = null } = {},
+  {
+    systemd = true,
+    hosted = false,
+    updateStatus = 0,
+    useLockRoot = true,
+    installed = null,
+    installFailures = 0,
+  } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "pi-apt-install-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -79,7 +86,15 @@ esac`,
   writeTool(
     "apt-get",
     `printf 'apt-get %s\\n' "$*" >> "${log}"
-if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi`,
+if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi
+if [[ "$*" == *" install "* ]]; then
+  count_file="${log}-installs"
+  count=0
+  if [[ -f "$count_file" ]]; then read -r count < "$count_file"; fi
+  count=$((count + 1))
+  printf '%s\\n' "$count" > "$count_file"
+  if (( count <= ${installFailures} )); then exit 100; fi
+fi`,
   );
   if (installed !== null) {
     const statusFile = join(root, "dpkg-status.tsv");
@@ -148,7 +163,6 @@ await test("stops apt timers, waits on units and kernel locks once, then runs up
   assert.deepEqual(h.events(), [
     "systemctl stop apt-daily.timer apt-daily-upgrade.timer",
     "systemd-run --property=After=apt-daily.service apt-daily-upgrade.service --wait /bin/true",
-    "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y fd-find ripgrep",
   ]);
 });
@@ -170,21 +184,46 @@ await test("restores a missing hosted Ubuntu archive once before installing the 
     sources.match(/^Signed-By: \/usr\/share\/keyrings\/ubuntu-archive-keyring\.gpg$/gm)?.length,
     2,
   );
-  assert.deepEqual(h.events(), [
-    "apt-get -o Acquire::Retries=3 update --error-on=any",
-    "apt-get -o Acquire::Retries=3 install -y zstd jq librsvg2-bin",
-  ]);
+  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd jq librsvg2-bin"]);
 });
 
-await test("preserves a healthy source and aborts before install on an index error", (t) => {
-  const h = harness(t, { systemd: false, hosted: true, updateStatus: 100 });
+await test("preserves a healthy source and aborts the retry on an index error", (t) => {
+  const h = harness(t, { systemd: false, hosted: true, updateStatus: 100, installFailures: 1 });
   const existing =
     "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: resolute\nComponents: main universe\n";
   writeFileSync(h.ubuntuSource, existing);
   const result = h.run("zstd");
   assert.equal(result.status, 100, result.stderr);
   assert.equal(readFileSync(h.ubuntuSource, "utf8"), existing);
-  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 update --error-on=any"]);
+  assert.deepEqual(h.events(), [
+    "apt-get -o Acquire::Retries=3 install -y zstd",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+  ]);
+});
+
+await test("installs against existing lists and updates only after an install failure", (t) => {
+  const h = harness(t, { systemd: false });
+  const result = h.run("zstd", "jq");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd jq"]);
+
+  const retried = harness(t, { systemd: false, installFailures: 1 });
+  const retriedResult = retried.run("zstd", "jq");
+  assert.equal(retriedResult.status, 0, retriedResult.stderr);
+  assert.deepEqual(retried.events(), [
+    "apt-get -o Acquire::Retries=3 install -y zstd jq",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+    "apt-get -o Acquire::Retries=3 install -y zstd jq",
+  ]);
+
+  const exhausted = harness(t, { systemd: false, installFailures: 2 });
+  const exhaustedResult = exhausted.run("zstd", "jq");
+  assert.equal(exhaustedResult.status, 100, exhaustedResult.stderr);
+  assert.deepEqual(exhausted.events(), [
+    "apt-get -o Acquire::Retries=3 install -y zstd jq",
+    "apt-get -o Acquire::Retries=3 update --error-on=any",
+    "apt-get -o Acquire::Retries=3 install -y zstd jq",
+  ]);
 });
 
 await test("blocks on an active dpkg lock before repairing an empty hosted Ubuntu source", async (t) => {
@@ -292,7 +331,6 @@ os.close(dpkg_fd)`,
   assert.match(readFileSync(h.ubuntuSource, "utf8"), /^Types: deb\n/);
   assert.deepEqual(h.events(), [
     "contended holder released",
-    "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y zstd",
   ]);
 });
@@ -324,7 +362,6 @@ await test("falls through to apt-get update and install when a package is missin
   assert.deepEqual(missing.events(), [
     "sudo python3",
     "sudo rm",
-    "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y fd-find ripgrep",
   ]);
 
@@ -342,7 +379,6 @@ await test("falls through to apt-get update and install when a package is missin
   assert.deepEqual(configFilesOnly.events(), [
     "sudo python3",
     "sudo rm",
-    "apt-get -o Acquire::Retries=3 update --error-on=any",
     "apt-get -o Acquire::Retries=3 install -y fd-find zstd",
   ]);
 });
@@ -373,7 +409,6 @@ await test("falls through for flags, version specifiers, .deb paths, and PI_APT_
     assert.deepEqual(h.events(), [
       "sudo python3",
       "sudo rm",
-      "apt-get -o Acquire::Retries=3 update --error-on=any",
       `apt-get -o Acquire::Retries=3 install -y ${args.join(" ")}`,
     ]);
   }
@@ -389,8 +424,5 @@ await test("falls through for flags, version specifiers, .deb paths, and PI_APT_
   const lockedResult = locked.run("fd-find", "ripgrep");
   assert.equal(lockedResult.status, 0, lockedResult.stderr);
   assert.deepEqual(locked.dpkgQueries(), []);
-  assert.deepEqual(locked.events(), [
-    "apt-get -o Acquire::Retries=3 update --error-on=any",
-    "apt-get -o Acquire::Retries=3 install -y fd-find ripgrep",
-  ]);
+  assert.deepEqual(locked.events(), ["apt-get -o Acquire::Retries=3 install -y fd-find ripgrep"]);
 });
