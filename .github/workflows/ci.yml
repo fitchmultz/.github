@@ -120,6 +120,9 @@ jobs:
       - run: npm rebuild re2
       - run: npm run check:renovate
       - run: bash scripts/install-baseline-tools.sh
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '12.31.0'
       - name: Check shell scripts, composite actions, workflows and strict JS and TS quality
         run: node scripts/check-baseline.mjs
       - name: Test the quality policy and lint plugin

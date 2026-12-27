@@ -3,14 +3,16 @@ import {
   constants,
   cpSync,
   existsSync,
-  mkdtempSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  readdirSync,
   realpathSync,
-  rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readArray, readRecord, string, worktreePaths } from "./common.mjs";
 
@@ -111,20 +113,16 @@ function check(label, script, args, quiet = false, cwd = root) {
  * @returns {boolean}
  */
 function directivesAbsent(files) {
-  const directory = mkdtempSync(join(tmpdir(), "strict-quality-"));
-  const config = join(directory, "directives.json");
-  try {
-    writeFileSync(
-      config,
-      JSON.stringify({
-        categories: Object.fromEntries(categories.map((category) => [category, "off"])),
-        options: { reportUnusedDisableDirectives: "error", respectEslintDisableDirectives: true },
-      }),
-    );
-    return check("directives", oxlint, ["-c", config, ...lintSelection, "--", ...files]).passed;
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  using directory = mkdtempDisposableSync(join(tmpdir(), "strict-quality-"));
+  const config = join(directory.path, "directives.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      categories: Object.fromEntries(categories.map((category) => [category, "off"])),
+      options: { reportUnusedDisableDirectives: "error", respectEslintDisableDirectives: true },
+    }),
+  );
+  return check("directives", oxlint, ["-c", config, ...lintSelection, "--", ...files]).passed;
 }
 
 /**
@@ -134,30 +132,26 @@ function directivesAbsent(files) {
  * @param {readonly string[]} files
  */
 function checkProgram(project, files) {
-  const directory = mkdtempSync(join(dirname(join(root, project)), ".quality-"));
-  try {
-    writeFileSync(
-      join(directory, "tsconfig.json"),
-      JSON.stringify({
-        extends: join(root, project),
-        include: [],
-        files: files.map((file) => join(root, file)),
-      }),
-    );
-    const compiler = check("compiler", tsc, ["-p", directory, "--noEmit"]);
-    const membership = check(
-      "compiler membership",
-      tsc,
-      ["-p", directory, "--listFilesOnly", ...listingOptions],
-      true,
-    );
-    return {
-      passed: compiler.passed && membership.passed,
-      program: programFiles(root, membership.passed ? membership.stdout : ""),
-    };
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  using directory = mkdtempDisposableSync(join(dirname(join(root, project)), ".quality-"));
+  writeFileSync(
+    join(directory.path, "tsconfig.json"),
+    JSON.stringify({
+      extends: join(root, project),
+      include: [],
+      files: files.map((file) => join(root, file)),
+    }),
+  );
+  const compiler = check("compiler", tsc, ["-p", directory.path, "--noEmit"]);
+  const membership = check(
+    "compiler membership",
+    tsc,
+    ["-p", directory.path, "--listFilesOnly", ...listingOptions],
+    true,
+  );
+  return {
+    passed: compiler.passed && membership.passed,
+    program: programFiles(root, membership.passed ? membership.stdout : ""),
+  };
 }
 
 /** @param {string} base @param {string} listing */
@@ -170,43 +164,88 @@ function programFiles(base, listing) {
   );
 }
 
+/** Workspace links must resolve to staged declarations, unlike links into pnpm's store.
+ * @param {string} directory
+ * @param {string} source
+ */
+function stagedLink(directory, source) {
+  if (!existsSync(source)) {
+    return source;
+  }
+  const workspace = relative(root, realpathSync.native(source));
+  const parts = workspace.split(sep);
+  return parts[0] === ".." || parts.includes("node_modules") ? source : join(directory, workspace);
+}
+
+/**
+ * Share installed dependencies but keep compiler outputs, including existing caches, private.
+ * @param {string} directory
+ * @param {string} modules
+ * @param {readonly string[]} outputs
+ */
+function linkDependencies(directory, modules, outputs) {
+  mkdirSync(join(directory, modules), { recursive: true });
+  for (const entry of readdirSync(join(root, modules), { withFileTypes: true })) {
+    const path = join(modules, entry.name);
+    const source = join(root, path);
+    if (outputs.includes(source)) {
+      continue;
+    }
+    if (
+      (basename(modules) === "node_modules" && entry.name.startsWith("@") && entry.isDirectory()) ||
+      outputs.some((output) => output.startsWith(source + sep))
+    ) {
+      linkDependencies(directory, path, outputs);
+      continue;
+    }
+    const target = entry.isSymbolicLink() ? stagedLink(directory, source) : source;
+    symlinkSync(target, join(directory, path), "dir");
+  }
+}
+
 /**
  * References are not inherited through extends. Build the original configs together:
  * --noEmit breaks composite imports (TS6310) and still writes build info.
  * @param {readonly string[]} files
- * @param {readonly string[]} projects
+ * @param {readonly ReturnType<typeof effectiveProject>[]} projects
  */
 function buildGraph(files, projects) {
-  const directory = mkdtempSync(join(tmpdir(), "quality-build-"));
-  try {
-    // Preserve relative workspace links and package-local @types, but never emit into the checkout.
-    const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
-    for (const file of files) {
-      cpSync(join(root, file), join(directory, file), copy);
-    }
-    for (const parent of new Set(files.map(dirname))) {
-      const modules = join(parent, "node_modules");
-      if (existsSync(modules)) {
-        cpSync(modules, join(directory, modules), copy);
-      }
-    }
-    const build = check(
-      "compiler graph",
-      tsc,
-      ["--build", "--force", "--listFiles", ...listingOptions, ...projects],
-      true,
-      directory,
-    );
-    if (!build.passed) {
-      console.error(build.stdout);
-    }
-    return {
-      passed: build.passed,
-      program: programFiles(realpathSync.native(directory), build.passed ? build.stdout : ""),
-    };
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
+  using directory = mkdtempDisposableSync(join(tmpdir(), "quality-build-"));
+  const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
+  for (const file of files) {
+    cpSync(join(root, file), join(directory.path, file), copy);
   }
+  const outputs = projects.flatMap(({ project, options }) =>
+    [options.tsBuildInfoFile, options.outDir, options.declarationDir]
+      .filter((path) => typeof path === "string")
+      .map((path) => resolve(root, dirname(project), path)),
+  );
+  for (const parent of new Set(files.map(dirname))) {
+    const modules = join(parent, "node_modules");
+    if (existsSync(modules)) {
+      linkDependencies(directory.path, modules, outputs);
+    }
+  }
+  const build = check(
+    "compiler graph",
+    tsc,
+    [
+      "--build",
+      "--force",
+      "--listFiles",
+      ...listingOptions,
+      ...projects.map(({ project }) => project),
+    ],
+    true,
+    directory.path,
+  );
+  if (!build.passed) {
+    console.error(build.stdout);
+  }
+  return {
+    passed: build.passed,
+    program: programFiles(realpathSync.native(directory.path), build.passed ? build.stdout : ""),
+  };
 }
 
 /** @param {string} project */
@@ -318,7 +357,13 @@ function typecheck({ files, configs, sources }) {
       references.length === 0 ? [] : [project, ...references],
     ),
   );
-  const build = graph.size > 0 ? buildGraph(files, [...graph]) : undefined;
+  const build =
+    graph.size > 0
+      ? buildGraph(
+          files,
+          projects.filter(({ project }) => graph.has(project)),
+        )
+      : undefined;
   const results = projects.map((project) =>
     verifyProject(
       project,

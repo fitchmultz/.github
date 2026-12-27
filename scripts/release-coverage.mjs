@@ -1,7 +1,7 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -189,29 +189,25 @@ if (import.meta.main) {
     },
     api,
     (id) => {
-      const dir = mkdtempSync(join(tmpdir(), "pi-coverage-"));
-      try {
-        execFileSync(
-          "gh",
-          [
-            "run",
-            "download",
-            String(id),
-            "--repo",
-            repository,
-            "--name",
-            env.RECEIPT_NAME === ""
-              ? "qualification-receipt"
-              : (env.RECEIPT_NAME ?? "qualification-receipt"),
-            "--dir",
-            dir,
-          ],
-          { stdio: "pipe" },
-        );
-        return readJson(join(dir, "qualification-receipt.json"));
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
+      using dir = mkdtempDisposableSync(join(tmpdir(), "pi-coverage-"));
+      execFileSync(
+        "gh",
+        [
+          "run",
+          "download",
+          String(id),
+          "--repo",
+          repository,
+          "--name",
+          env.RECEIPT_NAME === ""
+            ? "qualification-receipt"
+            : (env.RECEIPT_NAME ?? "qualification-receipt"),
+          "--dir",
+          dir.path,
+        ],
+        { stdio: "pipe" },
+      );
+      return readJson(join(dir.path, "qualification-receipt.json"));
     },
   );
   console.log(result.reason);

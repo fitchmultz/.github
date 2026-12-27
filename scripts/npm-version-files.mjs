@@ -3,10 +3,9 @@ import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
   readFileSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -154,26 +153,22 @@ function versionChangelog(
 
 /** @param {string} source @param {string} version */
 function setVersion(source, version) {
-  const root = mkdtempSync(join(tmpdir(), "npm-version-"));
-  try {
-    const env = isolatedEnvironment(root);
-    run(
-      "npm",
-      ["version", version, "--no-git-tag-version", "--ignore-scripts", "--allow-same-version"],
-      { cwd: source, env },
-    );
-    const manifest = readObject(join(source, "package.json"));
-    assert.equal(manifest.version, version);
-    const lock = readObject(join(source, "package-lock.json"));
-    assert.equal(lock.version, version, "npm did not update the lockfile version");
-    assert.equal(
-      readRecord(readRecord(lock.packages)[""]).version,
-      version,
-      "npm did not update the lockfile root version",
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using root = mkdtempDisposableSync(join(tmpdir(), "npm-version-"));
+  const env = isolatedEnvironment(root.path);
+  run(
+    "npm",
+    ["version", version, "--no-git-tag-version", "--ignore-scripts", "--allow-same-version"],
+    { cwd: source, env },
+  );
+  const manifest = readObject(join(source, "package.json"));
+  assert.equal(manifest.version, version);
+  const lock = readObject(join(source, "package-lock.json"));
+  assert.equal(lock.version, version, "npm did not update the lockfile version");
+  assert.equal(
+    readRecord(readRecord(lock.packages)[""]).version,
+    version,
+    "npm did not update the lockfile root version",
+  );
 }
 
 /** @param {string} source @param {ReleaseNotes} release */
@@ -189,24 +184,20 @@ export function formatVersion(source, modules) {
   if (!present(readRecord(readObject(join(source, "package.json")).scripts ?? {}).format)) {
     return;
   }
-  const root = mkdtempSync(join(tmpdir(), "npm-version-format-"));
-  try {
-    const env = isolatedEnvironment(root);
-    const staged = join(root, "source");
-    stageSource(source, staged);
-    // The comparison ends with a locked install. Move only that install into
-    // the clean formatting checkout, never the build output or host overrides.
-    if (modules !== undefined && existsSync(modules)) {
-      renameSync(modules, join(staged, "node_modules"));
-    } else {
-      run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
-    }
-    run("npm", ["run", "format"], { cwd: staged, env });
-    for (const file of versionFiles) {
-      copyFileSync(join(staged, file), join(source, file));
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
+  using root = mkdtempDisposableSync(join(tmpdir(), "npm-version-format-"));
+  const env = isolatedEnvironment(root.path);
+  const staged = join(root.path, "source");
+  stageSource(source, staged);
+  // The comparison ends with a locked install. Move only that install into
+  // the clean formatting checkout, never the build output or host overrides.
+  if (modules !== undefined && existsSync(modules)) {
+    renameSync(modules, join(staged, "node_modules"));
+  } else {
+    run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
+  }
+  run("npm", ["run", "format"], { cwd: staged, env });
+  for (const file of versionFiles) {
+    copyFileSync(join(staged, file), join(source, file));
   }
 }
 
