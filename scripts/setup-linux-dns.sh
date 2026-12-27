@@ -9,7 +9,7 @@ sudo mkdir -p /etc/systemd/resolved.conf.d
 {
   # Query serve-stale public resolvers (Cloudflare and Quad9) in parallel with the runner's link DNS.
   printf '[Resolve]\nDNS=1.1.1.1 1.0.0.1 9.9.9.9\n'
-  if resolvectl domain 2>/dev/null | grep -Eq '(^|[[:space:]])~\.($|[[:space:]])'; then
+  if resolvectl domain 2>/dev/null | grep -E '(^|[[:space:]])~\.($|[[:space:]])' >/dev/null; then
     printf 'Domains=~.\n'
   fi
 } | sudo tee /etc/systemd/resolved.conf.d/ci-dns.conf >/dev/null

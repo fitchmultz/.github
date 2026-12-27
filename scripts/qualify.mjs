@@ -70,51 +70,8 @@ const contractTimeoutMs = entry.contractTimeoutMs?.[process.platform] ?? 600_000
 assert.ok(values.host === "official" || values.host === "fork");
 const output = resolve(values.output);
 mkdirSync(output, { recursive: true });
-// Browser/Intercom fixtures use Unix sockets; Darwin's socket pathname limit is 103 bytes.
-// Linux /tmp quotas can stop native builds; keep their private roots on ordinary disk.
-const root = mkdtempSync(join(process.platform === "linux" ? "/var/tmp" : "/tmp", "pc-"));
-// macOS temporary directories can inherit wheel; permission fixtures need the executing user's group.
-if (process.getgid && process.getuid) {
-  chownSync(root, process.getuid(), process.getgid());
-}
-const env = isolatedEnvironment(root);
-// Disposable Linux runners expose a read-only npmjs tarball cache to each guest.
-if (
-  process.platform === "linux" &&
-  process.env.RUNNER_ENVIRONMENT === "self-hosted" &&
-  present(process.env.npm_config_registry)
-) {
-  env.npm_config_registry = process.env.npm_config_registry;
-}
 /** @typedef {Awaited<ReturnType<typeof prepareHost>>} PreparedHost */
-/** @type {{repo:string, flavor:string,lane:string,node:string,npm:string,platform:string,source:string,runtimeOnly:boolean,sourceDirty:boolean,target:string|undefined,contractTimeoutMs:number,checks:Record<string,unknown>,host?:PreparedHost,developmentHost?:ReturnType<typeof selectDevelopmentHost>, package?:Record<string,unknown>,published?:Record<string,unknown>, result?:"passed"|"failed",phase?:string,error?:string,secondaryErrors?:{phase:string,error:string}[],preservedRoot?:string}} */
-const report = {
-  repo: values.repo,
-  flavor: values.host,
-  lane: process.env.PI_COMPAT_LANE_LABEL ?? values.host,
-  node: process.version,
-  npm: run("npm", ["--version"], { env, quiet: true }).trim(),
-  platform: process.platform,
-  source: run("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim(),
-  runtimeOnly: values["runtime-only"],
-  sourceDirty: run("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim() !== "",
-  target: values.host === "fork" ? process.env.PI_COMPAT_FORK_REF : values.target,
-  contractTimeoutMs,
-  checks: {},
-};
-/** @param {string} failedPhase @param {unknown} error */
-function recordFinalizationFailure(failedPhase, error) {
-  const message = errorMessage(error);
-  if (report.result === "failed") {
-    (report.secondaryErrors ??= []).push({ phase: failedPhase, error: message });
-  } else {
-    report.result = "failed";
-    report.phase = failedPhase;
-    report.error = message;
-  }
-  console.error(`Qualification ${failedPhase} failed for ${root}:\n${message}`);
-  process.exitCode = 1;
-}
+/** @typedef {{repo:string, flavor:string,lane:string,node:string,npm:string,platform:string,source:string,runtimeOnly:boolean,sourceDirty:boolean,target:string|undefined,contractTimeoutMs:number,checks:Record<string,unknown>,host?:PreparedHost,developmentHost?:ReturnType<typeof selectDevelopmentHost>, package?:Record<string,unknown>,published?:Record<string,unknown>, result?:"passed"|"failed",phase?:string,error?:string,secondaryErrors?:{phase:string,error:string}[],preservedRoot?:string}} QualificationReport */
 /** @param {unknown} npm @param {unknown} git */
 function compareResources(npm, git) {
   for (const key of ["tools", "activeTools", "commands", "providers"]) {
@@ -124,8 +81,41 @@ function compareResources(npm, git) {
     );
   }
 }
+/** @type {QualificationReport | undefined} */
+let report;
 let phase = "prepare";
+// Browser/Intercom fixtures use Unix sockets; Darwin's socket pathname limit is 103 bytes.
+// Linux /tmp quotas can stop native builds; keep their private roots on ordinary disk.
+const root = mkdtempSync(join(process.platform === "linux" ? "/var/tmp" : "/tmp", "pc-"));
 try {
+  // macOS temporary directories can inherit wheel; permission fixtures need the executing user's group.
+  if (process.getgid && process.getuid) {
+    chownSync(root, process.getuid(), process.getgid());
+  }
+  const env = isolatedEnvironment(root);
+  // Disposable Linux runners expose a read-only npmjs tarball cache to each guest.
+  if (
+    process.platform === "linux" &&
+    process.env.RUNNER_ENVIRONMENT === "self-hosted" &&
+    present(process.env.npm_config_registry)
+  ) {
+    env.npm_config_registry = process.env.npm_config_registry;
+  }
+  report = {
+    repo: values.repo,
+    flavor: values.host,
+    lane: process.env.PI_COMPAT_LANE_LABEL ?? values.host,
+    node: process.version,
+    npm: run("npm", ["--version"], { env, quiet: true }).trim(),
+    platform: process.platform,
+    source: run("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim(),
+    runtimeOnly: values["runtime-only"],
+    sourceDirty: run("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim() !== "",
+    target: values.host === "fork" ? process.env.PI_COMPAT_FORK_REF : values.target,
+    contractTimeoutMs,
+    checks: {},
+  };
+
   const development = join(root, "development");
   stageSource(source, development);
   const manifest = readObject(join(development, "package.json"));
@@ -292,37 +282,58 @@ try {
   }
   report.result = "passed";
 } catch (error) {
+  if (report === undefined) {
+    throw error;
+  }
   report.result = "failed";
   report.phase = phase;
   report.error = errorMessage(error);
   console.error(report.error);
   process.exitCode = 1;
 } finally {
-  let probeCopySucceeded = false;
-  try {
-    if (existsSync(join(root, "probes"))) {
-      cpSync(join(root, "probes"), join(output, "probes"), { recursive: true });
-    }
-    probeCopySucceeded = true;
-  } catch (error) {
-    report.preservedRoot = root;
-    recordFinalizationFailure("probe-copy", error);
-  }
-  if (probeCopySucceeded) {
-    try {
-      rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
-    } catch (error) {
-      recordFinalizationFailure("cleanup", error);
-    }
-  }
-  writeJson(join(output, "qualification.json"), report);
-  if (process.env.GITHUB_STEP_SUMMARY !== undefined && process.env.GITHUB_STEP_SUMMARY !== "") {
-    appendFileSync(
-      process.env.GITHUB_STEP_SUMMARY,
-      `### ${report.repo} / ${report.lane} / ${report.node}\n\n${report.result ?? "incomplete"}. Source: \`${report.source}\`. Host: \`${string(readRecord(report.host?.provenance ?? {}).ref ?? report.host?.version ?? "unresolved")}\`.\n\n${report.phase !== undefined ? `Failed phase: **${report.phase}**. ` : ""}See the qualification artifact for exact SDK/CLI hashes, installation provenance, errors and reproduction inputs.\n`,
-    );
-  }
-  console.log(
-    `${report.repo}: ${report.result ?? "incomplete"} (${report.phase ?? "complete"}); evidence: ${output}`,
+  finalize();
+}
+writeJson(join(output, "qualification.json"), report);
+if (process.env.GITHUB_STEP_SUMMARY !== undefined && process.env.GITHUB_STEP_SUMMARY !== "") {
+  appendFileSync(
+    process.env.GITHUB_STEP_SUMMARY,
+    `### ${report.repo} / ${report.lane} / ${report.node}\n\n${report.result ?? "incomplete"}. Source: \`${report.source}\`. Host: \`${string(readRecord(report.host?.provenance ?? {}).ref ?? report.host?.version ?? "unresolved")}\`.\n\n${report.phase !== undefined ? `Failed phase: **${report.phase}**. ` : ""}See the qualification artifact for exact SDK/CLI hashes, installation provenance, errors and reproduction inputs.\n`,
   );
+}
+console.log(
+  `${report.repo}: ${report.result ?? "incomplete"} (${report.phase ?? "complete"}); evidence: ${output}`,
+);
+
+/** @param {string} failedPhase @param {unknown} error */
+function recordFinalizationFailure(failedPhase, error) {
+  const message = errorMessage(error);
+  console.error(`Qualification ${failedPhase} failed for ${root}:\n${message}`);
+  process.exitCode = 1;
+  if (report === undefined) {
+    return;
+  }
+  if (report.result === "failed") {
+    (report.secondaryErrors ??= []).push({ phase: failedPhase, error: message });
+  } else {
+    report.result = "failed";
+    report.phase = failedPhase;
+    report.error = message;
+  }
+}
+
+function finalize() {
+  if (report !== undefined && existsSync(join(root, "probes"))) {
+    try {
+      cpSync(join(root, "probes"), join(output, "probes"), { recursive: true });
+    } catch (error) {
+      report.preservedRoot = root;
+      recordFinalizationFailure("probe-copy", error);
+      return;
+    }
+  }
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
+  } catch (error) {
+    recordFinalizationFailure("cleanup", error);
+  }
 }

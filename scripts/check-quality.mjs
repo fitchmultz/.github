@@ -27,6 +27,17 @@ const categories = [
 // Nested configurations and ignore files would otherwise relax or drop explicitly selected files.
 const lintSelection = ["--no-ignore=all", "--deny-warnings"];
 const configMessage = "Invalid tsc --showConfig output";
+const strictFamily = [
+  "noImplicitAny",
+  "strictNullChecks",
+  "strictFunctionTypes",
+  "strictBindCallApply",
+  "strictBuiltinIteratorReturn",
+  "strictPropertyInitialization",
+  "noImplicitThis",
+  "useUnknownInCatchVariables",
+  "alwaysStrict",
+];
 /**
  * @param {string} name
  * @param {string} [bin]
@@ -142,6 +153,16 @@ function verifyProject(project, expected) {
     console.log(`${project}/tsconfig.json is missing project roots: ${unrooted.join(" ")}`);
   }
   const options = readRecord(effective.compilerOptions ?? {}, configMessage);
+  const disabled = [
+    ...["strict", "noUncheckedIndexedAccess", "exactOptionalPropertyTypes"].filter(
+      (option) => options[option] !== true,
+    ),
+    // --showConfig omits options implied by strict, but includes explicit overrides.
+    ...strictFamily.filter((option) => options[option] === false),
+  ];
+  if (disabled.length > 0) {
+    console.log(`${project}/tsconfig.json: must enable ${disabled.join(", ")}`);
+  }
   // A file can be present in the program without being checked.
   const unchecked = expected.filter(
     (file) =>
@@ -159,6 +180,7 @@ function verifyProject(project, expected) {
     missingEntrypoints.length === 0,
     shown.passed,
     unrooted.length === 0,
+    disabled.length === 0,
     unchecked.length === 0,
   ].every(Boolean);
 }

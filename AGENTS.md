@@ -2,6 +2,8 @@
 
 ## Overview
 
+Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md). Assume zero human authorship or editing. Optimize for machine-verifiable invariants, zero undefined behavior, deterministic lifetimes and minimal surface area.
+
 This repository owns reusable GitHub Actions for official Pi and Fitch Pi, daily compatibility reports, npm releases and the Renovate preset. `fitchmultz-pi-automation` is private tooling, not an installable Pi extension. Use Node `^24.24.0` or `^26.15.0`.
 
 CI qualification runs on Apple Silicon macOS and Linux only (never add Windows or Intel macOS CI lanes). Public cross-platform Pi extensions include best-effort Windows (`win32`) support without CI or VM testing; private packages do not target Windows.
@@ -18,19 +20,19 @@ Start with [fleet.json](fleet.json) for repository kind, platform overrides, npm
 
 ## Documentation map
 
-- Human: [README](README.md) for the workflow overview; [integration](docs/integration.md) for downstream setup and Dependabot.
-- Agent (contributor/explorer): [qualification](docs/qualification.md) for hosts, jobs and canary evidence; [npm releases](docs/npm-releases.md) for publishing and recovery.
-- Agent (contributor/explorer): [development](docs/development.md) for local reproduction and CI scope; [quality record](docs/code-quality.md) for the strict tooling scope.
+- [README](README.md) for the workflow overview; [integration](docs/integration.md) for downstream setup and Dependabot.
+- [Qualification](docs/qualification.md) for hosts, jobs and canary evidence; [npm releases](docs/npm-releases.md) for publishing and recovery.
+- [Development](docs/development.md) for local reproduction and CI scope; [quality record](docs/code-quality.md) for tooling and verification.
 
 ## Invariants and gotchas
 
 - Change shared behavior here. Caller workflows, package manifests, lockfiles, `check:compat` or paired `check:static`/`check:runtime`, live release checks and repository settings belong downstream. `pi-extensions.json` disables Renovate; it doesn't enable Dependabot.
 - Reuse resolved host identities across jobs. Missing evidence cannot count as a pass. Only default-branch canary runs may retire removed repositories' trackers. Keep publication limited to configured packages and never overwrite published bytes.
-- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (local Appendix B record in [`docs/code-quality.md`](docs/code-quality.md)). `scripts/check-quality.mjs` enforces strict TypeScript, type-aware Oxlint (with zero disable or `@ts-*` suppression comments), and Oxfmt across all maintained scripts, the Pi observer and tests. Keep the five upstream fork-packing snapshots byte-for-byte unchanged; see `test/fixtures/fork-pack/README.md`.
+- Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md). `scripts/check-quality.mjs` enforces strict TypeScript, type-aware Oxlint (with zero disable or `@ts-*` suppression comments), and Oxfmt across maintained JS/TS, the Pi observer and tests. Keep the [upstream fork-packing snapshots](test/fixtures/fork-pack/README.md) byte-for-byte unchanged.
+- Pin external actions and reusable workflows to full commit SHAs, container images to digests and downloaded tools to verified checksums. Required checks must propagate failures to `automation`.
 - Oxfmt also covers maintained JSON, YAML and Markdown. npm owns the lockfile. `scripts/ci.mjs` skips fleet checks for documentation-only edits.
 
 ## Verification
 
-- Docs: `npx --no-install oxfmt --check .`. No live package or release runs.
-- Full local checks: run `npm test`, `npm run check:quality` and `npm run check:renovate` before finishing. Run `actionlint` for workflow changes.
-- Native CLI changes: `PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native`. See the development guide for isolated package checks.
+- Run fast checks for the change locally: relevant `node --test` files, `npm run check:quality` for JS/TS, `shellcheck scripts/*.sh` for shell and `actionlint` for workflows. For docs only, run `npx --no-install oxfmt --check .` without live package or release runs.
+- Inspect [Automation CI](.github/workflows/ci.yml) on the exact revision for the full suite, configuration checks, native CLI tests and selected fleet lanes. Verify the scope decision and any skips. Run checks locally when CI does not cover them or local hardware is required; see [local reproduction](docs/development.md#local-checks).
