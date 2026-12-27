@@ -237,89 +237,31 @@ export function run(command, args, { quiet = false, ...options } = {}) {
 
 /**
  * @typedef {object} Reporter
- * @property {(text: string) => Promise<void>} write Write raw text to stdout.
- * @property {(line: string) => Promise<void>} log Write one line to stdout.
- * @property {(text: string) => Promise<void>} error Write raw text to stderr.
- * @property {(line: string) => Promise<void>} errorLine Write one line to stderr.
+ * @property {(text: string) => void} write Write raw text to stdout.
+ * @property {(line: string) => void} log Write one line to stdout.
+ * @property {(text: string) => void} error Write raw text to stderr.
+ * @property {(line: string) => void} errorLine Write one line to stderr.
  */
-
-/**
- * Writes a complete chunk to a stream and waits for the write callback and any drain.
- * @param {NodeJS.WritableStream} stream
- * @param {string} chunk
- * @returns {Promise<void>}
- */
-export async function writeAll(stream, chunk) {
-  if (chunk === "") {
-    return;
-  }
-  /** @type {Promise<void>} */
-  const written = new Promise((complete, fail) => {
-    let settled = false;
-    let flushed = false;
-    let drained = false;
-    const cleanup = () => {
-      stream.off("drain", onDrain);
-      stream.off("error", onError);
-    };
-    /** @param {Error} [error] */
-    const finish = (error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      if (error === undefined) {
-        complete();
-      } else {
-        fail(error);
-      }
-    };
-    const maybeFinish = () => {
-      if (flushed && drained) {
-        finish();
-      }
-    };
-    const onDrain = () => {
-      drained = true;
-      maybeFinish();
-    };
-    /** @param {Error} error */
-    const onError = (error) => {
-      finish(error);
-    };
-    /** @param {Error | null | undefined} error */
-    const onWritten = (error) => {
-      if (error !== null && error !== undefined) {
-        finish(error);
-        return;
-      }
-      flushed = true;
-      maybeFinish();
-    };
-    stream.once("error", onError);
-    const accepted = stream.write(chunk, onWritten);
-    if (accepted) {
-      drained = true;
-      maybeFinish();
-    } else {
-      stream.once("drain", onDrain);
-    }
-  });
-  await written;
-}
 
 /** @type {Reporter} */
 export const consoleReporter = {
-  write: (text) => writeAll(process.stdout, text),
-  log: (line) => writeAll(process.stdout, `${line}\n`),
-  error: (text) => writeAll(process.stderr, text),
-  errorLine: (line) => writeAll(process.stderr, `${line}\n`),
+  write: (text) => {
+    process.stdout.write(text);
+  },
+  log: (line) => {
+    console.log(line);
+  },
+  error: (text) => {
+    process.stderr.write(text);
+  },
+  errorLine: (line) => {
+    console.error(line);
+  },
 };
 
 /**
  * Buffers stdout and stderr independently so concurrent checks can replay deterministic output.
- * @returns {{ reporter: Reporter, replay: (target: Reporter) => Promise<void> }}
+ * @returns {{ reporter: Reporter, replay: (target: Reporter) => void }}
  */
 export function bufferedReporter() {
   /** @type {string[]} */
@@ -328,31 +270,31 @@ export function bufferedReporter() {
   const stderr = [];
   return {
     reporter: {
-      write: async (text) => {
+      write: (text) => {
         if (text !== "") {
           stdout.push(text);
         }
       },
-      log: async (line) => {
+      log: (line) => {
         stdout.push(`${line}\n`);
       },
-      error: async (text) => {
+      error: (text) => {
         if (text !== "") {
           stderr.push(text);
         }
       },
-      errorLine: async (line) => {
+      errorLine: (line) => {
         stderr.push(`${line}\n`);
       },
     },
-    replay: async (target) => {
+    replay: (target) => {
       const out = stdout.join("");
       const err = stderr.join("");
       if (out !== "") {
-        await target.write(out);
+        target.write(out);
       }
       if (err !== "") {
-        await target.error(err);
+        target.error(err);
       }
     },
   };
@@ -382,7 +324,7 @@ export async function concurrently(target, tasks) {
   for (const [index, outcome] of outcomes.entries()) {
     const buffer = buffers[index];
     if (buffer !== undefined) {
-      await buffer.replay(target);
+      buffer.replay(target);
     }
     if (outcome.status === "fulfilled") {
       values.push(outcome.value);

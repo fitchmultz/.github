@@ -210,16 +210,16 @@ await test("concurrently captures synchronous throws and replays every buffered 
   const stderr = [];
   /** @type {import("../scripts/common.mjs").Reporter} */
   const reporter = {
-    write: async (text) => {
+    write: (text) => {
       stdout.push(text);
     },
-    log: async (line) => {
+    log: (line) => {
       stdout.push(`${line}\n`);
     },
-    error: async (text) => {
+    error: (text) => {
       stderr.push(text);
     },
-    errorLine: async (line) => {
+    errorLine: (line) => {
       stderr.push(`${line}\n`);
     },
   };
@@ -227,14 +227,14 @@ await test("concurrently captures synchronous throws and replays every buffered 
   await assert.rejects(
     concurrently(reporter, [
       async (output) => {
-        await output.log("first");
+        output.log("first");
         return "first";
       },
       () => {
         throw thrown;
       },
       async (output) => {
-        await output.error("third-error");
+        output.error("third-error");
         throw new Error("asynchronous task failure");
       },
     ]),
