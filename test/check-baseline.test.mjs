@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -126,7 +127,7 @@ await test(
 );
 
 await test(
-  "solution builds check cross-project imports and cycles without leaving outputs",
+  "solution builds resolve workspace packages and nested types without leaving outputs",
   options,
   (t) => {
     const { cwd, track, run } = checkout(t);
@@ -144,26 +145,65 @@ await test(
       files: ["index.ts"],
     };
     track("lib/tsconfig.json", JSON.stringify(project));
+    track("lib/package.json", '{"name":"workspace-lib","types":"build/index.d.ts"}');
     track("lib/index.ts", "export const value = 1;\n");
-    track("app/tsconfig.json", JSON.stringify({ ...project, references: [{ path: "../lib" }] }));
+    mkdirSync(join(cwd, "node_modules/@scope"), { recursive: true });
+    symlinkSync("../lib", join(cwd, "node_modules/workspace-lib"), "dir");
+    symlinkSync(join(cwd, "lib"), join(cwd, "node_modules/@scope/pkg"), "dir");
+    const consumer = join(cwd, "node_modules/consumer");
+    mkdirSync(consumer);
+    writeFileSync(join(consumer, "index.d.ts"), 'export { value } from "workspace-lib";\n');
+    const types = join(cwd, "app/node_modules/@types/local");
+    mkdirSync(types, { recursive: true });
+    writeFileSync(join(types, "index.d.ts"), "type Local = number;\n");
+    const cache = join(cwd, "app/node_modules/.cache");
+    mkdirSync(cache);
+    writeFileSync(join(cache, "app.tsbuildinfo"), "original");
+    track(
+      "app/tsconfig.json",
+      JSON.stringify({
+        ...project,
+        compilerOptions: {
+          ...project.compilerOptions,
+          types: ["local"],
+          tsBuildInfoFile: "node_modules/.cache/app.tsbuildinfo",
+        },
+        references: [{ path: "../lib" }],
+      }),
+    );
     track(
       "app/index.ts",
-      'import { value } from "../lib/index.js";\nexport const result: number = value;\n',
+      'import { value } from "consumer";\nimport { value as scoped } from "@scope/pkg";\nexport const result: Local[] = [value, scoped];\n',
     );
     run(0);
+    // An installed declaration must not resolve its peer's stale checkout output.
+    mkdirSync(join(cwd, "lib/build"));
+    const stale = join(cwd, "lib/build/index.d.ts");
+    writeFileSync(stale, "export declare const value: string;\n");
+    run(0);
+    assert.equal(readFileSync(stale, "utf8"), "export declare const value: string;\n");
+    rmSync(join(cwd, "lib/build"), { recursive: true });
     track("lib/index.ts", 'export const value = "wrong";\n');
     assert.match(run(1), /TS2322/);
     track("lib/index.ts", "export const value = 1;\n");
     track("lib/tsconfig.json", JSON.stringify({ ...project, references: [{ path: "../app" }] }));
     assert.match(run(1), /TS6202/);
-    for (const directory of ["app", "lib"]) {
-      assert.deepEqual(readdirSync(join(cwd, directory)).sort(), ["index.ts", "tsconfig.json"]);
-    }
+    assert.equal(readFileSync(join(cache, "app.tsbuildinfo"), "utf8"), "original");
+    assert.deepEqual(readdirSync(join(cwd, "app")).sort(), [
+      "index.ts",
+      "node_modules",
+      "tsconfig.json",
+    ]);
+    assert.deepEqual(readdirSync(join(cwd, "lib")).sort(), [
+      "index.ts",
+      "package.json",
+      "tsconfig.json",
+    ]);
   },
 );
 
 await test(
-  "baseline installs root and nested locks without scanning node_modules",
+  "baseline installs root and nested npm and pnpm locks without scanning node_modules",
   options,
   async (t) => {
     const { cwd, track } = checkout(t);
@@ -192,12 +232,22 @@ await test(
       });
       execFileSync("git", ["add", "package-lock.json"], { cwd: project });
     }
+    const pnpm = "pnpm project";
+    track(
+      `${pnpm}/package.json`,
+      JSON.stringify({ name: "fixture", dependencies: { dep: "link:../dep" } }),
+    );
+    execFileSync("pnpm", ["install", "--offline", "--ignore-scripts", "--lockfile-only"], {
+      cwd: join(cwd, pnpm),
+    });
+    execFileSync("git", ["add", `${pnpm}/pnpm-lock.yaml`], { cwd });
     track("vendor/node_modules/example/package-lock.json", "not a project");
+    track("vendor/node_modules/example/pnpm-lock.yaml", "not a project");
     execFileSync("bash", ["-eo", "pipefail", "-c", command], {
       cwd,
       env: { ...process.env, npm_config_offline: "true" },
     });
-    for (const directory of [".", "nested project"]) {
+    for (const directory of [".", "nested project", pnpm]) {
       assert.ok(existsSync(join(cwd, directory, "node_modules/dep/package.json")), directory);
     }
   },

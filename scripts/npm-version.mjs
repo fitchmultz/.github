@@ -1,6 +1,6 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempDisposableSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -355,287 +355,274 @@ async function publishSignedCommit(source, main, message, deletedPaths, localTre
 /** @typedef {{source:string,entry:Channel,repository:string,appSlug:string,recovery:Recovery|undefined}} VersionRequest */
 /** @param {VersionRequest} options */
 async function reconcile({ source, entry, repository, appSlug, recovery }) {
-  let root;
-  try {
-    root = mkdtempSync(join(tmpdir(), "npm-version-git-"));
-    /** @type {NodeJS.ProcessEnv} */
-    const appEnv = {
-      ...process.env,
-      GH_TOKEN: process.env.RELEASE_GH_TOKEN,
-      HOME: root,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_TERMINAL_PROMPT: "0",
-    };
-    /** @param {string[]} args */
-    const scopedGit = (args) => git(source, args, { env: appEnv });
-    /** @param {string} sha */
-    const inspectCommit = (sha) => request(`commits/${sha}`, { token: process.env.GH_TOKEN });
-    scopedGit(["config", "user.name", `${appSlug}[bot]`]);
-    scopedGit(["config", "user.email", `${appSlug}[bot]@users.noreply.github.com`]);
+  using home = mkdtempDisposableSync(join(tmpdir(), "npm-version-git-"));
+  /** @type {NodeJS.ProcessEnv} */
+  const appEnv = {
+    ...process.env,
+    GH_TOKEN: process.env.RELEASE_GH_TOKEN,
+    HOME: home.path,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  /** @param {string[]} args */
+  const scopedGit = (args) => git(source, args, { env: appEnv });
+  /** @param {string} sha */
+  const inspectCommit = (sha) => request(`commits/${sha}`, { token: process.env.GH_TOKEN });
+  scopedGit(["config", "user.name", `${appSlug}[bot]`]);
+  scopedGit(["config", "user.email", `${appSlug}[bot]@users.noreply.github.com`]);
 
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      const advanced = await reconcileMain();
-      if (advanced === undefined) {
-        return;
-      }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const advanced = await reconcileMain();
+    if (advanced === undefined) {
+      return;
+    }
+    console.log(
+      `Main advanced past ${advanced} before fast-forward (attempt ${attempt}/3); retrying`,
+    );
+  }
+  throw new Error("Main advanced concurrently across 3 version commit attempts");
+  async function reconcileMain() {
+    git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "--tags"]);
+    const main = git(source, ["rev-parse", "refs/remotes/origin/main"]);
+    const commits = history(source, "refs/remotes/origin/main");
+    const latestBump = await versionCommit(commits, inspectCommit, source);
+    const data = await npmMetadata(entry, repository);
+    // GitHub lists draft releases only to tokens with push access, so this read uses the release App token.
+    const releases = readArray(await request("releases?per_page=100", { paginate: true })).map(
+      githubRelease,
+    );
+
+    /** @param {Recovery} replacement */
+    async function validateRecovery(replacement) {
+      assert.ok(
+        latestBump && latestBump.sha === replacement.source,
+        "Supersession source does not match the latest automatic version",
+      );
+      const manifest = identity(
+        entry,
+        repository,
+        readRecord(JSON.parse(git(source, ["show", `${latestBump.sha}:package.json`]))),
+      );
+      assert.ok(
+        manifest.version === replacement.version,
+        "Supersession version does not match the latest automatic version",
+      );
+      assert.ok(
+        data.versions[replacement.version] === undefined,
+        "Supersession version is already published on npm; reconcile its original release",
+      );
+      assert.ok(
+        !releases.some(
+          (release) => release.tag_name === `v${replacement.version}` && !release.draft,
+        ),
+        "Supersession version is already published on GitHub",
+      );
+      await checkFailedRun(replacement.source);
+      assert.notEqual(
+        main,
+        replacement.source,
+        "Supersession requires fixed main after the failed automatic version",
+      );
       console.log(
-        `Main advanced past ${advanced} before fast-forward (attempt ${attempt}/3); retrying`,
+        `Superseding unpublished ${entry.npmPackage}@${replacement.version} from ${replacement.source}; preserving its release records`,
       );
     }
-    throw new Error("Main advanced concurrently across 3 version commit attempts");
-    async function reconcileMain() {
-      git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "--tags"]);
-      const main = git(source, ["rev-parse", "refs/remotes/origin/main"]);
-      const commits = history(source, "refs/remotes/origin/main");
-      const latestBump = await versionCommit(commits, inspectCommit, source);
-      const data = await npmMetadata(entry, repository);
-      // GitHub lists draft releases only to tokens with push access, so this read uses the release App token.
-      const releases = readArray(await request("releases?per_page=100", { paginate: true })).map(
-        githubRelease,
+    /** @param {Commit & {source:string}} bump */
+    async function previousBump(bump) {
+      const bumpManifest = identity(
+        entry,
+        repository,
+        readRecord(JSON.parse(git(source, ["show", `${bump.sha}:package.json`]))),
       );
-
-      /** @param {Recovery} replacement */
-      async function validateRecovery(replacement) {
-        assert.ok(
-          latestBump && latestBump.sha === replacement.source,
-          "Supersession source does not match the latest automatic version",
-        );
-        const manifest = identity(
-          entry,
-          repository,
-          readRecord(JSON.parse(git(source, ["show", `${latestBump.sha}:package.json`]))),
-        );
-        assert.ok(
-          manifest.version === replacement.version,
-          "Supersession version does not match the latest automatic version",
-        );
-        assert.ok(
-          data.versions[replacement.version] === undefined,
-          "Supersession version is already published on npm; reconcile its original release",
-        );
-        assert.ok(
-          !releases.some(
-            (release) => release.tag_name === `v${replacement.version}` && !release.draft,
-          ),
-          "Supersession version is already published on GitHub",
-        );
-        await checkFailedRun(replacement.source);
-        assert.notEqual(
-          main,
-          replacement.source,
-          "Supersession requires fixed main after the failed automatic version",
-        );
-        console.log(
-          `Superseding unpublished ${entry.npmPackage}@${replacement.version} from ${replacement.source}; preserving its release records`,
-        );
-      }
-      /** @param {Commit & {source:string}} bump */
-      async function previousBump(bump) {
-        const bumpManifest = identity(
-          entry,
-          repository,
-          readRecord(JSON.parse(git(source, ["show", `${bump.sha}:package.json`]))),
-        );
-        const releasedVersion = bumpManifest.version;
-        const release = releases.find((item) => item.tag_name === `v${releasedVersion}`);
-        const published = data.versions[releasedVersion];
-        const { released, matches } = releaseMarker(release?.body, published);
-        if (
-          release &&
-          !release.draft &&
-          matches &&
-          released !== undefined &&
-          releaseVerified(released, bump, release.body, releasedVersion)
-        ) {
-          return { released, releasedVersion };
-        }
-        console.log(
-          `Waiting for ${entry.npmPackage}@${releasedVersion} to complete on npm and GitHub`,
-        );
-        const draft = release?.draft === true;
-        await rerunRelease(released ?? bump.sha, main, draft, draft && matches);
-        return null;
-      }
-      /** @param {string} released @param {Commit & {source:string}} bump @param {string} body @param {string} version */
-      function releaseVerified(released, bump, body, version) {
-        return (
-          markedSource(body) === bump.source &&
-          isAncestor(source, bump.sha, released) &&
-          isAncestor(source, released, main) &&
-          git(source, ["rev-parse", `refs/tags/v${version}^{commit}`]) === released
-        );
-      }
-      async function releaseBaseline() {
-        if (recovery) {
-          await validateRecovery(recovery);
-        } else if (latestBump) {
-          return previousBump(latestBump);
-        }
-        const releasedVersion = data.latest;
-        const tag = `v${releasedVersion}`;
-        assert.ok(
-          releases.some(
-            (release) => release.tag_name === tag && !release.draft && !release.prerelease,
-          ),
-          `Latest npm version ${releasedVersion} has no published GitHub release`,
-        );
-        const released = git(source, ["rev-parse", `refs/tags/${tag}^{commit}`]);
-        const tagged = identity(
-          entry,
-          repository,
-          readRecord(JSON.parse(git(source, ["show", `${released}:package.json`]))),
-        );
-        assert.ok(
-          tagged.version === releasedVersion,
-          "Latest npm version and GitHub tag manifest differ",
-        );
+      const releasedVersion = bumpManifest.version;
+      const release = releases.find((item) => item.tag_name === `v${releasedVersion}`);
+      const published = data.versions[releasedVersion];
+      const { released, matches } = releaseMarker(release?.body, published);
+      if (
+        release &&
+        !release.draft &&
+        matches &&
+        released !== undefined &&
+        releaseVerified(released, bump, release.body, releasedVersion)
+      ) {
         return { released, releasedVersion };
       }
-      const baseline = await releaseBaseline();
-      // Release completion can finalize a draft, but queued changes wait for the next batch.
-      if (!baseline || process.env.GITHUB_EVENT_NAME === "workflow_run") {
-        return;
-      }
-      const { released, releasedVersion } = baseline;
-      if (!recovery && versionOnly(source, released, main)) {
-        console.log(`Main has nothing to release since v${releasedVersion}`);
-        return;
-      }
-
-      const cursor = commits.findIndex((commit) => commit.sha === released);
-      assert.ok(cursor >= 0, "The latest release is not on main's first-parent history");
-      async function selectSource() {
-        if (recovery) {
-          return main;
-        }
-        if (!latestBump && cursor > 0) {
-          const installed = git(source, [
-            "log",
-            "--first-parent",
-            "--diff-filter=A",
-            "-1",
-            "--format=%H",
-            main,
-            "--",
-            ".github/workflows/npm-version.yml",
-          ]);
-          const installation = commits.findIndex((commit) => commit.sha === installed);
-          assert.ok(
-            installation >= 0,
-            "The version workflow is missing from main's first-parent history",
-          );
-          if (installation < cursor) {
-            return installed;
-          }
-        }
-        return firstChange();
-      }
-      async function firstChange() {
-        for (let index = cursor - 1; index >= 0; index--) {
-          const commit = commits[index];
-          assert.ok(commit);
-          if (!(await isVersionCommit(commit, commits[index + 1]?.sha, inspectCommit, source))) {
-            return commit.sha;
-          }
-        }
-        return null;
-      }
-      const selected = await selectSource();
-      if (selected === null) {
-        console.log("Main has no unreleased source commits");
-        return;
-      }
-      assert.ok(isAncestor(source, selected, main), "Release source is not an ancestor of main");
-
+      console.log(
+        `Waiting for ${entry.npmPackage}@${releasedVersion} to complete on npm and GitHub`,
+      );
+      const draft = release?.draft === true;
+      await rerunRelease(released ?? bump.sha, main, draft, draft && matches);
+      return null;
+    }
+    /** @param {string} released @param {Commit & {source:string}} bump @param {string} body @param {string} version */
+    function releaseVerified(released, bump, body, version) {
+      return (
+        markedSource(body) === bump.source &&
+        isAncestor(source, bump.sha, released) &&
+        isAncestor(source, released, main) &&
+        git(source, ["rev-parse", `refs/tags/v${version}^{commit}`]) === released
+      );
+    }
+    async function releaseBaseline() {
       if (recovery) {
-        return commitVersion(selected, releasedVersion, undefined);
+        await validateRecovery(recovery);
+      } else if (latestBump) {
+        return previousBump(latestBump);
       }
-      const packageRoot = mkdtempSync(join(tmpdir(), "npm-version-package-"));
-      try {
-        const comparison = await comparePublishedPackage(
-          source,
-          main,
-          readRecord(data.versions[releasedVersion]),
-          packageRoot,
-        );
-        if (comparison.unchanged) {
-          console.log(
-            `Main builds the package published as v${releasedVersion}; nothing to release`,
-          );
-          return;
-        }
-        return await commitVersion(selected, releasedVersion, comparison.modules);
-      } finally {
-        rmSync(packageRoot, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
-      }
+      const releasedVersion = data.latest;
+      const tag = `v${releasedVersion}`;
+      assert.ok(
+        releases.some(
+          (release) => release.tag_name === tag && !release.draft && !release.prerelease,
+        ),
+        `Latest npm version ${releasedVersion} has no published GitHub release`,
+      );
+      const released = git(source, ["rev-parse", `refs/tags/${tag}^{commit}`]);
+      const tagged = identity(
+        entry,
+        repository,
+        readRecord(JSON.parse(git(source, ["show", `${released}:package.json`]))),
+      );
+      assert.ok(
+        tagged.version === releasedVersion,
+        "Latest npm version and GitHub tag manifest differ",
+      );
+      return { released, releasedVersion };
+    }
+    const baseline = await releaseBaseline();
+    // Release completion can finalize a draft, but queued changes wait for the next batch.
+    if (!baseline || process.env.GITHUB_EVENT_NAME === "workflow_run") {
+      return;
+    }
+    const { released, releasedVersion } = baseline;
+    if (!recovery && versionOnly(source, released, main)) {
+      console.log(`Main has nothing to release since v${releasedVersion}`);
+      return;
+    }
 
-      /** @param {string} selectedSource @param {string} previousVersion @param {string | undefined} modules */
-      async function commitVersion(selectedSource, previousVersion, modules) {
-        scopedGit(["switch", "--force", "--detach", main]);
-        const manifest = identity(entry, repository, readObject(join(source, "package.json")));
-        const tags = scopedGit(["tag", "--list"]).split("\n").filter(Boolean);
-        const version = nextVersion(manifest.version, Object.keys(data.versions), tags);
-        const notes = await releaseNotes(version);
-        /** @param {string} next */
-        async function releaseNotes(next) {
-          const previous = releases.find(
-            (item) => !item.draft && item.tag_name === `v${data.latest}`,
-          )?.tag_name;
-          const generated = await request("releases/generate-notes", {
-            method: "POST",
-            body: {
-              tag_name: `v${next}`,
-              target_commitish: main,
-              ...(present(previous) ? { previous_tag_name: previous } : {}),
-            },
-          });
-          const subject = git(source, ["show", "-s", "--format=%s", selectedSource]);
-          const replacement = recovery
-            ? `- Supersedes unpublished ${recovery.version} from ${recovery.source}. Includes all changes since v${previousVersion}; the original release records remain unchanged.\n\n`
-            : "";
-          return `${replacement}- ${subject} ([${selectedSource.slice(0, 7)}](https://github.com/${repository}/commit/${selectedSource}))\n\n${string(readRecord(generated).body ?? "")}`;
-        }
-        const fragments = treeFragments(source, "HEAD");
-        stageVersion(source, {
-          version,
-          notes,
-          date: new Date().toISOString().slice(0, 10),
-          supersededVersion: recovery?.version,
-          fragmentNotes: fragments.notes,
-        });
-        if (fragments.paths.length > 0) {
-          scopedGit(["rm", "-q", "--", ...fragments.paths]);
-        }
-        formatVersion(source, modules);
-        scopedGit(["add", ...versionFiles]);
-        const message = `chore(release): ${version}\n\n${sourceMarker(selectedSource)}${recovery ? `\n\n${supersessionMarker(recovery)}` : ""}`;
-        scopedGit(["commit", "-m", message]);
-        assert.ok(
-          versionOnly(source, main, "HEAD"),
-          "Automatic version commit changed non-version files",
-        );
-        const localTree = scopedGit(["rev-parse", "HEAD^{tree}"]);
-        const published = await publishSignedCommit(
-          source,
-          main,
-          message,
-          fragments.paths,
-          localTree,
-        );
-        if (published.updated) {
-          git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
-          output({ commit: published.sha, version, source: selectedSource });
-          console.log(
-            `Committed ${entry.npmPackage}@${version} (${published.sha}) on main for ${selectedSource}`,
-          );
-          return;
-        }
+    const cursor = commits.findIndex((commit) => commit.sha === released);
+    assert.ok(cursor >= 0, "The latest release is not on main's first-parent history");
+    async function selectSource() {
+      if (recovery) {
         return main;
       }
+      if (!latestBump && cursor > 0) {
+        const installed = git(source, [
+          "log",
+          "--first-parent",
+          "--diff-filter=A",
+          "-1",
+          "--format=%H",
+          main,
+          "--",
+          ".github/workflows/npm-version.yml",
+        ]);
+        const installation = commits.findIndex((commit) => commit.sha === installed);
+        assert.ok(
+          installation >= 0,
+          "The version workflow is missing from main's first-parent history",
+        );
+        if (installation < cursor) {
+          return installed;
+        }
+      }
+      return firstChange();
     }
-  } finally {
-    if (root !== undefined) {
-      rmSync(root, { recursive: true, force: true });
+    async function firstChange() {
+      for (let index = cursor - 1; index >= 0; index--) {
+        const commit = commits[index];
+        assert.ok(commit);
+        if (!(await isVersionCommit(commit, commits[index + 1]?.sha, inspectCommit, source))) {
+          return commit.sha;
+        }
+      }
+      return null;
+    }
+    const selected = await selectSource();
+    if (selected === null) {
+      console.log("Main has no unreleased source commits");
+      return;
+    }
+    assert.ok(isAncestor(source, selected, main), "Release source is not an ancestor of main");
+
+    if (recovery) {
+      return commitVersion(selected, releasedVersion, undefined);
+    }
+    using packageRoot = mkdtempDisposableSync(join(tmpdir(), "npm-version-package-"));
+    const comparison = await comparePublishedPackage(
+      source,
+      main,
+      readRecord(data.versions[releasedVersion]),
+      packageRoot.path,
+    );
+    if (comparison.unchanged) {
+      console.log(`Main builds the package published as v${releasedVersion}; nothing to release`);
+      return;
+    }
+    return await commitVersion(selected, releasedVersion, comparison.modules);
+
+    /** @param {string} selectedSource @param {string} previousVersion @param {string | undefined} modules */
+    async function commitVersion(selectedSource, previousVersion, modules) {
+      scopedGit(["switch", "--force", "--detach", main]);
+      const manifest = identity(entry, repository, readObject(join(source, "package.json")));
+      const tags = scopedGit(["tag", "--list"]).split("\n").filter(Boolean);
+      const version = nextVersion(manifest.version, Object.keys(data.versions), tags);
+      const notes = await releaseNotes(version);
+      /** @param {string} next */
+      async function releaseNotes(next) {
+        const previous = releases.find(
+          (item) => !item.draft && item.tag_name === `v${data.latest}`,
+        )?.tag_name;
+        const generated = await request("releases/generate-notes", {
+          method: "POST",
+          body: {
+            tag_name: `v${next}`,
+            target_commitish: main,
+            ...(present(previous) ? { previous_tag_name: previous } : {}),
+          },
+        });
+        const subject = git(source, ["show", "-s", "--format=%s", selectedSource]);
+        const replacement = recovery
+          ? `- Supersedes unpublished ${recovery.version} from ${recovery.source}. Includes all changes since v${previousVersion}; the original release records remain unchanged.\n\n`
+          : "";
+        return `${replacement}- ${subject} ([${selectedSource.slice(0, 7)}](https://github.com/${repository}/commit/${selectedSource}))\n\n${string(readRecord(generated).body ?? "")}`;
+      }
+      const fragments = treeFragments(source, "HEAD");
+      stageVersion(source, {
+        version,
+        notes,
+        date: new Date().toISOString().slice(0, 10),
+        supersededVersion: recovery?.version,
+        fragmentNotes: fragments.notes,
+      });
+      if (fragments.paths.length > 0) {
+        scopedGit(["rm", "-q", "--", ...fragments.paths]);
+      }
+      formatVersion(source, modules);
+      scopedGit(["add", ...versionFiles]);
+      const message = `chore(release): ${version}\n\n${sourceMarker(selectedSource)}${recovery ? `\n\n${supersessionMarker(recovery)}` : ""}`;
+      scopedGit(["commit", "-m", message]);
+      assert.ok(
+        versionOnly(source, main, "HEAD"),
+        "Automatic version commit changed non-version files",
+      );
+      const localTree = scopedGit(["rev-parse", "HEAD^{tree}"]);
+      const published = await publishSignedCommit(
+        source,
+        main,
+        message,
+        fragments.paths,
+        localTree,
+      );
+      if (published.updated) {
+        git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+        output({ commit: published.sha, version, source: selectedSource });
+        console.log(
+          `Committed ${entry.npmPackage}@${version} (${published.sha}) on main for ${selectedSource}`,
+        );
+        return;
+      }
+      return main;
     }
   }
 }

@@ -37,13 +37,22 @@ jobs:
       - name: Install the pinned quality tools
         working-directory: automation
         run: npm ci --ignore-scripts
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: hashFiles('source/**/pnpm-lock.yaml', '!source/**/node_modules/**') != ''
+        with:
+          version: '12.31.0'
       - name: Install caller dependencies for type checking
         working-directory: source
         shell: bash
         run: |
-          git ls-files -z -- ':(glob)**/package-lock.json' ':(exclude,glob)**/node_modules/**' |
+          git ls-files -z -- ':(glob)**/package-lock.json' ':(glob)**/pnpm-lock.yaml' ':(exclude,glob)**/node_modules/**' |
             while IFS= read -r -d '' lock; do
-              npm ci --prefix "$(dirname -- "$lock")" --ignore-scripts </dev/null
+              project=$(dirname -- "$lock")
+              case "${lock##*/}" in
+                package-lock.json) npm ci --prefix "$project" --ignore-scripts ;;
+                # Start pnpm inside the project so it honors the packageManager version.
+                pnpm-lock.yaml) (cd -- "$project" && pnpm install --frozen-lockfile --ignore-scripts) ;;
+              esac </dev/null
             done
       - name: Add Rust checks to the selected toolchain
         if: hashFiles('source/**/Cargo.toml') != ''

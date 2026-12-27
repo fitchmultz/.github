@@ -47,7 +47,7 @@ jobs:
 
 Public callers default to `ubuntu-latest`. Private callers default to the isolated Linux runner. To select that runner explicitly, set `with: { runs-on: '["self-hosted","Linux","home-linux-isolated"]' }`. The input also accepts a single Linux x64 runner label.
 
-Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow installs dependencies from each tracked `package-lock.json` outside `node_modules`, including nested packages. The gate follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options, runs type-aware Oxlint and Oxfmt, and checks shell scripts, composite action shell steps and workflows. Cargo workspaces need committed lockfiles for Clippy; Python sources get both Ruff checks. No `fleet.json` entry is required.
+Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow runs `npm ci` for each tracked `package-lock.json` and `pnpm install --frozen-lockfile` for each tracked `pnpm-lock.yaml`, including nested projects outside `node_modules`. Both installs disable lifecycle scripts. The gate follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options, runs type-aware Oxlint and Oxfmt, and checks shell scripts, composite action shell steps and workflows. Cargo workspaces need committed lockfiles for Clippy; Python sources get both Ruff checks. No `fleet.json` entry is required.
 
 ## Security updates
 

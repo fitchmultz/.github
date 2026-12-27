@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
+  mkdtempDisposableSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -154,26 +155,22 @@ function versionChangelog(
 
 /** @param {string} source @param {string} version */
 function setVersion(source, version) {
-  const root = mkdtempSync(join(tmpdir(), "npm-version-"));
-  try {
-    const env = isolatedEnvironment(root);
-    run(
-      "npm",
-      ["version", version, "--no-git-tag-version", "--ignore-scripts", "--allow-same-version"],
-      { cwd: source, env },
-    );
-    const manifest = readObject(join(source, "package.json"));
-    assert.equal(manifest.version, version);
-    const lock = readObject(join(source, "package-lock.json"));
-    assert.equal(lock.version, version, "npm did not update the lockfile version");
-    assert.equal(
-      readRecord(readRecord(lock.packages)[""]).version,
-      version,
-      "npm did not update the lockfile root version",
-    );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  using root = mkdtempDisposableSync(join(tmpdir(), "npm-version-"));
+  const env = isolatedEnvironment(root.path);
+  run(
+    "npm",
+    ["version", version, "--no-git-tag-version", "--ignore-scripts", "--allow-same-version"],
+    { cwd: source, env },
+  );
+  const manifest = readObject(join(source, "package.json"));
+  assert.equal(manifest.version, version);
+  const lock = readObject(join(source, "package-lock.json"));
+  assert.equal(lock.version, version, "npm did not update the lockfile version");
+  assert.equal(
+    readRecord(readRecord(lock.packages)[""]).version,
+    version,
+    "npm did not update the lockfile root version",
+  );
 }
 
 /** @param {string} source @param {ReleaseNotes} release */
