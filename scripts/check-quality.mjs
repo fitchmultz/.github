@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  constants,
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,11 +72,12 @@ const oxlint = tool("oxlint");
  * @param {string} script
  * @param {readonly string[]} args
  * @param {boolean} [quiet] Return stdout without printing it.
+ * @param {string} [cwd]
  * @returns {{ passed: boolean, stdout: string }}
  */
-function check(label, script, args, quiet = false) {
+function check(label, script, args, quiet = false, cwd = root) {
   const result = spawnSync(process.execPath, [script, ...args], {
-    cwd: root,
+    cwd,
     // The type-aware Oxlint subprocess needs the pinned tsrs even in a separate checkout.
     env: {
       ...process.env,
@@ -116,7 +126,7 @@ function directivesAbsent(files) {
  * @param {readonly string[]} files
  */
 function checkProgram(project, files) {
-  const directory = mkdtempSync(join(root, ".quality-"));
+  const directory = mkdtempSync(join(dirname(join(root, project)), ".quality-"));
   try {
     writeFileSync(
       join(directory, "tsconfig.json"),
@@ -133,7 +143,59 @@ function checkProgram(project, files) {
       ["-p", directory, "--listFilesOnly"],
       true,
     );
-    return { compiler, membership };
+    return {
+      passed: compiler.passed && membership.passed,
+      program: programFiles(root, membership.passed ? membership.stdout : ""),
+    };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/** @param {string} base @param {string} listing */
+function programFiles(base, listing) {
+  return new Set(
+    listing
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((file) => relative(base, realpathSync.native(file))),
+  );
+}
+
+/**
+ * References are not inherited through extends. Build the original configs together:
+ * --noEmit breaks composite imports (TS6310) and still writes build info.
+ * @param {readonly string[]} files
+ * @param {readonly string[]} projects
+ */
+function buildGraph(files, projects) {
+  const directory = mkdtempSync(join(tmpdir(), "quality-build-"));
+  try {
+    // Preserve relative workspace links and package-local @types, but never emit into the checkout.
+    const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
+    for (const file of files) {
+      cpSync(join(root, file), join(directory, file), copy);
+    }
+    for (const parent of new Set(files.map(dirname))) {
+      const modules = join(parent, "node_modules");
+      if (existsSync(modules)) {
+        cpSync(modules, join(directory, modules), copy);
+      }
+    }
+    const build = check(
+      "compiler graph",
+      tsc,
+      ["--build", "--force", "--listFiles", ...projects],
+      true,
+      directory,
+    );
+    if (!build.passed) {
+      console.error(build.stdout);
+    }
+    return {
+      passed: build.passed,
+      program: programFiles(realpathSync.native(directory), build.passed ? build.stdout : ""),
+    };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -161,20 +223,14 @@ function effectiveProject(project) {
   return { project, roots, options, references, passed: shown.passed };
 }
 
-/** @param {ReturnType<typeof effectiveProject>} config @param {readonly string[]} expected */
-function verifyProject({ project, roots, options, passed }, expected) {
+/** @param {ReturnType<typeof effectiveProject>} config @param {readonly string[]} expected @param {ReturnType<typeof buildGraph>} [graph] */
+function verifyProject({ project, roots, options, passed }, expected, graph) {
   if (!passed || expected.length === 0) {
     return passed;
   }
-  const { compiler, membership } = checkProgram(project, expected);
-  const program = new Set(
-    (membership.passed ? membership.stdout : "")
-      .split(/\r?\n/)
-      .filter((line) => line !== "")
-      .map((file) => relative(root, realpathSync.native(file))),
-  );
+  const compiler = graph ?? checkProgram(project, expected);
   console.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
-  const missingEntrypoints = expected.filter((file) => !program.has(file));
+  const missingEntrypoints = expected.filter((file) => !compiler.program.has(file));
   for (const file of missingEntrypoints) {
     console.log(`scope: ${file} is outside the compiler program`);
   }
@@ -213,7 +269,6 @@ function verifyProject({ project, roots, options, passed }, expected) {
 
   return [
     compiler.passed,
-    membership.passed,
     missingEntrypoints.length === 0,
     unrooted.length === 0,
     disabled.length === 0,
@@ -222,7 +277,7 @@ function verifyProject({ project, roots, options, passed }, expected) {
 }
 
 /** @param {ReturnType<typeof inventory>} scope */
-function typecheck({ configs, sources }) {
+function typecheck({ files, configs, sources }) {
   if (root === automation) {
     const primary = verifyProject(
       effectiveProject("./tsconfig.json"),
@@ -250,13 +305,20 @@ function typecheck({ configs, sources }) {
   if (missing.length > 0) {
     console.error(`tsconfig: missing project roots: ${missing.join(" ")}`);
   }
+  const graph = new Set(
+    projects.flatMap(({ project, references }) =>
+      references.length === 0 ? [] : [project, ...references],
+    ),
+  );
+  const build = graph.size > 0 ? buildGraph(files, [...graph]) : undefined;
   const results = projects.map((project) =>
     verifyProject(
       project,
       sources.filter((file) => project.roots.has(file)),
+      graph.has(project.project) ? build : undefined,
     ),
   );
-  return missing.length === 0 && results.every(Boolean);
+  return missing.length === 0 && build?.passed !== false && results.every(Boolean);
 }
 
 /** @param {readonly string[]} sources */

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -11,6 +19,13 @@ const script = fileURLToPath(new URL("../scripts/check-baseline.mjs", import.met
 const installed = existsSync(new URL("../node_modules/yaml", import.meta.url));
 const options = { skip: !installed && "Runs in configuration after npm ci" };
 const link = "https://fitchhub.com/standards/agent-baseline.md";
+const compilerOptions = {
+  strict: true,
+  noUncheckedIndexedAccess: true,
+  exactOptionalPropertyTypes: true,
+  erasableSyntaxOnly: true,
+  lib: ["es2024", "ESNext.Disposable"],
+};
 
 /** @param {import('node:test').TestContext} t */
 function checkout(t) {
@@ -63,13 +78,6 @@ await test(
     track("pkg/index.ts", "export const value = 1;\n");
     assert.match(run(1), /tsconfig/);
     track("pkg/tsconfig.json", '{"extends":"../base.json","files":["index.ts"]}');
-    const compilerOptions = {
-      strict: true,
-      noUncheckedIndexedAccess: true,
-      exactOptionalPropertyTypes: true,
-      erasableSyntaxOnly: true,
-      lib: ["es2024", "ESNext.Disposable"],
-    };
     track("base.json", JSON.stringify({ compilerOptions: { ...compilerOptions, strict: false } }));
     assert.match(run(1), /must enable strict/);
     track("base.json", JSON.stringify({ compilerOptions }));
@@ -89,6 +97,61 @@ await test(
     assert.match(run(1), /format: exit 1/);
     track("pkg/omitted.ts", "export const value = 2;\n");
     assert.match(run(1), /missing project roots: pkg\/omitted.ts/);
+  },
+);
+
+await test(
+  "standalone nested projects find only their own installed ambient types",
+  options,
+  (t) => {
+    const { cwd, track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(
+      "pkg/tsconfig.json",
+      JSON.stringify({ compilerOptions: { ...compilerOptions, types: ["local"] } }),
+    );
+    track("pkg/index.ts", "export const value: number = ambient;\n");
+    const types = join(cwd, "pkg/node_modules/@types/local");
+    mkdirSync(types, { recursive: true });
+    writeFileSync(join(types, "index.d.ts"), "declare const ambient: number;\n");
+    run(0);
+    writeFileSync(join(types, "index.d.ts"), "declare const ambient: string;\n");
+    assert.match(run(1), /TS2322/);
+    assert.deepEqual(readdirSync(join(cwd, "pkg")).sort(), [
+      "index.ts",
+      "node_modules",
+      "tsconfig.json",
+    ]);
+  },
+);
+
+await test(
+  "solution builds check cross-project imports and cycles without leaving outputs",
+  options,
+  (t) => {
+    const { cwd, track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track("tsconfig.json", '{"files":[],"references":[{"path":"./app"}]}');
+    const project = {
+      compilerOptions: { ...compilerOptions, composite: true, rootDir: ".", outDir: "build" },
+      files: ["index.ts"],
+    };
+    track("lib/tsconfig.json", JSON.stringify(project));
+    track("lib/index.ts", "export const value = 1;\n");
+    track("app/tsconfig.json", JSON.stringify({ ...project, references: [{ path: "../lib" }] }));
+    track(
+      "app/index.ts",
+      'import { value } from "../lib/index.js";\nexport const result: number = value;\n',
+    );
+    run(0);
+    track("lib/index.ts", 'export const value = "wrong";\n');
+    assert.match(run(1), /TS2322/);
+    track("lib/index.ts", "export const value = 1;\n");
+    track("lib/tsconfig.json", JSON.stringify({ ...project, references: [{ path: "../app" }] }));
+    assert.match(run(1), /TS6202/);
+    for (const directory of ["app", "lib"]) {
+      assert.deepEqual(readdirSync(join(cwd, directory)).sort(), ["index.ts", "tsconfig.json"]);
+    }
   },
 );
 
