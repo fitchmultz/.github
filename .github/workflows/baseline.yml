@@ -4,7 +4,11 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: Linux x64 runner label or JSON array of labels
+        description: Linux runner label or JSON array of labels
+        type: string
+        default: ''
+      node-version:
+        description: Node.js version or semver range; empty reads source/.nvmrc, source/.node-version or source/package.json, then defaults to 26
         type: string
         default: ''
 
@@ -25,18 +29,97 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Resolve Node.js version
+        id: node_version
+        working-directory: source
+        shell: bash
+        env:
+          REQUESTED_NODE_VERSION: ${{ inputs.node-version }}
+        run: |
+          trim() {
+            local value="$1"
+            value="${value#"${value%%[![:space:]]*}"}"
+            printf '%s' "${value%"${value##*[![:space:]]}"}"
+          }
+          version="$(trim "$REQUESTED_NODE_VERSION")"
+          if [[ -z "$version" ]]; then
+            for file in .nvmrc .node-version; do
+              if [[ -f "$file" ]]; then
+                version="$(awk '{ sub(/\r$/, ""); sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if (length($0) > 0) { print; exit } }' "$file")"
+                if [[ -n "$version" ]]; then
+                  break
+                fi
+              fi
+            done
+          fi
+          if [[ -z "$version" && -f package.json ]]; then
+            if command -v python3 >/dev/null 2>&1; then
+              version="$(
+                python3 - <<'PY' 2>/dev/null || true
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("package.json").read_text(encoding="utf-8-sig"))
+          if isinstance(manifest, dict):
+              def mapping(value):
+                  return value if isinstance(value, dict) else {}
+
+              runtime = mapping(manifest.get("devEngines")).get("runtime")
+              entries = runtime if isinstance(runtime, list) else [runtime]
+              node_runtime = next(
+                  (
+                      entry["version"].strip()
+                      for entry in entries
+                      if isinstance(entry, dict)
+                      and isinstance(entry.get("name"), str)
+                      and entry["name"].lower() == "node"
+                      and isinstance(entry.get("version"), str)
+                      and entry["version"].strip()
+                  ),
+                  None,
+              )
+              volta = mapping(manifest.get("volta")).get("node")
+              engines = mapping(manifest.get("engines")).get("node")
+              if isinstance(volta, str) and volta.strip():
+                  print(volta.strip())
+              elif node_runtime is not None:
+                  print(node_runtime)
+              elif isinstance(engines, str) and engines.strip():
+                  print(engines.strip())
+          PY
+              )"
+            elif command -v jq >/dev/null 2>&1; then
+              version="$(
+                jq -r '
+                  first(
+                    (.volta.node? // empty | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0)),
+                    ((.devEngines.runtime? // []) | (if type == "array" then . else [.] end) | map(select(type == "object" and ((.name? // "") | type == "string") and ((.name? // "") | ascii_downcase == "node") and ((.version? // "") | type == "string") and ((.version? // "") | gsub("^\\s+|\\s+$"; "") | length > 0))) | .[0].version? // empty),
+                    (.engines.node? // empty | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0))
+                  ) // ""
+                ' package.json 2>/dev/null || true
+              )"
+            fi
+          fi
+          version="${version//$'\r'/}"
+          version="$(trim "$version")"
+          if [[ "$version" == *$'\n'* ]]; then
+            printf 'Invalid multiline Node.js version from caller configuration\n' >&2
+            exit 1
+          fi
+          if [[ -z "$version" ]]; then
+            version=26
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Set up caller Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: ${{ steps.node_version.outputs.version }}
           check-latest: true
           package-manager-cache: false
       - name: Allow Oxlint's sparse virtual arenas in isolated VMs
         if: runner.environment == 'self-hosted'
         run: sudo sysctl -w vm.overcommit_memory=1
       - run: bash automation/scripts/install-baseline-tools.sh
-      - name: Install the pinned quality tools
-        working-directory: automation
-        run: npm ci --ignore-scripts
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: hashFiles('source/**/pnpm-lock.yaml', '!source/**/node_modules/**') != ''
         with:
@@ -61,6 +144,16 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup component add rustfmt clippy
+      # check-baseline.mjs and the pinned quality tools require Node >= 24.4 (using and mkdtempDisposableSync).
+      - name: Use Node.js 26 for the baseline automation
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          check-latest: true
+          package-manager-cache: false
+      - name: Install the pinned quality tools
+        working-directory: automation
+        run: npm ci --ignore-scripts
       - name: Check tracked sources
         working-directory: source
         run: node ../automation/scripts/check-baseline.mjs

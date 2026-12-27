@@ -15,7 +15,7 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
    }
    ```
 
-2. Add `.github/workflows/pi-compatibility.yml`. Replace `FULL_AUTOMATION_SHA` with the reviewed 40-character commit SHA from `fitchmultz/.github` in every external workflow call. The reusable workflow checks out its own code at `job.workflow_sha`.
+2. Add `.github/workflows/pi-compatibility.yml` calling `@main` (the reusable workflow resolves and checks out its own commit via `job.workflow_sha`; `automation-ref` remains an optional override, and third-party Actions stay pinned to full commit SHAs):
 
    ```yaml
    name: Pi compatibility
@@ -30,24 +30,24 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
 
    jobs:
      compatibility:
-       uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@FULL_AUTOMATION_SHA
+       uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
    ```
 
 3. Require the successful `compatibility` aggregate check in branch protection. See [qualification](qualification.md) for host lanes/budgets and [npm releases](npm-releases.md) for automatic publishing.
 
 ## Engineering baseline
 
-Any repository can add this job independently of Pi qualification and publishing. Pin the workflow to a reviewed full SHA as above. It needs `contents: read` and exposes one job named `baseline`.
+Any repository can add this job independently of Pi qualification and publishing. Call the workflow at `@main` as above. It needs `contents: read` and exposes one job named `baseline`.
 
 ```yaml
 jobs:
   baseline:
-    uses: fitchmultz/.github/.github/workflows/baseline.yml@FULL_AUTOMATION_SHA
+    uses: fitchmultz/.github/.github/workflows/baseline.yml@main
 ```
 
-Public callers default to `ubuntu-latest`. Private callers default to the isolated Linux runner. To select that runner explicitly, set `with: { runs-on: '["self-hosted","Linux","home-linux-isolated"]' }`. The input also accepts a single Linux x64 runner label.
+Public callers default to `ubuntu-latest`. Private callers default to the isolated Linux runner. To select that runner explicitly, set `with: { runs-on: '["self-hosted","Linux","home-linux-isolated"]' }`. The input also accepts a single Linux runner label. Tool downloads match the runner's `x86_64` or `aarch64` architecture. The workflow uses the `node-version` input when set, then `.nvmrc`, `.node-version` or the caller `package.json` Node declaration, and defaults to Node 26. Caller dependency installation uses that resolved version, while the baseline checker and pinned quality tools run on Node 26 so callers on Node 22, 24 or 26 work.
 
-Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow runs `npm ci` for each tracked `package-lock.json` and `pnpm install --frozen-lockfile` for each tracked `pnpm-lock.yaml`, including nested projects outside `node_modules`. Both installs disable lifecycle scripts. The gate follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options, runs type-aware Oxlint and Oxfmt, and checks shell scripts, composite action shell steps and workflows. Cargo workspaces need committed lockfiles for Clippy; Python sources get both Ruff checks. No `fleet.json` entry is required.
+Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow runs `npm ci` for each tracked `package-lock.json` and `pnpm install --frozen-lockfile` for each tracked `pnpm-lock.yaml`, including nested projects outside `node_modules`. Both installs disable lifecycle scripts. The gate follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options, runs type-aware Oxlint (including the baseline `ban-ts-comment` policy) and Oxfmt, and checks shell scripts, composite action shell steps and workflows. Cargo workspaces need committed lockfiles for Clippy; Python sources get both Ruff checks. No `fleet.json` entry is required.
 
 ## Security updates
 

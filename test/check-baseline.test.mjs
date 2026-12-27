@@ -103,6 +103,56 @@ await test(
 );
 
 await test(
+  "baseline enforces the repository ban-ts-comment policy for external callers",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".oxlintrc.json", '{"rules":{"no-debugger":"error"}}');
+    track(
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { ...compilerOptions, allowJs: true, checkJs: true, noEmit: true },
+        files: ["index.ts", "module.mjs"],
+      }),
+    );
+    track("index.ts", "export const value: number = 1;\n");
+    track("module.mjs", "export const value = 1;\n");
+    run(0);
+    track("module.mjs", "// @ts-nocheck\nexport const value = 1;\n");
+    assert.match(run(1), /ban-ts-comment/);
+    track("module.mjs", "export const value = 1;\n");
+    track("index.ts", "// @TS-IGNORE\nexport const value: number = 1;\n");
+    assert.match(run(1), /ban-ts-comment/);
+  },
+);
+
+await test(
+  "baseline policy preserves caller-disabled lint rules while banning ts comments",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".oxlintrc.json", '{"rules":{"no-unused-vars":"off","no-control-regex":"off"}}');
+    track(
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { ...compilerOptions, noEmit: true },
+        files: ["index.ts"],
+      }),
+    );
+    const source =
+      "const unused = 1;\n" +
+      "const pattern = /[\\x00-\\x1f]/;\n" +
+      'export const value: number = pattern.test("a") ? 1 : 2;\n';
+    track("index.ts", source);
+    run(0);
+    track("index.ts", `// @ts-nocheck\n${source}`);
+    assert.match(run(1), /ban-ts-comment/);
+  },
+);
+
+await test(
   "standalone nested projects find only their own installed ambient types",
   options,
   (t) => {
@@ -251,6 +301,70 @@ await test(
     for (const directory of [".", "nested project", pnpm]) {
       assert.ok(existsSync(join(cwd, directory, "node_modules/dep/package.json")), directory);
     }
+  },
+);
+
+await test(
+  "baseline Node resolver parses version files and BOM package manifests",
+  options,
+  async (t) => {
+    const { cwd } = checkout(t);
+    const { parse } = await import("yaml");
+    const workflow = readRecord(
+      parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
+    );
+    const steps = records(readRecord(readRecord(workflow.jobs).baseline).steps);
+    const command = string(steps.find((step) => step.name === "Resolve Node.js version")?.run);
+    /** @param {string} name @returns {string} */
+    const directory = (name) => {
+      const path = join(cwd, name);
+      mkdirSync(path);
+      return path;
+    };
+    /** @param {string} path @param {string} [requested] */
+    const resolve = (path, requested = "") => {
+      const output = join(path, "github-output");
+      writeFileSync(output, "");
+      const result = spawnSync("bash", ["-eo", "pipefail", "-c", command], {
+        cwd: path,
+        env: { ...process.env, GITHUB_OUTPUT: output, REQUESTED_NODE_VERSION: requested },
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return readFileSync(output, "utf8");
+    };
+    const nvmrc = directory("nvmrc");
+    writeFileSync(join(nvmrc, ".nvmrc"), "lts/*\n# alias\n");
+    assert.equal(resolve(nvmrc), "version=lts/*\n");
+    const commented = directory("commented");
+    writeFileSync(join(commented, ".nvmrc"), "24 # LTS\n");
+    assert.equal(resolve(commented), "version=24\n");
+    const nodeVersion = directory("node-version");
+    writeFileSync(join(nodeVersion, ".node-version"), "node\n");
+    assert.equal(resolve(nodeVersion), "version=node\n");
+    const bom = directory("bom");
+    writeFileSync(
+      join(bom, "package.json"),
+      `\uFEFF${JSON.stringify({ engines: { node: "22" } })}`,
+    );
+    assert.equal(resolve(bom), "version=22\n");
+    const whitespace = directory("whitespace");
+    writeFileSync(
+      join(whitespace, "package.json"),
+      JSON.stringify({ volta: { node: "   " }, engines: { node: "20" } }),
+    );
+    assert.equal(resolve(whitespace), "version=20\n");
+    const runtimeWhitespace = directory("runtime-whitespace");
+    writeFileSync(
+      join(runtimeWhitespace, "package.json"),
+      JSON.stringify({
+        devEngines: { runtime: [{ name: "node", version: "   " }] },
+        engines: { node: "24" },
+      }),
+    );
+    assert.equal(resolve(runtimeWhitespace), "version=24\n");
+    const explicit = directory("explicit");
+    assert.equal(resolve(explicit, "lts/*"), "version=lts/*\n");
   },
 );
 
