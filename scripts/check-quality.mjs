@@ -47,6 +47,14 @@ const categories = [
 const selection = ["--disable-nested-config", "--no-ignore=all"];
 const lintSelection = [...selection, "--deny-warnings"];
 const configMessage = "Invalid tsc --showConfig output";
+// Keep the file listing machine-readable even when a project enables compiler reports.
+const listingOptions = [
+  "--listEmittedFiles",
+  "--diagnostics",
+  "--extendedDiagnostics",
+  "--explainFiles",
+  "--traceResolution",
+].flatMap((option) => [option, "false"]);
 const strictFamily = [
   "noImplicitAny",
   "strictNullChecks",
@@ -140,7 +148,7 @@ function checkProgram(project, files) {
     const membership = check(
       "compiler membership",
       tsc,
-      ["-p", directory, "--listFilesOnly"],
+      ["-p", directory, "--listFilesOnly", ...listingOptions],
       true,
     );
     return {
@@ -185,7 +193,7 @@ function buildGraph(files, projects) {
     const build = check(
       "compiler graph",
       tsc,
-      ["--build", "--force", "--listFiles", ...projects],
+      ["--build", "--force", "--listFiles", ...listingOptions, ...projects],
       true,
       directory,
     );

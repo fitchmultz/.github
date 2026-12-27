@@ -133,7 +133,14 @@ await test(
     track("AGENTS.md", link);
     track("tsconfig.json", '{"files":[],"references":[{"path":"./app"}]}');
     const project = {
-      compilerOptions: { ...compilerOptions, composite: true, rootDir: ".", outDir: "build" },
+      compilerOptions: {
+        ...compilerOptions,
+        composite: true,
+        rootDir: ".",
+        outDir: "build",
+        listEmittedFiles: true,
+        diagnostics: true,
+      },
       files: ["index.ts"],
     };
     track("lib/tsconfig.json", JSON.stringify(project));
