@@ -178,12 +178,14 @@ function stagedLink(directory, source) {
 }
 
 /**
- * Share installed dependencies but keep compiler outputs, including existing caches, private.
+ * Keep compiler outputs, including existing caches, private to the build.
  * @param {string} directory
  * @param {string} modules
  * @param {readonly string[]} outputs
+ * @returns {{path: string, source: string, target: string}[]}
  */
-function linkDependencies(directory, modules, outputs) {
+function dependencyEntries(directory, modules, outputs) {
+  const entries = [];
   mkdirSync(join(directory, modules), { recursive: true });
   for (const entry of readdirSync(join(root, modules), { withFileTypes: true })) {
     const path = join(modules, entry.name);
@@ -195,12 +197,13 @@ function linkDependencies(directory, modules, outputs) {
       (basename(modules) === "node_modules" && entry.name.startsWith("@") && entry.isDirectory()) ||
       outputs.some((output) => output.startsWith(source + sep))
     ) {
-      linkDependencies(directory, path, outputs);
+      entries.push(...dependencyEntries(directory, path, outputs));
       continue;
     }
     const target = entry.isSymbolicLink() ? stagedLink(directory, source) : source;
-    symlinkSync(target, join(directory, path), "dir");
+    entries.push({ path, source, target });
   }
+  return entries;
 }
 
 /**
@@ -216,14 +219,23 @@ function buildGraph(files, projects) {
     cpSync(join(root, file), join(directory.path, file), copy);
   }
   const outputs = projects.flatMap(({ project, options }) =>
-    [options.tsBuildInfoFile, options.outDir, options.declarationDir]
+    [options.tsBuildInfoFile, options.outDir, options.declarationDir, options.outFile]
       .filter((path) => typeof path === "string")
       .map((path) => resolve(root, dirname(project), path)),
   );
-  for (const parent of new Set(files.map(dirname))) {
+  const dependencies = [...new Set(files.map(dirname))].flatMap((parent) => {
     const modules = join(parent, "node_modules");
-    if (existsSync(modules)) {
-      linkDependencies(directory.path, modules, outputs);
+    return existsSync(modules) ? dependencyEntries(directory.path, modules, outputs) : [];
+  });
+  // TypeScript realpaths imported declarations. A linked dependency importing a workspace
+  // peer would otherwise read stale declarations from the checkout instead of this build.
+  const hasWorkspaces = dependencies.some(({ source, target }) => source !== target);
+  for (const { path, source, target } of dependencies) {
+    const destination = join(directory.path, path);
+    if (hasWorkspaces && source === target) {
+      cpSync(source, destination, copy);
+    } else {
+      symlinkSync(target, destination, "dir");
     }
   }
   const build = check(

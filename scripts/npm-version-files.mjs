@@ -4,8 +4,10 @@ import {
   copyFileSync,
   existsSync,
   mkdtempDisposableSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -184,20 +186,24 @@ export function formatVersion(source, modules) {
   if (!present(readRecord(readObject(join(source, "package.json")).scripts ?? {}).format)) {
     return;
   }
-  using root = mkdtempDisposableSync(join(tmpdir(), "npm-version-format-"));
-  const env = isolatedEnvironment(root.path);
-  const staged = join(root.path, "source");
-  stageSource(source, staged);
-  // The comparison ends with a locked install. Move only that install into
-  // the clean formatting checkout, never the build output or host overrides.
-  if (modules !== undefined && existsSync(modules)) {
-    renameSync(modules, join(staged, "node_modules"));
-  } else {
-    run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
-  }
-  run("npm", ["run", "format"], { cwd: staged, env });
-  for (const file of versionFiles) {
-    copyFileSync(join(staged, file), join(source, file));
+  const root = mkdtempSync(join(tmpdir(), "npm-version-format-"));
+  try {
+    const env = isolatedEnvironment(root);
+    const staged = join(root, "source");
+    stageSource(source, staged);
+    // The comparison ends with a locked install. Move only that install into
+    // the clean formatting checkout, never the build output or host overrides.
+    if (modules !== undefined && existsSync(modules)) {
+      renameSync(modules, join(staged, "node_modules"));
+    } else {
+      run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
+    }
+    run("npm", ["run", "format"], { cwd: staged, env });
+    for (const file of versionFiles) {
+      copyFileSync(join(staged, file), join(source, file));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
   }
 }
 

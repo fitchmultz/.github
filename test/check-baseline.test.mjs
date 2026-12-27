@@ -150,6 +150,9 @@ await test(
     mkdirSync(join(cwd, "node_modules/@scope"), { recursive: true });
     symlinkSync("../lib", join(cwd, "node_modules/workspace-lib"), "dir");
     symlinkSync(join(cwd, "lib"), join(cwd, "node_modules/@scope/pkg"), "dir");
+    const consumer = join(cwd, "node_modules/consumer");
+    mkdirSync(consumer);
+    writeFileSync(join(consumer, "index.d.ts"), 'export { value } from "workspace-lib";\n');
     const types = join(cwd, "app/node_modules/@types/local");
     mkdirSync(types, { recursive: true });
     writeFileSync(join(types, "index.d.ts"), "type Local = number;\n");
@@ -170,9 +173,16 @@ await test(
     );
     track(
       "app/index.ts",
-      'import { value } from "workspace-lib";\nimport { value as scoped } from "@scope/pkg";\nexport const result: Local[] = [value, scoped];\n',
+      'import { value } from "consumer";\nimport { value as scoped } from "@scope/pkg";\nexport const result: Local[] = [value, scoped];\n',
     );
     run(0);
+    // An installed declaration must not resolve its peer's stale checkout output.
+    mkdirSync(join(cwd, "lib/build"));
+    const stale = join(cwd, "lib/build/index.d.ts");
+    writeFileSync(stale, "export declare const value: string;\n");
+    run(0);
+    assert.equal(readFileSync(stale, "utf8"), "export declare const value: string;\n");
+    rmSync(join(cwd, "lib/build"), { recursive: true });
     track("lib/index.ts", 'export const value = "wrong";\n');
     assert.match(run(1), /TS2322/);
     track("lib/index.ts", "export const value = 1;\n");
