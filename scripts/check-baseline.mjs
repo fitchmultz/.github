@@ -117,15 +117,75 @@ function shellSource(text) {
     .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
 }
 
-/** @param {string} script @param {Map<string, unknown>} values @param {string} location */
-function checkHomeCommands(script, values, location) {
+// curl -O takes no value, unlike wget -O. A short option's value may be attached.
+// https://curl.se/docs/manpage.html and https://www.gnu.org/software/wget/manual/wget.html
+/** @param {string} command @param {string} option */
+function takesDownloadOptionValue(command, option) {
+  if (option.startsWith("--")) {
+    return /^--(?:header|referer|user-agent|data(?:-[\w-]+)?|output(?:-document|-file)?|post-data|body-data|cookie|proxy|request|form|json|url-query|proxy-header|write-out|dump-header|upload-file)$/.test(
+      option,
+    );
+  }
+  const argument = command === "curl" ? /[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/ : /[aABDeilnoOPQRtTUwX]/;
+  return option.search(argument) === option.length - 1;
+}
+
+/** @param {string} command @param {string[]} args */
+function* downloadTargets(command, args) {
+  let options = true;
+  let skip = false;
+  for (const arg of args) {
+    if (skip) {
+      skip = false;
+    } else if (!options || !arg.startsWith("-")) {
+      yield arg;
+    } else if (arg === "--") {
+      options = false;
+    } else if (arg.startsWith("--url=")) {
+      yield arg.slice(6);
+    } else {
+      skip = takesDownloadOptionValue(command, arg);
+    }
+  }
+}
+
+/** @param {string} script @param {Map<string, unknown>} env @param {string} location */
+function checkHomeCommands(script, env, location) {
   const source = shellSource(script);
+  /** @type {Map<string, Set<string>>} */
+  let values = new Map();
+  for (const [name, value] of env) {
+    if (typeof value === "string") {
+      values.set(name, new Set([shellSource(value)]));
+    }
+  }
   /** @param {string} text */
   const expand = (text) =>
     text.replaceAll(/\$\{?(\w+)\}?/g, (match, name) => {
       const value = values.get(string(name));
-      return typeof value === "string" ? shellSource(value) : match;
+      return value?.size === 1 ? (value.values().next().value ?? match) : match;
     });
+  /** @param {string} text */
+  function possibilities(text) {
+    const name = /^\$\{?(\w+)\}?$/.exec(text)?.[1];
+    return values.get(name ?? "") ?? new Set([expand(text)]);
+  }
+  /** @param {(import("unbash").CompoundList | undefined)[]} branches */
+  function alternatives(branches) {
+    const before = values;
+    /** @type {Map<string, Set<string>>} */
+    const merged = new Map();
+    for (const branch of branches) {
+      values = new Map(before);
+      if (branch !== undefined) {
+        visit(branch);
+      }
+      for (const [name, possible] of values) {
+        merged.set(name, new Set([...(merged.get(name) ?? []), ...possible]));
+      }
+    }
+    values = merged;
+  }
   const probe =
     /^(?:\$\(\s*(?:uname\s+-m|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
   const x64 = /^(?:amd64|x86_64|x64)$/i;
@@ -150,9 +210,9 @@ function checkHomeCommands(script, values, location) {
     }
     const download =
       (command === "curl" || command === "wget") &&
-      args.some((arg) =>
-        /^(?:--url=)?https?:\/\/[^/\s"']+\/[^\s"'?#]*(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])/i.test(
-          arg,
+      [...downloadTargets(command, args)].some((arg) =>
+        [...possibilities(arg)].some((url) =>
+          /^https?:\/\/[^/\s"']+\/[^\s"'?#]*(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])/i.test(url),
         ),
       );
     const docker =
@@ -168,35 +228,40 @@ function checkHomeCommands(script, values, location) {
       );
     }
   }
-  /** @param {import("unbash").SyntaxNode} node */
-  function visit(node) {
-    // Only the commands in the architecture switch are guarded, never later commands.
-    if (node.type === "Case" && probe.test(expand(node.word.value))) {
-      if (node.items.some((item) => item.pattern.some((word) => arm.test(word.value)))) {
-        for (const item of node.items) {
-          if (!item.pattern.every((word) => x64.test(word.value))) {
-            visit(item.body);
-          }
-        }
+  /** @param {import("unbash").Case} node */
+  function visitCase(node) {
+    if (probe.test(expand(node.word.value))) {
+      const branch = node.items.find((item) => item.pattern.some((word) => arm.test(word.value)));
+      if (branch !== undefined) {
+        visit(branch.body);
         return;
       }
+    }
+    const fallback = node.items.some((item) => item.pattern.some((word) => word.value === "*"));
+    alternatives([...node.items.map((item) => item.body), ...(fallback ? [] : [undefined])]);
+  }
+  /** @param {import("unbash").SyntaxNode} node */
+  function visit(node) {
+    // On ARM64 only the selected branch runs. Other conditions can take either path.
+    if (node.type === "Case") {
+      visitCase(node);
+      return;
     }
     if (node.type === "If") {
       const target = architectureTest(node);
-      if (x64.test(target)) {
-        if (node.else !== undefined) {
-          visit(node.else);
-        }
-        node.elif.forEach(visit);
-        return;
-      }
       if (arm.test(target)) {
         visit(node.then);
-        return;
+      } else {
+        const branches = node.elif.map((branch) => branch.then);
+        if (!x64.test(target)) {
+          branches.push(node.then);
+        }
+        alternatives([...branches, node.else]);
       }
+      return;
     }
     if (node.type === "Assignment" && node.value.type === "Word") {
-      values.set(node.name, expand(node.value.value));
+      values.set(node.name, possibilities(node.value.value));
     }
     if (node.type === "Command") {
       checkCommand(node);

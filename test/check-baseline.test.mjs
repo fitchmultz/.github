@@ -536,6 +536,8 @@ await test(
     const docker = "docker run --platform linux/amd64 image";
     const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
     const switched = `case "$(uname -m)" in\n  x86_64) ${curl} ;;\n  aarch64) ${arm} ;;\nesac`;
+    const x86Url = "https://example.org/tool-linux-amd64.tar.gz";
+    const otherUrl = "https://example.org/tool";
     for (const command of [
       curl,
       wget,
@@ -544,6 +546,11 @@ await test(
       `${switched}\n${curl}`,
       `case "$(uname -m)" in x86_64) ${curl} ;; esac`,
       `url=https://example.org/tool-linux-amd64.tar.gz\ncurl -fsSL "$url"`,
+      `url=${x86Url}\nif [ -f override ]; then url=${otherUrl}; fi\ncurl "$url"`,
+      `if [ -f override ]; then url=${x86Url}; else url=${otherUrl}; fi\nwget "$url"`,
+      `curl -O ${x86Url}`,
+      `curl -fsSLo tool --url=${x86Url}`,
+      `wget -O tool ${x86Url}`,
       docker,
       `sudo ${docker}`,
       "docker build --platform=linux/amd64 .",
@@ -563,6 +570,15 @@ await test(
       { run: `arch=$(uname -m)\ncase "$arch" in x86_64) ${curl} ;; arm64) ${arm} ;; esac` },
       { run: `curl https://example.org/tool; echo "https://example.org/tool-amd64"` },
       { run: `url=https://example.org/tool-amd64\necho "$url"\n${arm}` },
+      { run: `url=${x86Url}\nurl=${otherUrl}\ncurl "$url"` },
+      {
+        run: `url=${x86Url}\nif [ "$(uname -m)" = aarch64 ]; then url=${otherUrl}; else echo x86; fi\ncurl "$url"`,
+      },
+      { run: `curl -H ${x86Url} -e ${x86Url} -A ${x86Url} -d ${x86Url} -o ${x86Url} ${otherUrl}` },
+      {
+        run: `curl --header ${x86Url} --referer ${x86Url} --user-agent ${x86Url} --data-raw ${x86Url} --output ${x86Url} ${otherUrl}`,
+      },
+      { run: `wget -O ${x86Url} --referer ${x86Url} --header ${x86Url} -U ${x86Url} ${otherUrl}` },
       { run: `echo "${docker}"` },
       { run: 'curl "https://example.org/tool-$(uname -m)"' },
       { run: "curl https://example.org/tool-${{ runner.arch == 'X64' && 'amd64' || 'arm64' }}" },
