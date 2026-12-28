@@ -554,6 +554,7 @@ await test(
       `url=https://example.org/tool-linux-amd64.tar.gz\ncurl -fsSL "$url"`,
       `url=${x86Url}\nif [ -f override ]; then url=${otherUrl}; fi\ncurl "$url"`,
       `if [ -f override ]; then url=${x86Url}; else url=${otherUrl}; fi\nwget "$url"`,
+      'url=https://example.org/tool-amd64; if [ -f override ]; then curl "$url"; elif url=https://example.org/tool-arm64; then echo fallback; fi',
       `curl -O ${x86Url}`,
       `curl -fsSLo tool --url=${x86Url}`,
       `wget -O tool ${x86Url}`,

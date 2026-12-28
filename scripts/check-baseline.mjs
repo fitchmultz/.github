@@ -170,17 +170,21 @@ function checkHomeCommands(script, env, location) {
     const name = /^\$\{?(\w+)\}?$/.exec(text)?.[1];
     return values.get(name ?? "") ?? new Set([expand(text)]);
   }
-  /** @param {(import("unbash").CompoundList | undefined)[]} branches */
-  function alternatives(branches) {
+  /** @param {import("unbash").CompoundList} branch */
+  function branchValues(branch) {
     const before = values;
+    values = new Map(before);
+    visit(branch);
+    const after = values;
+    values = before;
+    return after;
+  }
+  /** @param {Map<string, Set<string>>[]} branches */
+  function mergeValues(branches) {
     /** @type {Map<string, Set<string>>} */
     const merged = new Map();
     for (const branch of branches) {
-      values = new Map(before);
-      if (branch !== undefined) {
-        visit(branch);
-      }
-      for (const [name, possible] of values) {
+      for (const [name, possible] of branch) {
         merged.set(name, new Set([...(merged.get(name) ?? []), ...possible]));
       }
     }
@@ -247,7 +251,10 @@ function checkHomeCommands(script, env, location) {
       }
     }
     const fallback = node.items.some((item) => item.pattern.some((word) => word.value === "*"));
-    alternatives([...node.items.map((item) => item.body), ...(fallback ? [] : [undefined])]);
+    mergeValues([
+      ...node.items.map((item) => branchValues(item.body)),
+      ...(fallback ? [] : [values]),
+    ]);
   }
   /** @param {import("unbash").SyntaxNode} node */
   function visit(node) {
@@ -262,14 +269,17 @@ function checkHomeCommands(script, env, location) {
         visit(clause.clause);
         const target = architectureTest(clause);
         if (target !== false) {
-          branches.push(clause.then);
+          branches.push(branchValues(clause.then));
         }
         if (target === true) {
-          alternatives(branches);
+          mergeValues(branches);
           return;
         }
       }
-      alternatives([...branches, node.else]);
+      if (node.else !== undefined) {
+        visit(node.else);
+      }
+      mergeValues([...branches, values]);
       return;
     }
     if (node.type === "Assignment" && node.value.type === "Word") {
