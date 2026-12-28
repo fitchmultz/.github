@@ -10,6 +10,8 @@ import {
   readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -22,6 +24,7 @@ import {
   readArray,
   readJson,
   readMatch,
+  readObject,
   readRecord,
   run,
   sha256,
@@ -747,6 +750,60 @@ export function writeDevelopmentManifest(file, specifiers) {
 }
 
 /**
+ * Node resolves imports from a package's real path. Only loader aliases are host
+ * singletons; ordinary cohort packages belong beside the checkout's peers.
+ * @param {string} directory
+ * @param {HostIdentity} host
+ */
+function installDevelopmentCohort(directory, host) {
+  const installed = join(directory, "node_modules");
+  for (const [name, source] of Object.entries(host.packageDirs)) {
+    const target = join(installed, name);
+    assert.ok(
+      realpathSync.native(target) === source,
+      `Development imports resolved a different ${name}`,
+    );
+    if (hostProvidedExtensionPackages.has(name)) {
+      continue;
+    }
+    const manifest = readObject(join(source, "package.json"));
+    const nested = join(source, "node_modules");
+    unlinkSync(target);
+    cpSync(source, target, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (path) => path !== nested,
+    });
+    assert.ok(
+      isDeepStrictEqual(readObject(join(target, "package.json")), manifest),
+      `Development copy differs from the selected ${name}`,
+    );
+
+    // Share the checkout's selected cohort. Keep every other host resolution
+    // intact and let Node find peers the host omits in the checkout.
+    const dependencies = {
+      ...readRecord(manifest.dependencies ?? {}),
+      ...readRecord(manifest.optionalDependencies ?? {}),
+      ...readRecord(manifest.peerDependencies ?? {}),
+    };
+    for (const dependency of Object.keys(dependencies)) {
+      const local = join(nested, dependency);
+      const from = existsSync(local) ? local : join(host.directory, "node_modules", dependency);
+      const root = join(installed, dependency);
+      if (!existsSync(from) || from === host.packageDirs[dependency]) {
+        continue;
+      }
+      if (existsSync(root) && realpathSync.native(root) === realpathSync.native(from)) {
+        continue;
+      }
+      const link = join(target, "node_modules", dependency);
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(from, link, "dir");
+    }
+  }
+}
+
+/**
  * Resolves the development checkout's imports and types from the prepared host graph.
  * @param {string} directory
  * @param {HostIdentity} host
@@ -765,19 +822,14 @@ export function selectDevelopmentHost(directory, host, env) {
   }
   writeDevelopmentManifest(file, specifiers);
   try {
-    // npm links external directories without installing their dependencies. Keep the host's physical graph.
+    // npm links external directories without reinstalling the prepared host's dependencies.
     run("npm", ["install", "--ignore-scripts", "--install-links=false"], { cwd: directory, env });
+    installDevelopmentCohort(directory, host);
     const selected = hostIdentity(directory, env);
     for (const key of preservedIdentity) {
       assert.ok(
         isDeepStrictEqual(selected[key], host[key]),
         `Development selection changed the prepared host's ${key}`,
-      );
-    }
-    for (const [name, path] of Object.entries(host.packageDirs)) {
-      assert.ok(
-        realpathSync.native(join(directory, "node_modules", name)) === path,
-        `Development imports resolved a different ${name}`,
       );
     }
     return selected;
