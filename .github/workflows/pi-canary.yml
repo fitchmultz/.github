@@ -30,6 +30,9 @@ jobs:
   report:
     if: ${{ !cancelled() && vars.PI_COMPATIBILITY_ENABLED == 'true' }}
     needs: qualify
+    concurrency:
+      group: pi-release-canary-report
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
