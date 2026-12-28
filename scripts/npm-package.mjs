@@ -8,8 +8,25 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, relative, sep } from "node:path";
-import { readObject, readRecord, readArray, string, run, stageSource } from "./common.mjs";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  matchesGlob,
+  normalize,
+  relative,
+  sep,
+} from "node:path";
+import {
+  isRecord,
+  readObject,
+  readRecord,
+  readArray,
+  string,
+  run,
+  stageSource,
+} from "./common.mjs";
 import { selectDevelopmentHost } from "./hosts.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
@@ -29,6 +46,61 @@ const installScripts = new Set([
 /** @param {string} path */
 export function changelogFragment(path) {
   return /^changelog\.d\/[^/]+\.md$/.test(path) && !/^changelog\.d\/readme\.md$/i.test(path);
+}
+
+// Match only paths supplied by the checkout, Git tree, or archive. Never use a declaration as a filesystem path.
+/** @param {Record<string,unknown>} manifest @param {()=>Iterable<string>} paths */
+export function pluginFiles(manifest, paths) {
+  const plugins = isRecord(manifest.chord) ? manifest.chord.plugins : undefined;
+  if (!Array.isArray(plugins)) {
+    return [];
+  }
+  const patterns = readArray(plugins).flatMap((path) =>
+    typeof path === "string" && path !== "" && !isAbsolute(path) && !path.split("/").includes("..")
+      ? [normalize(path).replace(/\/$/, "")]
+      : [],
+  );
+  return [...paths()].filter(
+    (path) =>
+      basename(path) === "plugin.json" &&
+      patterns.some((pattern) =>
+        /[*?]/.test(pattern) ? matchesGlob(dirname(path), pattern) : dirname(path) === pattern,
+      ),
+  );
+}
+
+// Split only at the top-level version token. Preserve all other bytes, including
+// integers outside JavaScript's safe range and nested copies of the same version.
+/** @param {string} text */
+export function pluginVersion(text) {
+  const { version } = readRecord(JSON.parse(text));
+  if (typeof version !== "string") {
+    return null;
+  }
+  const probe = `${version}_`;
+  for (const { 0: token, index } of text.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
+    if (JSON.parse(token) === version) {
+      const prefix = text.slice(0, index);
+      const suffix = text.slice(index + token.length);
+      if (readRecord(JSON.parse(prefix + JSON.stringify(probe) + suffix)).version === probe) {
+        return { version, prefix, suffix };
+      }
+    }
+  }
+  throw new Error("Could not locate the plugin version");
+}
+
+// A broken historical manifest is a substantive change, not a reason to block its repair.
+/** @param {string} text */
+export function previousPluginVersion(text) {
+  try {
+    return pluginVersion(text);
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof assert.AssertionError) {
+      return;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -159,15 +231,29 @@ function installedManifest(file) {
   return JSON.stringify(manifest);
 }
 
-/** @param {string} candidate @param {string} published */
-function sameFile(candidate, published) {
+/** @param {string} candidate @param {string} published @param {{candidate:unknown,published:unknown}|undefined} versions */
+function sameFile(candidate, published, versions) {
   const [left, right] = [lstatSync(candidate), lstatSync(published)];
-  return (
-    left.isFile() &&
-    right.isFile() &&
-    (left.mode & 0o111) === (right.mode & 0o111) &&
-    readFileSync(candidate).equals(readFileSync(published))
-  );
+  if (!left.isFile() || !right.isFile() || (left.mode & 0o111) !== (right.mode & 0o111)) {
+    return false;
+  }
+  if (versions) {
+    const now = pluginVersion(readFileSync(candidate, "utf8"));
+    const before = previousPluginVersion(readFileSync(published, "utf8"));
+    if (before === undefined) {
+      return false;
+    }
+    if (now && before) {
+      if (now.version === versions.candidate && before.version === versions.published) {
+        return now.prefix === before.prefix && now.suffix === before.suffix;
+      }
+      // The same plugin bytes can become stale when only the package version changes.
+      if (versions.candidate !== versions.published) {
+        return false;
+      }
+    }
+  }
+  return readFileSync(candidate).equals(readFileSync(published));
 }
 
 /**
@@ -180,6 +266,14 @@ function sameFile(candidate, published) {
 export function packageDifference(candidate, published, directory, env) {
   const built = packedFiles(candidate, join(directory, "candidate"), env);
   const released = packedFiles(published, join(directory, "published"), env);
+  const manifest = built.get("package.json");
+  const previous = released.get("package.json");
+  const current = manifest === undefined ? {} : readObject(manifest);
+  const plugins = new Set(pluginFiles(current, () => built.keys()));
+  const versions =
+    plugins.size > 0 && previous !== undefined
+      ? { candidate: current.version, published: readObject(previous).version }
+      : undefined;
   for (const path of [...new Set([...built.keys(), ...released.keys()])].sort()) {
     if (path === "CHANGELOG.md" || path.startsWith("changelog.d/")) {
       continue;
@@ -191,7 +285,7 @@ export function packageDifference(candidate, published, directory, env) {
     if (
       path === "package.json"
         ? installedManifest(now) !== installedManifest(before)
-        : !sameFile(now, before)
+        : !sameFile(now, before, plugins.has(path) ? versions : undefined)
     ) {
       return `${path} differs`;
     }

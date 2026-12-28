@@ -38,8 +38,8 @@ import { releaseFetch } from "./release-fetch.mjs";
 /** @typedef {(sha:string)=>unknown} InspectCommit */
 /** @typedef {{method?:string,body?:object,token?:string|undefined,paginate?:boolean}} RequestOptions */
 import {
-  versionFiles,
   treeFragments,
+  treeFileModes,
   stageVersion,
   formatVersion,
   git,
@@ -308,13 +308,15 @@ async function retryCandidate(releaseRun, sha, workflowRunFinalize, token) {
   console.log(`Requested ${retry} for npm release run ${String(releaseRun.id)}`);
 }
 
-/** @param {string} source @param {string} main @param {string} message @param {string[]} deletedPaths @param {string} localTree */
-async function publishSignedCommit(source, main, message, deletedPaths, localTree) {
+/** @param {string} source @param {string} main @param {string} message @param {string[]} versionFiles @param {string[]} deletedPaths @param {string} localTree */
+async function publishSignedCommit(source, main, message, versionFiles, deletedPaths, localTree) {
   const baseCommit = readRecord(await request(`git/commits/${main}`));
   const baseTree = readRecord(baseCommit.tree);
   assert.match(string(baseTree.sha ?? ""), /^[a-f0-9]{40}$/, "Could not inspect main tree SHA");
   const tree = [];
+  const modes = treeFileModes(source, localTree, versionFiles);
   for (const file of versionFiles) {
+    const mode = string(modes.get(file), `Missing release file in the local tree: ${file}`);
     const blob = await request("git/blobs", {
       method: "POST",
       body: { content: readFileSync(join(source, file), "utf8"), encoding: "utf-8" },
@@ -324,7 +326,7 @@ async function publishSignedCommit(source, main, message, deletedPaths, localTre
       /^[a-f0-9]{40}$/,
       `Could not upload ${file} blob`,
     );
-    tree.push({ path: file, mode: "100644", type: "blob", sha: readRecord(blob).sha });
+    tree.push({ path: file, mode, type: "blob", sha: readRecord(blob).sha });
   }
   for (const path of deletedPaths) {
     tree.push({ path, mode: "100644", type: "blob", sha: null });
@@ -495,7 +497,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
       return;
     }
     const { released, releasedVersion } = baseline;
-    if (!recovery && versionOnly(source, released, main)) {
+    if (!recovery && versionOnly(source, released, main, releasedVersion)) {
       console.log(`Main has nothing to release since v${releasedVersion}`);
       return;
     }
@@ -588,7 +590,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         return `${replacement}- ${subject} ([${selectedSource.slice(0, 7)}](https://github.com/${repository}/commit/${selectedSource}))\n\n${string(readRecord(generated).body ?? "")}`;
       }
       const fragments = treeFragments(source, "HEAD");
-      stageVersion(source, {
+      const versionFiles = stageVersion(source, {
         version,
         notes,
         date: new Date().toISOString().slice(0, 10),
@@ -599,7 +601,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         scopedGit(["rm", "-q", "--", ...fragments.paths]);
       }
       formatVersion(source, modules);
-      scopedGit(["add", ...versionFiles]);
+      scopedGit(["--literal-pathspecs", "add", "--", ...versionFiles]);
       const message = `chore(release): ${version}\n\n${sourceMarker(selectedSource)}${recovery ? `\n\n${supersessionMarker(recovery)}` : ""}`;
       scopedGit(["commit", "-m", message]);
       assert.ok(
@@ -611,6 +613,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         source,
         main,
         message,
+        versionFiles,
         fragments.paths,
         localTree,
       );

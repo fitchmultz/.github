@@ -14,21 +14,31 @@ import {
   writeJson,
 } from "./common.mjs";
 import { verifyForkArtifact } from "./hosts.mjs";
+import { pluginFiles } from "./npm-package.mjs";
 import { identity as assertIdentity, versionParts } from "./npm-release-core.mjs";
 /** @typedef {ReturnType<typeof import("./npm-release-core.mjs").githubRelease>} Release */
 /** @typedef {(args:string[], options?:import("./common.mjs").RunOptions)=>string} Gh */
 
 /** @param {string} tarball @param {NodeJS.ProcessEnv} [env] */
 export function packedManifest(tarball, env) {
-  return readRecord(
-    JSON.parse(
-      run("tar", ["-xOf", basename(tarball), "package/package.json"], {
-        cwd: dirname(tarball),
-        ...(env ? { env } : {}),
-        quiet: true,
-      }),
-    ),
+  const options = { cwd: dirname(tarball), ...(env ? { env } : {}), quiet: true };
+  /** @param {string} path */
+  const extract = (path) =>
+    readRecord(JSON.parse(run("tar", ["-xOf", basename(tarball), `package/${path}`], options)));
+  const manifest = extract("package.json");
+  const plugins = pluginFiles(manifest, () =>
+    run("tar", ["-tf", basename(tarball)], options)
+      .split("\n")
+      .filter((path) => path.startsWith("package/"))
+      .map((path) => path.slice("package/".length)),
   );
+  for (const file of plugins) {
+    const plugin = extract(file);
+    if (typeof plugin.version === "string") {
+      assert.equal(plugin.version, manifest.version, `${file} version differs from package.json`);
+    }
+  }
+  return manifest;
 }
 
 /** @param {string} source @param {string} version */
