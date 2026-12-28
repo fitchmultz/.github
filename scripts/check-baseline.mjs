@@ -190,9 +190,9 @@ function checkHomeCommands(script, env, location) {
     /^(?:\$\(\s*(?:uname\s+-m|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
   const x64 = /^(?:amd64|x86_64|x64)$/i;
   const arm = /^(?:arm64|aarch64)$/i;
-  /** @param {import("unbash").If} node */
+  /** @param {import("unbash").If | import("unbash").Elif} node */
   function architectureTest(node) {
-    if (node.else === undefined && node.elif.length === 0) {
+    if (node.type === "If" && node.else === undefined && node.elif.length === 0) {
       return "";
     }
     const condition = expand(source.slice(node.clause.pos, node.clause.end));
@@ -230,8 +230,13 @@ function checkHomeCommands(script, env, location) {
   }
   /** @param {import("unbash").Case} node */
   function visitCase(node) {
-    if (probe.test(expand(node.word.value))) {
-      const branch = node.items.find((item) => item.pattern.some((word) => arm.test(word.value)));
+    const selector = expand(node.word.value);
+    if (probe.test(selector)) {
+      const linuxArch = selector.includes("uname") ? "aarch64" : "arm64";
+      const arch = selector.includes("RUNNER_ARCH") ? "ARM64" : linuxArch;
+      const branch = node.items.find((item) =>
+        item.pattern.some((word) => word.value === arch || word.value === "*"),
+      );
       if (branch !== undefined) {
         visit(branch.body);
         return;
@@ -248,16 +253,18 @@ function checkHomeCommands(script, env, location) {
       return;
     }
     if (node.type === "If") {
-      const target = architectureTest(node);
-      if (arm.test(target)) {
-        visit(node.then);
-      } else {
-        const branches = node.elif.map((branch) => branch.then);
+      const branches = [];
+      for (const clause of [node, ...node.elif]) {
+        const target = architectureTest(clause);
         if (!x64.test(target)) {
-          branches.push(node.then);
+          branches.push(clause.then);
         }
-        alternatives([...branches, node.else]);
+        if (arm.test(target)) {
+          alternatives(branches);
+          return;
+        }
       }
+      alternatives([...branches, node.else]);
       return;
     }
     if (node.type === "Assignment" && node.value.type === "Word") {

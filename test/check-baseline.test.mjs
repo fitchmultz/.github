@@ -545,6 +545,7 @@ await test(
       `echo "$(uname -m)"\n${curl}`,
       `${switched}\n${curl}`,
       `case "$(uname -m)" in x86_64) ${curl} ;; esac`,
+      `case "$(uname -m)" in arm64) ${arm} ;; *) ${curl} ;; esac`,
       `url=https://example.org/tool-linux-amd64.tar.gz\ncurl -fsSL "$url"`,
       `url=${x86Url}\nif [ -f override ]; then url=${otherUrl}; fi\ncurl "$url"`,
       `if [ -f override ]; then url=${x86Url}; else url=${otherUrl}; fi\nwget "$url"`,
@@ -567,7 +568,10 @@ await test(
     workflow(labels, [
       { run: switched },
       { run: `if [ "$(dpkg --print-architecture)" = amd64 ]; then ${wget}; else ${arm}; fi` },
-      { run: `arch=$(uname -m)\ncase "$arch" in x86_64) ${curl} ;; arm64) ${arm} ;; esac` },
+      { run: `arch=$(uname -m)\ncase "$arch" in x86_64) ${curl} ;; aarch64) ${arm} ;; esac` },
+      {
+        run: `if [ -f override ]; then echo override; elif [ "$(uname -m)" = x86_64 ]; then ${curl}; else ${arm}; fi`,
+      },
       { run: `curl https://example.org/tool; echo "https://example.org/tool-amd64"` },
       { run: `url=https://example.org/tool-amd64\necho "$url"\n${arm}` },
       { run: `url=${x86Url}\nurl=${otherUrl}\ncurl "$url"` },
