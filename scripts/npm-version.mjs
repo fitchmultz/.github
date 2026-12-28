@@ -39,6 +39,7 @@ import { releaseFetch } from "./release-fetch.mjs";
 /** @typedef {{method?:string,body?:object,token?:string|undefined,paginate?:boolean}} RequestOptions */
 import {
   treeFragments,
+  treeFileModes,
   stageVersion,
   formatVersion,
   git,
@@ -313,7 +314,9 @@ async function publishSignedCommit(source, main, message, versionFiles, deletedP
   const baseTree = readRecord(baseCommit.tree);
   assert.match(string(baseTree.sha ?? ""), /^[a-f0-9]{40}$/, "Could not inspect main tree SHA");
   const tree = [];
+  const modes = treeFileModes(source, localTree, versionFiles);
   for (const file of versionFiles) {
+    const mode = string(modes.get(file), `Missing release file in the local tree: ${file}`);
     const blob = await request("git/blobs", {
       method: "POST",
       body: { content: readFileSync(join(source, file), "utf8"), encoding: "utf-8" },
@@ -323,7 +326,7 @@ async function publishSignedCommit(source, main, message, versionFiles, deletedP
       /^[a-f0-9]{40}$/,
       `Could not upload ${file} blob`,
     );
-    tree.push({ path: file, mode: "100644", type: "blob", sha: readRecord(blob).sha });
+    tree.push({ path: file, mode, type: "blob", sha: readRecord(blob).sha });
   }
   for (const path of deletedPaths) {
     tree.push({ path, mode: "100644", type: "blob", sha: null });

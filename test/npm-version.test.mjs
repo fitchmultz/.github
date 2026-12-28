@@ -211,9 +211,11 @@ await test("the signed version commit synchronizes the declared Roam plugin with
   const original =
     '{\n\t"nested": { "version": "4.0.0" },\n\t"id": 9007199254740992,\n\t"version" : "4.0.0"\n}\n';
   writeFileSync(join(f.writer, plugin), original);
+  chmodSync(join(f.writer, plugin), 0o755);
   const parent = f.advance("Add a Roam plugin");
   success(f.reconcile());
   const bump = f.ref();
+  assert.equal(git(f.source, "ls-tree", "--format=%(objectmode)", bump, "--", plugin), "100755");
   assert.equal(versionOnly(f.source, parent, bump), true);
   assert.equal(
     git(f.source, "diff", "--name-only", parent, bump),
@@ -241,6 +243,22 @@ await test("the signed version commit synchronizes the declared Roam plugin with
     "a published mismatch needs a release",
   );
   assert.equal(versionOnly(f.source, parent, bump), true);
+});
+
+await test("fixing a malformed plugin is a release change, but a malformed target is invalid", (t) => {
+  const f = fixture(t);
+  const path = join(f.writer, "package.json");
+  write(path, { ...read(path), chord: { plugins: ["./roam"] } });
+  mkdirSync(join(f.writer, "roam"));
+  const plugin = join(f.writer, "roam/plugin.json");
+  write(plugin, { version: "4.0.0" });
+  const valid = f.advance("Add a valid plugin");
+  for (const text of ["{", "[]"]) {
+    writeFileSync(plugin, text);
+    git(f.writer, "commit", "-am", "Malformed plugin");
+    assert.equal(versionOnly(f.writer, "HEAD", valid, "4.0.0"), false);
+    assert.throws(() => versionOnly(f.writer, valid, "HEAD"), /JSON|property name/i);
+  }
 });
 
 await test("only declared, versioned plugin files inside the checkout are updated", (t) => {
@@ -745,6 +763,21 @@ await test("a package is the published one only when every installed file and ma
     );
     assert.equal(packedManifest(next).version, "4.0.1");
     assert.throws(() => packedManifest(stale), /roam\/plugin\.json/);
+    for (const [label, text] of Object.entries({ syntax: "{", shape: "[]" })) {
+      const malformed = pack(label, (directory, manifest) => {
+        manifest({ version: "4.0.0", chord: { plugins: ["./roam"] } });
+        mkdirSync(join(directory, "roam"));
+        writeFileSync(join(directory, "roam/plugin.json"), text);
+      });
+      assert.equal(
+        packageDifference(next, malformed, join(root, `${label}-repair`), process.env),
+        "roam/plugin.json differs",
+      );
+      assert.throws(
+        () => packageDifference(malformed, next, join(root, `${label}-broken`), process.env),
+        /JSON|property name/i,
+      );
+    }
   });
   await t.test("the published bytes must match the registry integrity", async (subtest) => {
     const bytes = readFileSync(published);

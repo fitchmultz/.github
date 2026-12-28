@@ -90,6 +90,19 @@ export function pluginVersion(text) {
   throw new Error("Could not locate the plugin version");
 }
 
+// A broken historical manifest is a substantive change, not a reason to block its repair.
+/** @param {string} text */
+export function previousPluginVersion(text) {
+  try {
+    return pluginVersion(text);
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof assert.AssertionError) {
+      return;
+    }
+    throw error;
+  }
+}
+
 /**
  * Stages `source`, a clean checkout of the commit to release, in `development` and builds it the way every release
  * candidate is built: imports and types resolve from the prepared `official` host, and the locked dependencies
@@ -226,7 +239,10 @@ function sameFile(candidate, published, versions) {
   }
   if (versions) {
     const now = pluginVersion(readFileSync(candidate, "utf8"));
-    const before = pluginVersion(readFileSync(published, "utf8"));
+    const before = previousPluginVersion(readFileSync(published, "utf8"));
+    if (before === undefined) {
+      return false;
+    }
     if (now && before) {
       if (now.version === versions.candidate && before.version === versions.published) {
         return now.prefix === before.prefix && now.suffix === before.suffix;

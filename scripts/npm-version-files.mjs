@@ -24,7 +24,12 @@ import {
   isRecord,
   worktreePaths,
 } from "./common.mjs";
-import { changelogFragment, pluginFiles, pluginVersion } from "./npm-package.mjs";
+import {
+  changelogFragment,
+  pluginFiles,
+  pluginVersion,
+  previousPluginVersion,
+} from "./npm-package.mjs";
 import { versionParts } from "./npm-release-core.mjs";
 /** @typedef {{version:string,notes:string,date:string,supersededVersion:string|undefined,fragmentNotes:string[]}} ReleaseNotes */
 const pendingStart = "<!-- npm-release:unreleased:start -->";
@@ -257,6 +262,25 @@ function manifestAt(source, commit, file) {
   return result.status === 0 ? readRecord(JSON.parse(result.stdout)) : null;
 }
 
+/** @param {string} source @param {string} ref @param {string[]} [paths] */
+export function treeFileModes(source, ref, paths = []) {
+  const entries = git(source, [
+    "--literal-pathspecs",
+    "ls-tree",
+    "-rz",
+    "--format=%(objectmode) %(path)",
+    ref,
+    "--",
+    ...paths,
+  ]);
+  return new Map(
+    entries
+      .split("\0")
+      .filter((entry) => entry.startsWith("100"))
+      .map((entry) => [entry.slice(7), entry.slice(0, 6)]),
+  );
+}
+
 // A bot bump can repair a stale version. When comparing against a published
 // release, that repair must reach the installable-package comparison.
 /** @param {string} source @param {string} from @param {string} to @param {string} [publishedVersion] */
@@ -270,12 +294,7 @@ export function versionOnly(source, from, to, publishedVersion) {
       .filter(Boolean),
   );
   const target = manifestAt(source, to, "package.json") ?? {};
-  const plugins = pluginFiles(target, () =>
-    git(source, ["ls-tree", "-rz", "--format=%(objectmode) %(path)", to])
-      .split("\0")
-      .filter((entry) => entry.startsWith("100"))
-      .map((entry) => entry.slice(7)),
-  );
+  const plugins = pluginFiles(target, () => treeFileModes(source, to).keys());
   if (
     plugins.length > 0 &&
     git(source, ["--literal-pathspecs", "diff", "--summary", from, to, "--", ...plugins]) !== ""
@@ -285,13 +304,13 @@ export function versionOnly(source, from, to, publishedVersion) {
   for (const file of plugins) {
     /** @param {string} commit */
     const pluginAt = (commit) =>
-      pluginVersion(run("git", ["show", `${commit}:${file}`], { cwd: source, quiet: true }));
-    const plugin = pluginAt(to);
+      run("git", ["show", `${commit}:${file}`], { cwd: source, quiet: true });
+    const plugin = pluginVersion(pluginAt(to));
     if (plugin && plugin.version !== target.version) {
       return false;
     }
     if (changed.delete(file)) {
-      const before = pluginAt(from);
+      const before = previousPluginVersion(pluginAt(from));
       if (
         !before ||
         !plugin ||
