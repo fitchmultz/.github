@@ -634,21 +634,13 @@ await test(
     track(version, workflow);
     const canary = ".github/workflows/pi-canary.yml";
     const canaryWorkflow =
-      "on: workflow_dispatch\nconcurrency:\n  group: pi-release-canary\n  cancel-in-progress: false\n" +
-      "jobs:\n  qualify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n" +
-      "  report:\n    needs: qualify\n    concurrency:\n      group: pi-release-canary-report\n      cancel-in-progress: false\n      queue: max\n" +
-      "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+      "on: workflow_dispatch\nconcurrency:\n  group: pi-release-canary\n  cancel-in-progress: false\n  queue: max\n" +
+      "jobs:\n  qualify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
     track(canary, canaryWorkflow);
     run(0);
     track(canary, canaryWorkflow.replace("queue: max", "queue: typo"));
     assert.match(run(1), /queue/);
-    track(
-      canary,
-      canaryWorkflow.replace(
-        "  report:\n    needs: qualify\n    concurrency:\n      group: pi-release-canary-report\n      cancel-in-progress: false",
-        "  report:\n    needs: qualify\n    concurrency:\n      group: pi-release-canary-report\n      cancel-in-progress: true",
-      ),
-    );
+    track(canary, canaryWorkflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
     assert.match(run(1), /queue/);
     track(canary, canaryWorkflow);
     track(".github/workflows/ci.yaml", workflow);

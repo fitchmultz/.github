@@ -336,23 +336,10 @@ function validatedQueue(file) {
     return false;
   }
   const { concurrency, jobs } = readRecord(parse(readFileSync(file, "utf8")));
-  const jobEntries = Object.entries(readRecord(jobs));
-  if (file === ".github/workflows/npm-version.yml") {
-    return (
-      validQueueMax(concurrency) &&
-      !jobEntries.some(
-        ([, job]) => isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
-      )
-    );
-  }
-  const report = readRecord(jobs).report;
   return (
-    !(isRecord(concurrency) && "queue" in concurrency) &&
-    isRecord(report) &&
-    validQueueMax(report.concurrency) &&
-    !jobEntries.some(
-      ([id, job]) =>
-        id !== "report" && isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
+    validQueueMax(concurrency) &&
+    !Object.values(readRecord(jobs)).some(
+      (job) => isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
     )
   );
 }

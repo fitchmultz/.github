@@ -164,177 +164,11 @@ await test("retirement requires an open automation marker for a repository absen
   );
 });
 
-const early = "2026-12-28T08:23:00Z";
-const now = "2026-12-28T08:25:00Z";
-const late = "2026-12-28T08:27:00Z";
-const runApi = "https://api.github.com/repos/fitchmultz/.github/actions/runs/";
-const currentMarker = `<!-- pi-canary-run: started_at=${now} run_id=123 attempt=2 -->`;
-
-/** @param {string} root @param {object[]} issues @param {Record<string,object>} [runs] */
-function reporter(root, issues, runs = {}) {
-  const script = fileURLToPath(new URL("../scripts/report-canary.mjs", import.meta.url));
-  const callsFile = join(root, "calls.json");
-  /** @param {string} ref @param {string} defaultBranch @param {string} conclusion */
-  return function invoke(ref, defaultBranch, conclusion, selection = "all") {
-    const result = spawnSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "--eval",
-        `
-        import { writeFileSync } from "node:fs";
-        import { pathToFileURL } from "node:url";
-        const calls = [];
-        const runs = ${JSON.stringify({ "123/attempts/2": { created_at: early, run_started_at: now, run_attempt: 2 }, ...runs })};
-        globalThis.fetch = async (url, options) => {
-          calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null });
-          let response = {};
-          if (options.method === "GET") {
-            if (url === "https://api.github.com/repos/fitchmultz/.github") response = { default_branch: ${JSON.stringify(defaultBranch)} };
-            else if (url === "https://api.github.com/repos/fitchmultz/.github/issues?state=all&per_page=100&page=1") response = ${JSON.stringify(issues)};
-            else if (url.startsWith(${JSON.stringify(runApi)})) {
-              response = runs[url.slice(${runApi.length})];
-              if (!response) return new Response(null, { status: 404 });
-            }
-            else throw new Error("Unexpected GitHub read: " + url);
-          }
-          return { ok: true, json: async () => response };
-        };
-        process.argv = [process.execPath, ${JSON.stringify(script)}, ${JSON.stringify(root)}, "${conclusion}"];
-        await import(pathToFileURL(${JSON.stringify(script)}));
-        writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
-      `,
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          GITHUB_REPOSITORY: "fitchmultz/.github",
-          GITHUB_RUN_ID: "123",
-          GITHUB_RUN_ATTEMPT: "2",
-          GH_TOKEN: "fixture-only",
-          GITHUB_REF: ref,
-          CANARY_REPOSITORY: selection,
-        },
-      },
-    );
-    const calls = records(JSON.parse(readFileSync(callsFile, "utf8"))).map((call) => ({
-      url: string(call.url),
-      method: call.method,
-      body: call.body,
-    }));
-    return { result, calls };
-  };
-}
-
-await test("out-of-order canaries compare reported attempts before updating trackers or duplicates", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-canary-order-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, "fork"));
-  writeFileSync(join(root, "fork", "qualification.json"), JSON.stringify(fork));
-  for (const { name, started, id, attempt = 1, failed = false, stale } of [
-    { name: "a newer failure stays open with its duplicate", started: late, id: 124, stale: true },
-    { name: "a newer pass stays closed", started: late, id: 124, failed: true, stale: true },
-    { name: "an earlier failure closes", started: early, id: 122, stale: false },
-    { name: "a rerun of a lower ID wins", started: early, id: 124, stale: false },
-    { name: "a later attempt on a lower ID stays current", started: late, id: 122, stale: true },
-    { name: "equal starts compare run IDs", started: now, id: 124, stale: true },
-    {
-      name: "equal starts and IDs compare attempts",
-      started: now,
-      id: 123,
-      attempt: 3,
-      stale: true,
-    },
-    {
-      name: "the same attempt may update its report",
-      started: now,
-      id: 123,
-      attempt: 2,
-      stale: false,
-    },
-  ]) {
-    await t.test(name, () => {
-      writeFileSync(
-        join(root, "qualification.json"),
-        JSON.stringify(failed ? { ...pass, result: "failed" } : pass),
-      );
-      const marker = `<!-- pi-canary-run: started_at=${started} run_id=${id} attempt=${attempt} -->`;
-      const body = `${reportKey(pass.repo)}\n${marker}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/${id}`;
-      const invoke = reporter(
-        root,
-        [
-          { number: 1, state: failed ? "closed" : "open", body, updated_at: now },
-          ...(failed
-            ? []
-            : [{ number: 2, state: "open", body: reportKey(pass.repo), updated_at: early }]),
-        ],
-        { [id]: { run_started_at: late } },
-      );
-      const { result, calls } = invoke(
-        "refs/heads/main",
-        "main",
-        failed ? "failure" : "success",
-        "fitchmultz/pi-fitch-kit",
-      );
-      assert.equal(result.status, 0, result.stderr);
-      assert.deepEqual(
-        calls.filter(({ url }) => url.startsWith(runApi)).map(({ url }) => url),
-        [`${runApi}123/attempts/2`],
-      );
-      const writes = calls.filter(({ method }) => method !== "GET");
-      if (stale) {
-        assert.match(result.stdout, /^STALE .*pi-fitch-kit/m);
-        assert.deepEqual(writes, []);
-      } else {
-        const update = readRecord(writes[0]?.body);
-        assert.equal(update.state, "closed");
-        assert.ok(string(update.body).includes(currentMarker));
-        assert.equal(writes.length, 3);
-      }
-    });
-  }
-});
-
-await test("legacy trackers share run lookups and deleted runs do not suppress new failures", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-canary-legacy-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  writeFileSync(join(root, "qualification.json"), JSON.stringify({ ...pass, result: "failed" }));
-  const legacy = "https://github.com/fitchmultz/.github/actions/runs/122";
-  const issues = [
-    {
-      number: 1,
-      state: "closed",
-      body: `${reportKey(pass.repo)}\nLatest qualification: ${legacy}`,
-    },
-    { number: 2, state: "open", body: `${reportKey("infrastructure")}\nLatest run: ${legacy}` },
-  ];
-  const newer = reporter(root, issues, { 122: { created_at: late } })(
-    "refs/heads/main",
-    "main",
-    "failure",
-  );
-  assert.equal(newer.result.status, 0, newer.result.stderr);
-  assert.equal(newer.result.stdout.match(/^STALE /gm)?.length, 2);
-  assert.ok(newer.calls.every(({ method }) => method === "GET"));
-  assert.equal(newer.calls.filter(({ url }) => url === `${runApi}122`).length, 1);
-
-  const deleted = reporter(root, issues)("refs/heads/main", "main", "failure");
-  assert.equal(deleted.result.status, 0, deleted.result.stderr);
-  assert.equal(deleted.calls.filter(({ url }) => url === `${runApi}122`).length, 1);
-  const patch = deleted.calls.find(({ method }) => method === "PATCH");
-  assert.equal(readRecord(patch?.body).state, "open");
-  assert.ok(string(readRecord(patch?.body).body).includes(currentMarker));
-
-  const fresh = reporter(root, [])("refs/heads/main", "main", "failure");
-  assert.equal(fresh.result.status, 0, fresh.result.stderr);
-  const created = fresh.calls.find(({ method }) => method === "POST");
-  assert.ok(string(readRecord(created?.body).body).includes(currentMarker));
-});
-
 await test("only full canaries maintain fleet trackers and retire removed entries on the default branch", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-retired-reports-"));
-  const invoke = reporter(root, [
+  const script = fileURLToPath(new URL("../scripts/report-canary.mjs", import.meta.url));
+  const callsFile = join(root, "calls.json");
+  const issues = [
     {
       number: 96,
       state: "open",
@@ -345,8 +179,53 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
     { number: 129, state: "open", body: reportKey("pi-agent-skills") },
     { number: 130, state: "open", body: "<!-- pi-compatibility:infrastructure -->" },
     { number: 131, state: "open", body: reportKey(pass.repo) },
-  ]);
+  ];
   try {
+    /** @param {string} ref @param {string} defaultBranch @param {string} conclusion */
+    function invoke(ref, defaultBranch, conclusion, selection = "all") {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+        import { writeFileSync } from "node:fs";
+        import { pathToFileURL } from "node:url";
+        const calls = [];
+        globalThis.fetch = async (url, options) => {
+          calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null });
+          let response = {};
+          if (options.method === "GET") {
+            if (url === "https://api.github.com/repos/fitchmultz/.github") response = { default_branch: ${JSON.stringify(defaultBranch)} };
+            else if (url === "https://api.github.com/repos/fitchmultz/.github/issues?state=all&per_page=100&page=1") response = ${JSON.stringify(issues)};
+            else throw new Error("Unexpected GitHub read: " + url);
+          }
+          return { ok: true, json: async () => response };
+        };
+        process.argv = [process.execPath, ${JSON.stringify(script)}, ${JSON.stringify(root)}, "${conclusion}"];
+        await import(pathToFileURL(${JSON.stringify(script)}));
+        writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
+      `,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: "fitchmultz/.github",
+            GITHUB_RUN_ID: "123",
+            GH_TOKEN: "fixture-only",
+            GITHUB_REF: ref,
+            CANARY_REPOSITORY: selection,
+          },
+        },
+      );
+      const calls = records(JSON.parse(readFileSync(callsFile, "utf8"))).map((call) => ({
+        url: string(call.url),
+        method: call.method,
+        body: call.body,
+      }));
+      return { result, calls };
+    }
     for (const { ref, defaultBranch, mayRetire, conclusion = "failure" } of [
       { ref: "refs/heads/main", defaultBranch: "main", mayRetire: false, conclusion: "success" },
       {

@@ -14,8 +14,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: pi-release-canary-${{ inputs.repository || 'all' }}
+  group: pi-release-canary
   cancel-in-progress: false
+  queue: max
 
 jobs:
   qualify:
@@ -30,10 +31,6 @@ jobs:
   report:
     if: ${{ !cancelled() && vars.PI_COMPATIBILITY_ENABLED == 'true' }}
     needs: qualify
-    concurrency:
-      group: pi-release-canary-report
-      cancel-in-progress: false
-      queue: max
     permissions:
       contents: read
       actions: read
