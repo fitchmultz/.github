@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { officialHost } from "./fixtures/official-host.mjs";
-import { codingAgent, isolatedEnvironment, readObject, writeJson } from "../scripts/common.mjs";
+import {
+  codingAgent,
+  isolatedEnvironment,
+  readObject,
+  readRecord,
+  writeJson,
+} from "../scripts/common.mjs";
 import { checkResources } from "../scripts/cli-probe.mjs";
 import {
+  hostIdentity,
   officialRelease,
   prepareHost,
   resolveHostTargets,
@@ -171,6 +179,122 @@ await test("missing loader aliases and runtime Pi dependencies still fail host s
       message: `Selected host does not supply ${name}`,
     });
   }
+});
+
+await test("development Chord imports resolve esbuild alongside host-only dependencies without changing Pi", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-host-peers-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...isolatedEnvironment(root), npm_config_offline: "true" };
+  const host = join(root, "host");
+  const development = join(root, "development");
+  const chord = "@earendil-works/chord";
+  const durable = "@earendil-works/pi-durable";
+  const aliases = [
+    "@earendil-works/pi-ai",
+    "@earendil-works/pi-agent-core",
+    "@earendil-works/pi-tui",
+    "typebox",
+  ];
+  const version = "1.0.0";
+  const peer = {
+    peerDependencies: { esbuild: "^1.0.0" },
+    peerDependenciesMeta: { esbuild: { optional: true } },
+  };
+  const packages = {
+    [codingAgent]: {
+      bin: { pi: "dist/cli.js" },
+      dependencies: Object.fromEntries(
+        [chord, durable, "shared-peer", ...aliases].map((name) => [name, version]),
+      ),
+      ...peer,
+    },
+    [chord]: {
+      dependencies: { "host-only": version, shared: version },
+      optionalDependencies: { "@fixture/optional": version },
+      ...peer,
+      peerDependencies: { ...peer.peerDependencies, "shared-peer": "*" },
+    },
+    [durable]: { dependencies: { [chord]: version } },
+    ...Object.fromEntries(aliases.map((name) => [name, {}])),
+    "host-only": {},
+    shared: {},
+    "shared-peer": {},
+    [`${chord}/node_modules/@fixture/optional`]: { name: "@fixture/optional" },
+  };
+  for (const [name, fields] of Object.entries(packages)) {
+    const path = join(host, "node_modules", name);
+    mkdirSync(path, { recursive: true });
+    const manifest = { name, version, type: "module", main: "index.js", ...fields };
+    writeJson(join(path, "package.json"), manifest);
+    writeFileSync(join(path, "index.js"), `export default ${JSON.stringify(manifest.name)};`);
+  }
+  writeJson(join(host, "package.json"), { dependencies: { [codingAgent]: version } });
+  writeJson(join(host, "package-lock.json"), { lockfileVersion: 3 });
+  const dist = join(host, "node_modules", codingAgent, "dist");
+  mkdirSync(dist);
+  writeFileSync(join(dist, "index.js"), "");
+  writeFileSync(join(dist, "cli.js"), "");
+  const entry = "dist/node/esbuild.js";
+  writeFileSync(
+    join(host, "node_modules", durable, "index.js"),
+    `export { default } from "${chord}/${entry}";`,
+  );
+  mkdirSync(join(host, "node_modules", chord, "dist/node"), { recursive: true });
+  writeFileSync(
+    join(host, "node_modules", chord, entry),
+    `import build from "esbuild";
+import required from "host-only";
+import shared from "shared";
+import sharedPeer from "shared-peer";
+import optional from "@fixture/optional";
+export default [build, required, optional, shared, sharedPeer];`,
+  );
+  const developmentPackages = { esbuild: version, shared: "2.0.0", "shared-peer": "2.0.0" };
+  for (const [name, release] of Object.entries(developmentPackages)) {
+    const path = join(development, name);
+    mkdirSync(path, { recursive: true });
+    writeJson(join(path, "package.json"), {
+      name,
+      version: release,
+      type: "module",
+      main: "index.js",
+    });
+    writeFileSync(join(path, "index.js"), `export default "development ${name}";`);
+  }
+  writeJson(join(development, "package.json"), {
+    devDependencies: Object.fromEntries(
+      Object.keys(developmentPackages).map((name) => [name, `file:./${name}`]),
+    ),
+  });
+
+  const prepared = hostIdentity(host, env);
+  const selected = selectDevelopmentHost(development, prepared, env);
+  const installed = realpathSync.native(join(development, "node_modules"));
+  const imports = readRecord(await import(pathToFileURL(join(installed, chord, entry)).href));
+  assert.deepEqual(imports.default, [
+    "development esbuild",
+    "host-only",
+    "@fixture/optional",
+    "shared",
+    "shared-peer",
+  ]);
+  assert.equal(readObject(join(installed, "shared/package.json")).version, "2.0.0");
+  assert.ok(
+    realpathSync.native(join(installed, chord, "node_modules/shared")) ===
+      realpathSync.native(join(host, "node_modules/shared")),
+  );
+  const indirect = readRecord(
+    await import(pathToFileURL(join(installed, durable, "index.js")).href),
+  );
+  assert.equal(indirect.default, imports.default);
+  for (const name of [codingAgent, ...aliases]) {
+    assert.equal(realpathSync.native(join(installed, name)), prepared.packageDirs[name]);
+  }
+  for (const name of [chord, durable]) {
+    assert.ok(realpathSync.native(join(installed, name)) === join(installed, name));
+  }
+  assert.deepEqual(selected, prepared);
+  assert.equal(hostIdentity(host, env).runtimeGraphSha256, prepared.runtimeGraphSha256);
 });
 
 // These failure cases stop before host identity can be read.
