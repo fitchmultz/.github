@@ -9,6 +9,7 @@ import { releaseFetch } from "./release-fetch.mjs";
 /** @typedef {import("./common.mjs").FleetEntry} FleetEntry */
 /** @typedef {{key:string,repo?:string,title:string,body:string,failed:boolean,complete:boolean}} Report */
 /** @typedef {{body?:string|null,state:string,number?:number,updated_at?:string,pull_request?:unknown}} Issue */
+/** @typedef {{startedAt:string,id:string,attempt:number}} CanaryRun */
 /** @typedef {{repo:string,lane:string,source:string,result:string,flavor?:string,node?:string,platform?:string,runtimeOnly?:boolean,phase?:string,error?:string,target?:string,host?:{version?:string,provenance?:{ref?:string,version?:string}}|undefined}} Evidence */
 /** @param {unknown} value */
 function evidence(value) {
@@ -157,6 +158,18 @@ function statusLabel(report) {
   return report.complete ? "PASS" : "INCOMPLETE";
 }
 
+/** @param {CanaryRun} recorded @param {CanaryRun} current */
+function newerRun(recorded, current) {
+  const recordedStart = Date.parse(recorded.startedAt);
+  const currentStart = Date.parse(current.startedAt);
+  if (recordedStart !== currentStart) {
+    return recordedStart > currentStart;
+  }
+  return recorded.id === current.id
+    ? recorded.attempt > current.attempt
+    : BigInt(recorded.id) > BigInt(current.id);
+}
+
 /** @param {string} directory @param {string} conclusion @param {string} runUrl @param {string} selection */
 function canaryReports(directory, conclusion, runUrl, selection) {
   const names = new Set(selection.split(","));
@@ -209,7 +222,10 @@ async function main() {
     "fitchmultz/.github",
     "Canary reports belong in the automation repository",
   );
-  const runUrl = `https://github.com/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)}`;
+  const runPrefix = `https://github.com/${repository}/actions/runs/`;
+  const id = string(process.env.GITHUB_RUN_ID);
+  const attempt = string(process.env.GITHUB_RUN_ATTEMPT);
+  const runUrl = `${runPrefix}${id}`;
   const selection = process.env.CANARY_REPOSITORY ?? "all";
   const { reports, error } = canaryReports(directory, conclusion, runUrl, selection);
   if (error !== undefined) {
@@ -236,6 +252,43 @@ async function main() {
       throw new Error(`GitHub canary report ${method} ${path}: HTTP ${response.status}`);
     }
     return response.json();
+  }
+  // A rerun reuses the run ID. Pin the reporting attempt, not the latest attempt at read time.
+  const run = readRecord(await github(`actions/runs/${id}/attempts/${attempt}`));
+  const startedAt = string(run.run_started_at ?? run.created_at);
+  assert.ok(Number.isFinite(Date.parse(startedAt)), "Missing canary attempt start time");
+  const current = { startedAt, id, attempt: Number(attempt) };
+  const marker = `<!-- pi-canary-run: started_at=${startedAt} run_id=${id} attempt=${attempt} -->`;
+  /** @type {Map<string,CanaryRun|undefined>} */
+  const legacyRuns = new Map();
+  /** @param {string} body @returns {Promise<CanaryRun|undefined>} */
+  async function recordedRun(body) {
+    const match = body.match(
+      /^<!-- pi-canary-run: started_at=(\S+) run_id=(\d+) attempt=(\d+) -->$/m,
+    );
+    if (match) {
+      return { startedAt: string(match[1]), id: string(match[2]), attempt: Number(match[3]) };
+    }
+    const legacyId = body.split(runPrefix, 2)[1]?.match(/^\d+\b/)?.[0];
+    if (legacyId === undefined || body.includes("<!-- pi-canary-run:")) {
+      return;
+    }
+    if (!legacyRuns.has(legacyId)) {
+      try {
+        const legacy = readRecord(await github(`actions/runs/${legacyId}`));
+        legacyRuns.set(legacyId, {
+          startedAt: string(legacy.run_started_at ?? legacy.created_at),
+          id: legacyId,
+          attempt: Number(legacy.run_attempt ?? 1),
+        });
+      } catch {
+        console.warn(
+          `Cannot read legacy canary run ${legacyId}; continuing with the current report.`,
+        );
+        legacyRuns.set(legacyId, undefined);
+      }
+    }
+    return legacyRuns.get(legacyId);
   }
   // Resolve the current default branch independently of the trigger's webhook payload.
   const defaultBranch = readRecord(await github("")).default_branch;
@@ -270,18 +323,26 @@ async function main() {
   /** @param {Report} report */
   async function update(report) {
     const { canonical, duplicates } = matchIssues(issues, report);
+    const recorded = await recordedRun(canonical?.body ?? "");
+    if (recorded && newerRun(recorded, current)) {
+      console.log(
+        `STALE ${report.title}: keeping newer run ${recorded.id} attempt ${recorded.attempt} instead of ${id} attempt ${attempt}.`,
+      );
+      return;
+    }
     await updateTracker();
     async function updateTracker() {
       if (report.failed || report.complete) {
+        const body = report.body.replace(report.key, `${report.key}\n${marker}`);
         if (canonical) {
           await github(`issues/${String(canonical.number)}`, "PATCH", {
             title: report.title,
-            body: report.body,
+            body,
             state: report.failed ? "open" : "closed",
             ...(report.failed ? {} : { state_reason: "completed" }),
           });
         } else if (report.failed) {
-          await github("issues", "POST", { title: report.title, body: report.body });
+          await github("issues", "POST", { title: report.title, body });
         }
       }
     }
