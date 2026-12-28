@@ -46,7 +46,6 @@ const nonFleetExact = new Set([
   ".github/workflows/pi-canary.yml",
   ".github/workflows/baseline.yml",
   "scripts/check-baseline.mjs",
-  "scripts/install-baseline-tools.sh",
   "scripts/check-quality.mjs",
   "scripts/oxlint-ts-comments.mjs",
   "scripts/npm-release-core.mjs",
