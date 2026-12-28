@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { closeSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { basename, dirname, extname } from "node:path";
+import { basename, dirname, extname, matchesGlob } from "node:path";
 import { forEachChild, parse as parseShell } from "unbash";
 import { parse } from "yaml";
 import { checkQuality, inventory } from "./check-quality.mjs";
@@ -163,7 +163,7 @@ function checkHomeCommands(script, env, location) {
   const expand = (text) =>
     text.replaceAll(/\$\{?(\w+)\}?/g, (match, name) => {
       const value = values.get(string(name));
-      return value?.size === 1 ? (value.values().next().value ?? match) : match;
+      return value?.size === 1 ? ([...value][0] ?? match) : match;
     });
   /** @param {string} text */
   function possibilities(text) {
@@ -239,7 +239,7 @@ function checkHomeCommands(script, env, location) {
     if (probe.test(selector)) {
       const arch = arm64For(selector);
       const branch = node.items.find((item) =>
-        item.pattern.some((word) => word.value === arch || word.value === "*"),
+        item.pattern.some((word) => word.value === arch || matchesGlob(arch, word.text)),
       );
       if (branch !== undefined) {
         visit(branch.body);
@@ -259,6 +259,7 @@ function checkHomeCommands(script, env, location) {
     if (node.type === "If") {
       const branches = [];
       for (const clause of [node, ...node.elif]) {
+        visit(clause.clause);
         const target = architectureTest(clause);
         if (target !== false) {
           branches.push(clause.then);
