@@ -3,9 +3,11 @@ import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdtempDisposableSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -20,15 +22,16 @@ import {
   run,
   stageSource,
   isRecord,
+  worktreePaths,
 } from "./common.mjs";
-import { changelogFragment } from "./npm-package.mjs";
+import { changelogFragment, pluginFiles, pluginVersion } from "./npm-package.mjs";
 import { versionParts } from "./npm-release-core.mjs";
 /** @typedef {{version:string,notes:string,date:string,supersededVersion:string|undefined,fragmentNotes:string[]}} ReleaseNotes */
 const pendingStart = "<!-- npm-release:unreleased:start -->";
 const pendingEnd = "<!-- npm-release:unreleased:end -->";
 const carriedStart = "<!-- npm-release:carried:start -->";
 const carriedEnd = "<!-- npm-release:carried:end -->";
-export const versionFiles = ["package.json", "package-lock.json", "CHANGELOG.md"];
+const npmFiles = ["package.json", "package-lock.json", "CHANGELOG.md"];
 
 // Note content nests under its version heading; a level-2 heading would end the version section.
 /** @param {string} text */
@@ -171,14 +174,32 @@ function setVersion(source, version) {
     version,
     "npm did not update the lockfile root version",
   );
+  const files = [...npmFiles];
+  const rootPath = realpathSync(source);
+  for (const file of pluginFiles(manifest, () => worktreePaths(source))) {
+    const path = join(rootPath, file);
+    if (
+      lstatSync(path, { throwIfNoEntry: false })?.isFile() !== true ||
+      realpathSync(path) !== path
+    ) {
+      continue;
+    }
+    const plugin = pluginVersion(readFileSync(path, "utf8"));
+    if (plugin) {
+      writeFileSync(path, plugin.prefix + JSON.stringify(version) + plugin.suffix);
+      files.push(file);
+    }
+  }
+  return files;
 }
 
 /** @param {string} source @param {ReleaseNotes} release */
 export function stageVersion(source, release) {
   const { version } = release;
-  setVersion(source, version);
+  const files = setVersion(source, version);
   const path = join(source, "CHANGELOG.md");
   writeFileSync(path, versionChangelog(readFileSync(path, "utf8"), release));
+  return files;
 }
 
 /** @param {string} source @param {string} [modules] */
@@ -199,7 +220,8 @@ export function formatVersion(source, modules) {
       run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
     }
     run("npm", ["run", "format"], { cwd: staged, env });
-    for (const file of versionFiles) {
+    // Plugin manifests must retain every byte outside the version token.
+    for (const file of npmFiles) {
       copyFileSync(join(staged, file), join(source, file));
     }
   } finally {
@@ -225,37 +247,83 @@ export function isAncestor(source, ancestor, descendant) {
   return result.status === 0;
 }
 
-// True when two commits differ only in the version metadata a release commit writes, so a release would change nothing.
-/** @param {string} source @param {string} from @param {string} to */
-export function versionOnly(source, from, to) {
-  return git(source, ["diff", "--name-only", from, to])
-    .split("\n")
-    .filter(Boolean)
-    .every((file) => {
-      if (file === "CHANGELOG.md" || changelogFragment(file)) {
-        return true;
-      }
-      if (file !== "package.json" && file !== "package-lock.json") {
+/** @param {string} source @param {string} commit @param {string} file */
+function manifestAt(source, commit, file) {
+  const result = spawnSync("git", ["show", `${commit}:${file}`], {
+    cwd: source,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return result.status === 0 ? readRecord(JSON.parse(result.stdout)) : null;
+}
+
+// A bot bump can repair a stale version. When comparing against a published
+// release, that repair must reach the installable-package comparison.
+/** @param {string} source @param {string} from @param {string} to @param {string} [publishedVersion] */
+export function versionOnly(source, from, to, publishedVersion) {
+  const changed = new Set(
+    run("git", ["diff", "--name-only", "--no-renames", "-z", from, to], {
+      cwd: source,
+      quiet: true,
+    })
+      .split("\0")
+      .filter(Boolean),
+  );
+  const target = manifestAt(source, to, "package.json") ?? {};
+  const plugins = pluginFiles(target, () =>
+    git(source, ["ls-tree", "-rz", "--format=%(objectmode) %(path)", to])
+      .split("\0")
+      .filter((entry) => entry.startsWith("100"))
+      .map((entry) => entry.slice(7)),
+  );
+  if (
+    plugins.length > 0 &&
+    git(source, ["--literal-pathspecs", "diff", "--summary", from, to, "--", ...plugins]) !== ""
+  ) {
+    return false;
+  }
+  for (const file of plugins) {
+    /** @param {string} commit */
+    const pluginAt = (commit) =>
+      pluginVersion(run("git", ["show", `${commit}:${file}`], { cwd: source, quiet: true }));
+    const plugin = pluginAt(to);
+    if (plugin && plugin.version !== target.version) {
+      return false;
+    }
+    if (changed.delete(file)) {
+      const before = pluginAt(from);
+      if (
+        !before ||
+        !plugin ||
+        (publishedVersion !== undefined && before.version !== publishedVersion) ||
+        before.prefix !== plugin.prefix ||
+        before.suffix !== plugin.suffix
+      ) {
         return false;
       }
-      /** @param {string} commit */
-      const unversioned = (commit) => {
-        const exists = spawnSync("git", ["cat-file", "-e", `${commit}:${file}`], {
-          cwd: source,
-          stdio: "ignore",
-        });
-        if (exists.status !== 0) {
-          return null;
-        }
-        const manifest = readRecord(JSON.parse(git(source, ["show", `${commit}:${file}`])));
-        delete manifest.version;
-        if (isRecord(manifest.packages) && isRecord(manifest.packages[""])) {
-          delete manifest.packages[""].version;
-        }
-        // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
-        return JSON.stringify(manifest);
-      };
-      const before = unversioned(from);
-      return before !== null && before === unversioned(to);
-    });
+    }
+  }
+  return [...changed].every((file) => {
+    if (file === "CHANGELOG.md" || changelogFragment(file)) {
+      return true;
+    }
+    if (file !== "package.json" && file !== "package-lock.json") {
+      return false;
+    }
+    /** @param {string} commit */
+    const unversioned = (commit) => {
+      const manifest = manifestAt(source, commit, file);
+      if (!manifest) {
+        return null;
+      }
+      delete manifest.version;
+      if (isRecord(manifest.packages) && isRecord(manifest.packages[""])) {
+        delete manifest.packages[""].version;
+      }
+      // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
+      return JSON.stringify(manifest);
+    };
+    const before = unversioned(from);
+    return before !== null && before === unversioned(to);
+  });
 }

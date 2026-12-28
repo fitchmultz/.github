@@ -2,13 +2,22 @@ import { readRecord } from "../scripts/common.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { packResult, packageDifference, publishedTarball } from "../scripts/npm-package.mjs";
-import { formatVersion } from "../scripts/npm-version-files.mjs";
+import { packedManifest } from "../scripts/npm-release-evidence.mjs";
+import { formatVersion, stageVersion, versionOnly } from "../scripts/npm-version-files.mjs";
 import {
   completeRelease,
   failedRelease,
@@ -187,6 +196,102 @@ fs.writeFileSync(path, fs.readFileSync(path, "utf8").replace(/^\\* /gm, "- "));
     readFileSync(f.output, "utf8"),
     new RegExp(`commit=${secondBump}\\nversion=4\\.0\\.2\\nsource=${nextSource}`),
   );
+});
+
+await test("the signed version commit synchronizes the declared Roam plugin with npm metadata", (t) => {
+  const f = fixture(t);
+  const path = join(f.writer, "package.json");
+  write(path, {
+    ...read(path),
+    chord: { plugins: ["./roam"] },
+    scripts: { format: `node -e "require('node:fs').appendFileSync('roam/plugin.json', '\\n')"` },
+  });
+  mkdirSync(join(f.writer, "roam"));
+  const plugin = "roam/plugin.json";
+  const original =
+    '{\n\t"nested": { "version": "4.0.0" },\n\t"id": 9007199254740992,\n\t"version" : "4.0.0"\n}\n';
+  writeFileSync(join(f.writer, plugin), original);
+  const parent = f.advance("Add a Roam plugin");
+  success(f.reconcile());
+  const bump = f.ref();
+  assert.equal(versionOnly(f.source, parent, bump), true);
+  assert.equal(
+    git(f.source, "diff", "--name-only", parent, bump),
+    "CHANGELOG.md\npackage-lock.json\npackage.json\nroam/plugin.json",
+  );
+  for (const file of ["package.json", "package-lock.json", plugin]) {
+    assert.equal(readRecord(JSON.parse(git(f.source, "show", `${bump}:${file}`))).version, "4.0.1");
+  }
+  assert.equal(
+    readFileSync(join(f.source, plugin), "utf8"),
+    original.replace(': "4.0.0"\n', ': "4.0.1"\n'),
+  );
+  assert.match(rawChangelog(f), /## 4\.0\.1 /);
+  const bumped = readFileSync(join(f.source, plugin), "utf8");
+  writeFileSync(join(f.source, plugin), bumped.replace("9007199254740992", "9007199254740993"));
+  git(f.source, "commit", "-am", "Change plugin identity");
+  assert.equal(versionOnly(f.source, parent, "HEAD"), false);
+  writeFileSync(join(f.source, plugin), original);
+  git(f.source, "commit", "-am", "Leave the plugin at its old version");
+  assert.equal(versionOnly(f.source, parent, "HEAD"), false);
+  assert.equal(versionOnly(f.source, "HEAD", bump), true, "the bot can repair a stale version");
+  assert.equal(
+    versionOnly(f.source, "HEAD", bump, "4.0.1"),
+    false,
+    "a published mismatch needs a release",
+  );
+  assert.equal(versionOnly(f.source, parent, bump), true);
+});
+
+await test("only declared, versioned plugin files inside the checkout are updated", (t) => {
+  const f = fixture(t);
+  const path = join(f.writer, "package.json");
+  const plugins = ["roam", "./plugins/*", "./literal/widget[1]", "../outside", "linked", "alias"];
+  write(path, { ...read(path), chord: { plugins } });
+  for (const dir of [
+    "roam",
+    "plugins/one",
+    "plugins/two",
+    "literal/widget[1]",
+    "literal/widget1",
+    "other",
+    "../outside",
+    "alias",
+  ]) {
+    mkdirSync(join(f.writer, dir), { recursive: true });
+    if (dir !== "alias") {
+      write(join(f.writer, dir, "plugin.json"), { version: "4.0.0" });
+    }
+  }
+  symlinkSync("../outside", join(f.writer, "linked"));
+  symlinkSync("../../outside/plugin.json", join(f.writer, "alias/plugin.json"));
+  write(join(f.writer, "plugins/two/plugin.json"), { name: "unversioned" });
+  stageVersion(f.writer, {
+    version: "4.0.1",
+    date: "2026-10-01",
+    notes: "Update",
+    supersededVersion: undefined,
+    fragmentNotes: [],
+  });
+  for (const dir of ["roam", "plugins/one", "literal/widget[1]"]) {
+    assert.equal(read(join(f.writer, dir, "plugin.json")).version, "4.0.1");
+  }
+  assert.deepEqual(read(join(f.writer, "plugins/two/plugin.json")), { name: "unversioned" });
+  for (const dir of ["literal/widget1", "other", "../outside"]) {
+    assert.equal(read(join(f.writer, dir, "plugin.json")).version, "4.0.0");
+  }
+});
+
+await test("an undeclared plugin.json is ordinary package content", (t) => {
+  const f = fixture(t);
+  const plugin = join(f.writer, "plugin.json");
+  write(plugin, { version: "4.0.0" });
+  const parent = f.advance("Add unrelated manifest");
+  success(f.reconcile());
+  assert.equal(read(join(f.source, "plugin.json")).version, "4.0.0");
+  write(plugin, { version: "4.0.1" });
+  git(f.writer, "commit", "-am", "Change unrelated manifest");
+  assert.equal(versionOnly(f.writer, parent, "HEAD"), false);
 });
 
 await test("manual releases ship current main and queued merges wait for the next schedule after publication", (t) => {
@@ -606,6 +711,41 @@ await test("a package is the published one only when every installed file and ma
       );
     });
   }
+  await t.test("packed Roam versions are metadata, but must agree with the release", () => {
+    /** @param {string} label @param {string} version */
+    const plugin = (label, version, id = "9007199254740992", pluginVersion = version) =>
+      pack(label, (directory, manifest) => {
+        manifest({ version, chord: { plugins: ["./roam"] } });
+        mkdirSync(join(directory, "roam"));
+        writeFileSync(
+          join(directory, "roam/plugin.json"),
+          `{"id":${id},"version":"${pluginVersion}"}\n`,
+        );
+      });
+    const old = plugin("old", "4.0.0");
+    const next = plugin("next", "4.0.1");
+    const changed = plugin("changed", "4.0.1", "9007199254740993");
+    const stale = plugin("stale", "4.0.1", undefined, "4.0.0");
+    assert.equal(packageDifference(next, old, join(root, "bump"), process.env), null);
+    assert.equal(
+      packageDifference(next, stale, join(root, "repair"), process.env),
+      "roam/plugin.json differs",
+    );
+    assert.equal(
+      packageDifference(stale, next, join(root, "regress"), process.env),
+      "roam/plugin.json differs",
+    );
+    assert.equal(
+      packageDifference(stale, old, join(root, "drift"), process.env),
+      "roam/plugin.json differs",
+    );
+    assert.equal(
+      packageDifference(changed, old, join(root, "edit"), process.env),
+      "roam/plugin.json differs",
+    );
+    assert.equal(packedManifest(next).version, "4.0.1");
+    assert.throws(() => packedManifest(stale), /roam\/plugin\.json/);
+  });
   await t.test("the published bytes must match the registry integrity", async (subtest) => {
     const bytes = readFileSync(published);
     subtest.mock.method(globalThis, "fetch", async () => new Response(bytes));
