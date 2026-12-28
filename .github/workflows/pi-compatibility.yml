@@ -211,8 +211,8 @@ jobs:
           echo "pmd=${digest#sha256:}" >> "$GITHUB_OUTPUT"
           arch="$(dpkg --print-architecture)"
           case "$arch" in
-            amd64) d2=5669ddc46b99e942cc96078f4a4e36d5e62103348f4c05179ede27802fdd87a9 ;;
-            arm64) d2=ac2c028697199479acb321db1e3d68caee9f2ba492ed73caa3cd13f3829bf913 ;;
+            amd64) d2=8daa31858e841345798c8b1ab54ef815f07b3f4318f39e764784d23178124001 ;;
+            arm64) d2=fe0223eaa34336154766bbf945507cab79abfc91c8ad0f9a94f08fd4ec8d1ef5 ;;
             *) echo "Unsupported D2 architecture: $arch" >&2; exit 1 ;;
           esac
           echo "d2=$d2" >> "$GITHUB_OUTPUT"
@@ -234,7 +234,7 @@ jobs:
           dir="$RUNNER_TEMP/skills-archives"
           mkdir -p "$dir"
           if [[ ! -f "$dir/d2.tar.gz" ]]; then
-            curl -fsSL "https://github.com/d2lang/d2/releases/download/v0.9.0/d2-v0.9.0-linux-$D2_ARCH.tar.gz" -o "$dir/d2.tar.gz"
+            curl -fsSL "https://github.com/d2lang/d2/releases/download/v0.12.0/d2-v0.12.0-linux-$D2_ARCH.tar.gz" -o "$dir/d2.tar.gz"
           fi
           if [[ ! -f "$dir/pmd.zip" ]]; then
             curl -fL --retry 1 "$(jq -er .browser_download_url "$RUNNER_TEMP/asset.json")" -o "$dir/pmd.zip"
