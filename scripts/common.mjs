@@ -36,7 +36,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 /** @typedef {Omit<SpawnSyncOptions, "encoding"> & { quiet?: boolean }} RunOptions */
 
 export const codingAgent = "@earendil-works/pi-coding-agent";
-export const defaultOfficialNode = "24";
+export const defaultOfficialNode = "26";
 export const defaultForkNode = "26";
 export const extraPlatformNode = "26";
 /**
@@ -68,8 +68,8 @@ function hostLanes(os, node, forkNode = node) {
 
 /**
  * Resolves the required (os, node, host) matrix lanes for one repository entry.
- * Entries without an explicit `nodes` array use the diagonal pair (official on Node 24,
- * fork on Node 26); entries with `nodes` run the full host x node cross-product.
+ * Entries without an explicit `nodes` array use the default pair (official and fork on
+ * Node 26); entries with `nodes` run the full host x node cross-product.
  * @param {FleetEntry} entry
  * @param {"both" | "official" | "fork"} [hostMode]
  * @returns {FleetLane[]}

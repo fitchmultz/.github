@@ -157,14 +157,14 @@ function fixture(t) {
     },
   };
   const baseFleet = [
-    { repo: "pi-fitch-kit", kind: "extension", nodes: ["24"] },
+    { repo: "pi-fitch-kit", kind: "extension", nodes: ["26"] },
     {
       repo: "pi-zai-mcp",
       kind: "extension",
       npmPackage: "pi-zai-mcp",
       npmRelease: "automatic",
       releaseQualification: true,
-      nodes: ["24"],
+      nodes: ["26"],
     },
   ];
   const commit = () => {
@@ -304,7 +304,7 @@ await test("CI wiring changes select the single-repository smoke and fail closed
     planned(f.scope(f.commit()), true, "fitchmultz/pi-fitch-kit");
   }
   const missingSmoke = fixture(t);
-  missingSmoke.write("fleet.json", [{ repo: "pi-zai-mcp", kind: "extension", nodes: ["24"] }]);
+  missingSmoke.write("fleet.json", [{ repo: "pi-zai-mcp", kind: "extension", nodes: ["26"] }]);
   const baseWithoutSmoke = missingSmoke.commit();
   missingSmoke.write("scripts/ci.mjs", "ci wiring change\n");
   planned(missingSmoke.scope(missingSmoke.commit(), "pull_request", baseWithoutSmoke), true, "all");
@@ -331,9 +331,9 @@ await test("fleet.json changes target only entries whose compatibility configura
 
   const twoRepos = fixture(t);
   twoRepos.write("fleet.json", [
-    { ...twoRepos.baseFleet[0], nodes: ["24", "26"] },
+    { ...twoRepos.baseFleet[0], contractTimeoutMs: { linux: 1000 } },
     twoRepos.baseFleet[1],
-    { repo: "pi-oracle", kind: "extension", nodes: ["24"] },
+    { repo: "pi-oracle", kind: "extension", nodes: ["26"] },
   ]);
   planned(twoRepos.scope(twoRepos.commit()), true, "fitchmultz/pi-fitch-kit,fitchmultz/pi-oracle");
 

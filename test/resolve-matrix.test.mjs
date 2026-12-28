@@ -156,7 +156,7 @@ await test("default and explicit both preserve all fleet repositories and requir
     include: [],
   });
   assert.ok(result.lanes.every((lane) => lane.hasStatic === false));
-  assert.equal(result.lanes.length, 38);
+  assert.equal(result.lanes.length, 28);
   assert.deepEqual(
     [...new Set(result.lanes.map((lane) => lane.repo))],
     fleet.map((entry) => entry.repo),
@@ -172,29 +172,18 @@ await test("default and explicit both preserve all fleet repositories and requir
   );
   const official = result.lanes.filter((lane) => lane.host === "official");
   const fork = result.lanes.filter((lane) => lane.host === "fork");
-  assert.deepEqual(platformLabels(official, "pi-fitch-kit"), ["ubuntu-latest/24"]);
+  assert.deepEqual(platformLabels(official, "pi-fitch-kit"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-fitch-kit"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-mcp-adapter"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-codex-goal"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-cursor-sdk"), ["ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "pi-agent-browser-native"), [
-    "ubuntu-latest/24",
-    "ubuntu-latest/26",
-  ]);
-  assert.deepEqual(platformLabels(fork, "pi-posthorse"), ["ubuntu-latest/24", "ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "pi-subagents"), [
-    "ubuntu-latest/24",
-    "ubuntu-latest/26",
-    "macos-latest/26",
-  ]);
-  assert.deepEqual(platformLabels(fork, "pi-apply-edits"), [
-    "ubuntu-latest/24",
-    "ubuntu-latest/26",
-    "macos-latest/26",
-  ]);
+  assert.deepEqual(platformLabels(fork, "pi-agent-browser-native"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-posthorse"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-subagents"), ["ubuntu-latest/26", "macos-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-apply-edits"), ["ubuntu-latest/26", "macos-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-oracle"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-zai-mcp"), ["ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/24", "macos-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/26"]);
   assert.ok(
     result.requests
       .filter((url) => url.includes("/commits/"))
@@ -208,7 +197,7 @@ await test("default and explicit both preserve all fleet repositories and requir
   assert.equal(result.requests.filter((url) => url.endsWith("/SHA256SUMS")).length, 1);
 });
 
-await test("fork reverse dependencies preserve all 19 required fork lanes without any official npm or CLI lookup", async (t) => {
+await test("fork reverse dependencies preserve all 14 required fork lanes without any official npm or CLI lookup", async (t) => {
   const both = await resolveFixture(t);
   const fork = await resolveFixture(
     t,
@@ -227,7 +216,7 @@ await test("fork reverse dependencies preserve all 19 required fork lanes withou
     both.lanes.filter((lane) => lane.host === "fork"),
   );
   assert.equal(fork.outputs.forkRef, forkSha);
-  assert.equal(fork.lanes.length, 19);
+  assert.equal(fork.lanes.length, 14);
   assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 12);
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-posthorse"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-agent-skills"));
@@ -255,7 +244,7 @@ await test("an individual PR qualifies latest rather than selecting its stale lo
   assert.deepEqual(
     result.lanes.map(({ host, label, version, node }) => ({ host, label, version, node })),
     [
-      { host: "official", label: "official", version: "9.8.7", node: "24" },
+      { host: "official", label: "official", version: "9.8.7", node: "26" },
       { host: "fork", label: "fork", version: "", node: "26" },
     ],
   );
@@ -275,7 +264,7 @@ await test("resolved identities stay frozen across later jobs instead of resolvi
     SOURCE_REF: "main",
   });
   passed(result);
-  assert.equal(result.lanes.length, 38);
+  assert.equal(result.lanes.length, 28);
   assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 12);
   assert.ok(
     result.lanes
@@ -332,7 +321,7 @@ await test("static gates run once per frozen source only for complete split cont
     },
     { repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "macos-latest" },
   ]);
-  assert.equal(result.lanes.filter((lane) => lane.hasStatic === true).length, 10);
+  assert.equal(result.lanes.filter((lane) => lane.hasStatic === true).length, 6);
   assert.ok(result.lanes.every((lane) => lane.hasStatic === (lane.repo !== "pi-fitch-kit")));
 });
 
@@ -345,7 +334,7 @@ await test("official-only selection preserves every official lane without resolv
     official.lanes,
     both.lanes.filter((lane) => lane.host === "official"),
   );
-  assert.equal(official.lanes.length, 19);
+  assert.equal(official.lanes.length, 14);
   assert.equal(official.outputs.forkRef, "");
   assert.equal(official.requests.includes(mainUrl), false);
 });
@@ -422,7 +411,7 @@ await test("unlisted caller repositories derive lanes from their own package.jso
   assert.deepEqual(
     linux.lanes.map(({ repo, os, node, host }) => ({ repo, os, node, host })),
     [
-      { repo: "pi-followups", os: "ubuntu-latest", node: "24", host: "official" },
+      { repo: "pi-followups", os: "ubuntu-latest", node: "26", host: "official" },
       { repo: "pi-followups", os: "ubuntu-latest", node: "26", host: "fork" },
     ],
   );
@@ -445,7 +434,7 @@ await test("unlisted caller repositories derive lanes from their own package.jso
   assert.deepEqual(
     mac.lanes.map(({ os, node, host }) => ({ os, node, host })),
     [
-      { os: "macos-latest", node: "24", host: "official" },
+      { os: "macos-latest", node: "26", host: "official" },
       { os: "macos-latest", node: "26", host: "fork" },
     ],
   );

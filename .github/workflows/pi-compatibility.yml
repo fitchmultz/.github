@@ -78,7 +78,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           package-manager-cache: false
       - id: targets
         env:
@@ -145,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           # Isolated Linux runners already have a host-side npm tarball cache.
           cache: &npm-cache ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           package-manager-cache: false
@@ -335,7 +335,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: node
         with:
-          node-version: '24'
+          node-version: '26'
           cache: *npm-cache
           package-manager-cache: false
           cache-dependency-path: fork/package-lock.json
@@ -424,7 +424,7 @@ jobs:
           cache-dependency-path: |
             extension/package-lock.json
             extension/package.json
-      - name: Use the reviewed npm version on every Node baseline
+      - name: Use the reviewed npm version
         shell: bash
         run: *reviewed-npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
