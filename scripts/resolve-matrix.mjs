@@ -6,6 +6,7 @@ import { resolveHostTargets } from "./hosts.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
 const requested = process.env.REPOSITORY ?? "";
+const docsOnly = process.env.DOCS_ONLY === "true";
 const host = process.env.HOST ?? "both";
 assert.ok(
   host === "both" || host === "official" || host === "fork",
@@ -34,11 +35,13 @@ if (requested === "all") {
   });
 }
 assert.ok(selected.length > 0, `No applicable fleet repository: ${requested} (host: ${host})`);
-const { officialVersion, forkRef } = await resolveHostTargets({
-  host,
-  officialVersion: process.env.OFFICIAL_VERSION,
-  forkRef: process.env.FORK_REF,
-});
+const { officialVersion, forkRef } = docsOnly
+  ? { officialVersion: "", forkRef: "" }
+  : await resolveHostTargets({
+      host,
+      officialVersion: process.env.OFFICIAL_VERSION,
+      forkRef: process.env.FORK_REF,
+    });
 if (forkRef !== "") {
   assert.match(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA");
 }
@@ -69,11 +72,17 @@ const targets = await Promise.all(
     const hasStatic = ["check:static", "check:runtime"].every(
       (name) => typeof scripts[name] === "string" && scripts[name].trim() !== "",
     );
+    assert.ok(
+      !docsOnly || hasStatic,
+      `${repository} needs check:static and check:runtime for docs-only qualification`,
+    );
     const source = { repository, repo: entry.repo, ref };
     return {
       tree: readRecord(readRecord(commit.commit).tree).sha,
-      staticJob: hasStatic ? { ...source, os: entry.os ?? "ubuntu-latest" } : null,
-      lanes: fleetLanes(entry, host).map((lane) => ({
+      staticJob: hasStatic
+        ? { ...source, os: entry.staticOs ?? entry.os ?? "ubuntu-latest" }
+        : null,
+      lanes: (docsOnly ? [] : fleetLanes(entry, host)).map((lane) => ({
         repository,
         repo: entry.repo,
         ref,

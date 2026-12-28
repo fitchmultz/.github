@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '23 8 * * *'
   workflow_dispatch:
+    inputs:
+      repository:
+        description: Fleet repository (e.g. fitchmultz/macuse). Leave blank for the full fleet.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -18,7 +23,7 @@ jobs:
     if: vars.PI_COMPATIBILITY_ENABLED == 'true'
     uses: ./.github/workflows/pi-compatibility.yml
     with:
-      repository: all
+      repository: &repository ${{ inputs.repository || 'all' }}
       source-ref: main
       check-published: true
 
@@ -47,6 +52,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          CANARY_REPOSITORY: *repository
           # Never treat a partial download as passing evidence.
           QUALIFICATION: ${{ steps.download.outcome == 'success' && needs.qualify.result || 'download-failed' }}
         run: node scripts/report-canary.mjs evidence "$QUALIFICATION"

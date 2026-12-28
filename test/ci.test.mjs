@@ -329,6 +329,13 @@ await test("fleet.json changes target only entries whose compatibility configura
   ]);
   planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp");
 
+  const staticOnly = fixture(t);
+  staticOnly.write("fleet.json", [
+    staticOnly.baseFleet[0],
+    { ...staticOnly.baseFleet[1], staticOs: "macos-latest" },
+  ]);
+  planned(staticOnly.scope(staticOnly.commit()), true, "fitchmultz/pi-zai-mcp");
+
   const twoRepos = fixture(t);
   twoRepos.write("fleet.json", [
     { ...twoRepos.baseFleet[0], contractTimeoutMs: { linux: 1000 } },

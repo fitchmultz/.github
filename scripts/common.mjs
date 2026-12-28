@@ -23,6 +23,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
  * @property {string} [npmRelease]
  * @property {boolean} [npmBootstrap]
  * @property {string} [os]
+ * @property {string} [staticOs]
  * @property {readonly string[]} [nodes]
  * @property {readonly string[]} [extraPlatforms]
  * @property {Record<string,number>} [contractTimeoutMs]

@@ -62,7 +62,7 @@
     "npmRelease": "automatic",
     "releaseQualification": true
   },
-  { "repo": "macuse", "kind": "extension", "os": "macos-latest" },
+  { "repo": "macuse", "kind": "extension", "os": "macos-latest", "staticOs": "ubuntu-latest" },
   { "repo": "pi-agent-skills", "kind": "assets" },
   {
     "repo": "pi-zai-mcp",
