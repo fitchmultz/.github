@@ -116,7 +116,13 @@ async function checkShell(files, report) {
     tasks.push(async (output) => {
       // actionlint silently skips its shell integration if the executable is missing.
       await run(output, shellcheck, ["--version"]);
-      const args = ["-shellcheck", shellcheck];
+      const args = [
+        "-shellcheck",
+        shellcheck,
+        // actionlint 1.7.12: https://github.com/rhysd/actionlint/issues/757
+        "-ignore",
+        'property "workflow_(sha|repository)" is not defined',
+      ];
       const version = workflows.find(versionQueue);
       const strict = workflows.filter((file) => file !== version);
       if (strict.length > 0) {
