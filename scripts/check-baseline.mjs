@@ -188,18 +188,23 @@ function checkHomeCommands(script, env, location) {
   }
   const probe =
     /^(?:\$\(\s*(?:uname\s+-m|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
-  const x64 = /^(?:amd64|x86_64|x64)$/i;
-  const arm = /^(?:arm64|aarch64)$/i;
+  /** @param {string} selector */
+  function arm64For(selector) {
+    const linuxArch = selector.includes("uname") ? "aarch64" : "arm64";
+    return selector.includes("RUNNER_ARCH") ? "ARM64" : linuxArch;
+  }
   /** @param {import("unbash").If | import("unbash").Elif} node */
   function architectureTest(node) {
     if (node.type === "If" && node.else === undefined && node.elif.length === 0) {
-      return "";
+      return;
     }
     const condition = expand(source.slice(node.clause.pos, node.clause.end));
     const test = /^(?:\[{1,2}|test)\s+["']?(.+?)["']?\s+==?\s+["']?(\w+)["']?(?:\s+\]{1,2})?$/.exec(
       condition.trim(),
     );
-    return test?.[1] !== undefined && probe.test(test[1]) ? (test[2] ?? "") : "";
+    return test?.[1] !== undefined && probe.test(test[1])
+      ? test[2] === arm64For(test[1])
+      : undefined;
   }
   /** @param {import("unbash").Command} node */
   function checkCommand(node) {
@@ -232,8 +237,7 @@ function checkHomeCommands(script, env, location) {
   function visitCase(node) {
     const selector = expand(node.word.value);
     if (probe.test(selector)) {
-      const linuxArch = selector.includes("uname") ? "aarch64" : "arm64";
-      const arch = selector.includes("RUNNER_ARCH") ? "ARM64" : linuxArch;
+      const arch = arm64For(selector);
       const branch = node.items.find((item) =>
         item.pattern.some((word) => word.value === arch || word.value === "*"),
       );
@@ -256,10 +260,10 @@ function checkHomeCommands(script, env, location) {
       const branches = [];
       for (const clause of [node, ...node.elif]) {
         const target = architectureTest(clause);
-        if (!x64.test(target)) {
+        if (target !== false) {
           branches.push(clause.then);
         }
-        if (arm.test(target)) {
+        if (target === true) {
           alternatives(branches);
           return;
         }

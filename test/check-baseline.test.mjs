@@ -546,6 +546,7 @@ await test(
       `${switched}\n${curl}`,
       `case "$(uname -m)" in x86_64) ${curl} ;; esac`,
       `case "$(uname -m)" in arm64) ${arm} ;; *) ${curl} ;; esac`,
+      `if [ "$(uname -m)" = arm64 ]; then ${arm}; else ${curl}; fi`,
       `url=https://example.org/tool-linux-amd64.tar.gz\ncurl -fsSL "$url"`,
       `url=${x86Url}\nif [ -f override ]; then url=${otherUrl}; fi\ncurl "$url"`,
       `if [ -f override ]; then url=${x86Url}; else url=${otherUrl}; fi\nwget "$url"`,
