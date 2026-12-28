@@ -13,7 +13,6 @@ npm test
 npm run check:renovate
 npm run check:quality
 git ls-files -z '*.sh' | xargs -0 shellcheck
-actionlint -shellcheck "$(command -v shellcheck)"
 node scripts/check-baseline.mjs
 PI_TEST_HOST=/path/to/installed/pi-consumer npm run test:native
 
