@@ -319,19 +319,40 @@ function checkRunnerArchitecture(file) {
 }
 
 // actionlint 1.7.12 cannot validate queue: https://github.com/rhysd/actionlint/issues/657
-// Its ignore applies to the entire file, so never extend it to a job's queue.
+// Validate each allowed workflow's concurrency.queue explicitly so the file-scoped
+// actionlint ignore can never mask an invalid or unintended queue key elsewhere.
+/** @param {unknown} section */
+function validQueueMax(section) {
+  return (
+    isRecord(section) &&
+    section.queue === "max" &&
+    (section["cancel-in-progress"] ?? false) === false
+  );
+}
+
 /** @param {string} file */
-function versionQueue(file) {
-  if (file !== ".github/workflows/npm-version.yml") {
+function validatedQueue(file) {
+  if (file !== ".github/workflows/npm-version.yml" && file !== ".github/workflows/pi-canary.yml") {
     return false;
   }
   const { concurrency, jobs } = readRecord(parse(readFileSync(file, "utf8")));
+  const jobEntries = Object.entries(readRecord(jobs));
+  if (file === ".github/workflows/npm-version.yml") {
+    return (
+      validQueueMax(concurrency) &&
+      !jobEntries.some(
+        ([, job]) => isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
+      )
+    );
+  }
+  const report = readRecord(jobs).report;
   return (
-    isRecord(concurrency) &&
-    concurrency.queue === "max" &&
-    (concurrency["cancel-in-progress"] ?? false) === false &&
-    !Object.values(readRecord(jobs)).some(
-      (job) => isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
+    !(isRecord(concurrency) && "queue" in concurrency) &&
+    isRecord(report) &&
+    validQueueMax(report.concurrency) &&
+    !jobEntries.some(
+      ([id, job]) =>
+        id !== "report" && isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
     )
   );
 }
@@ -362,17 +383,18 @@ async function checkShell(files, report) {
         "-ignore",
         'property "workflow_(sha|repository)" is not defined',
       ];
-      const version = workflows.find(versionQueue);
-      const strict = workflows.filter((file) => file !== version);
+      const queued = workflows.filter(validatedQueue);
+      const queuedSet = new Set(queued);
+      const strict = workflows.filter((file) => !queuedSet.has(file));
       if (strict.length > 0) {
         await run(output, actionlint, [...args, ...strict]);
       }
-      if (version !== undefined) {
+      if (queued.length > 0) {
         await run(output, actionlint, [
           ...args,
           "-ignore",
           'unexpected key "queue" for "concurrency" section',
-          version,
+          ...queued,
         ]);
       }
     });
