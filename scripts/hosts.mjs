@@ -714,7 +714,7 @@ function hostOverrides(overrides, specifiers) {
  * @param {string} file
  * @param {Record<string, string>} specifiers
  */
-function writeDevelopmentManifest(file, specifiers) {
+export function writeDevelopmentManifest(file, specifiers) {
   const message = `Invalid development manifest: ${file}`;
   const manifest = readRecord(readJson(file), message);
   assertHostProvidedPackages(manifest, file);
@@ -725,6 +725,13 @@ function writeDevelopmentManifest(file, specifiers) {
   for (const group of [dependencies, devDependencies, optionalDependencies]) {
     for (const name of Object.keys(group).filter(suppliedByHost)) {
       const specifier = specifiers[name];
+      if (
+        specifier === undefined &&
+        group === devDependencies &&
+        !hostProvidedExtensionPackages.has(name)
+      ) {
+        continue;
+      }
       assert.ok(specifier !== undefined, `Selected host does not supply ${name}`);
       group[name] = specifier;
     }

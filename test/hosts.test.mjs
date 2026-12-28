@@ -5,13 +5,14 @@ import { join } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
 import { officialHost } from "./fixtures/official-host.mjs";
-import { codingAgent, isolatedEnvironment, writeJson } from "../scripts/common.mjs";
+import { codingAgent, isolatedEnvironment, readObject, writeJson } from "../scripts/common.mjs";
 import { checkResources } from "../scripts/cli-probe.mjs";
 import {
   officialRelease,
   prepareHost,
   resolveHostTargets,
   selectDevelopmentHost,
+  writeDevelopmentManifest,
 } from "../scripts/hosts.mjs";
 
 /** @param {string} name */
@@ -136,6 +137,40 @@ await test("a prerelease cannot become the required official target", async (t) 
   });
   await assert.rejects(officialRelease("0.87.0-beta.1"), /exact stable/);
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+await test("development pins outside the loader aliases change only when the host supplies them", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-host-pins-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "package.json");
+  const durable = "@earendil-works/pi-durable";
+  const roam = "@earendil-works/pi-roam";
+  const devDependencies = { [durable]: "1.12.0", [roam]: "1.12.0" };
+  const peerDependencies = { [roam]: "^1.12.0" };
+  for (const host of [
+    { [codingAgent]: "file:/official/agent" },
+    { [codingAgent]: "file:/fork/agent", [durable]: "file:/fork/durable" },
+  ]) {
+    writeJson(file, { devDependencies, peerDependencies });
+    writeDevelopmentManifest(file, host);
+    const selected = readObject(file);
+    assert.deepEqual(selected.devDependencies, { ...devDependencies, ...host });
+    assert.deepEqual(selected.peerDependencies, peerDependencies);
+  }
+});
+
+await test("missing loader aliases and runtime Pi dependencies still fail host selection", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-host-required-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "package.json");
+  for (const field of ["devDependencies", "dependencies", "optionalDependencies"]) {
+    const name =
+      field === "devDependencies" ? "@earendil-works/pi-ai" : "@earendil-works/pi-schema";
+    writeJson(file, { [field]: { [name]: "1.12.0" } });
+    assert.throws(() => writeDevelopmentManifest(file, {}), {
+      message: `Selected host does not supply ${name}`,
+    });
+  }
 });
 
 // These failure cases stop before host identity can be read.
