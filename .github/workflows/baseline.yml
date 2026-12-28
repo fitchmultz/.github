@@ -19,7 +19,7 @@ jobs:
   baseline:
     name: >-
       ${{ (toJSON(github.event.repository.private) == 'false' || (
-        toJSON(github.event.repository.private) == 'true' &&
+        github.event.repository.private == true &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
         contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
         contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
@@ -34,7 +34,7 @@ jobs:
       )) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}
     if: >-
       ${{ toJSON(github.event.repository.private) == 'false' || (
-        toJSON(github.event.repository.private) == 'true' &&
+        github.event.repository.private == true &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
         contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
         contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
@@ -67,7 +67,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
-          check-latest: true
           package-manager-cache: false
       - name: Locate the baseline automation Node.js
         id: automation_node
@@ -154,7 +153,6 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node_version.outputs.version }}
-          check-latest: true
           package-manager-cache: false
       - run: bash automation/scripts/install-baseline-tools.sh
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

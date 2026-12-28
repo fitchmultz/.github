@@ -336,18 +336,40 @@ await test(
   },
 );
 
-await test("only admitted runs use the required baseline check name", options, async () => {
-  const { parse } = await import("yaml");
-  const workflow = readRecord(
-    parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
-  );
-  const job = readRecord(readRecord(workflow.jobs).baseline);
-  const admission = string(job.if).slice(3, -2).trim();
-  assert.equal(
-    job.name,
-    `\${{ (${admission}) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}`,
-  );
-});
+await test(
+  "every home runner job and required check name uses the same admission",
+  options,
+  async () => {
+    const { parse } = await import("yaml");
+    /** @param {string} name */
+    function jobs(name) {
+      const file = new URL(`../.github/workflows/${name}.yml`, import.meta.url);
+      return readRecord(readRecord(parse(readFileSync(file, "utf8"))).jobs);
+    }
+    /** @param {unknown} expression */
+    const normalize = (expression) => string(expression).replaceAll(/\s+/g, " ");
+    const baseline = readRecord(jobs("baseline").baseline);
+    const admission = normalize(baseline.if).slice(3, -2).trim();
+    assert.ok(
+      admission.startsWith(
+        "toJSON(github.event.repository.private) == 'false' || ( github.event.repository.private == true &&",
+      ),
+    );
+    const compatibility = jobs("pi-compatibility");
+    for (const [id, job] of Object.entries(compatibility)) {
+      assert.ok(normalize(readRecord(job).if).includes(admission), id);
+    }
+    for (const [name, job] of Object.entries({
+      baseline,
+      compatibility: readRecord(compatibility.compatibility),
+    })) {
+      assert.equal(
+        normalize(job.name),
+        `\${{ (${admission}) && '${name}' || '${name} - CI not run (no admitted free runner)' }}`,
+      );
+    }
+  },
+);
 
 await test(
   "baseline Node resolver parses version files and BOM package manifests",
@@ -492,6 +514,52 @@ await test(
     run(0);
     assert.match(run(1, { SHELLCHECK: "/missing/shellcheck" }), /ENOENT/);
     assert.match(run(1, { ACTIONLINT: "/missing/actionlint" }), /ENOENT/);
+  },
+);
+
+await test(
+  "arch-neutral home Linux jobs select downloads and Docker platforms per step",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
+    const file = ".github/workflows/tools.yml";
+    const labels = ["self-hosted", "Linux", "home-linux-isolated"];
+    const mixed = `\${{ github.event.repository.private && fromJSON('["self-hosted","macOS","ARM64"]') || fromJSON('${JSON.stringify(labels)}') }}`;
+    /** @param {string | string[]} runner @param {object[]} steps */
+    function workflow(runner, steps) {
+      track(file, JSON.stringify({ on: "push", jobs: { tools: { "runs-on": runner, steps } } }));
+    }
+    const curl = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
+    const wget = "wget https://example.org/x86_64/tool";
+    const docker = "docker run --platform linux/amd64 image";
+    const switched = `case "$(uname -m)" in\n  x86_64) ${curl} ;;\nesac`;
+    for (const command of [
+      curl,
+      wget,
+      "curl https://example.org/${{ env.VERSION }}/tool_linux_amd64.zip",
+      docker,
+      "docker build --platform=linux/amd64 .",
+    ]) {
+      workflow(labels, [{ run: switched }, { run: command }]);
+      assert.match(run(1), /tools\.yml: tools step 2:.*home-linux-isolated/);
+    }
+    workflow(mixed, [{ run: curl }]);
+    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
+    workflow(labels, [
+      { run: switched },
+      { run: `if [ "$(dpkg --print-architecture)" = amd64 ]; then ${wget}; fi` },
+      { if: "runner.arch == 'X64'", run: docker },
+      { run: `# ${curl}\necho amd64` },
+      { run: "docker buildx build --platform linux/amd64,linux/arm64 ." },
+      { run: "curl https://example.org/tool && echo amd64" },
+    ]);
+    run(0);
+    for (const runner of [[...labels, "X64"], [...labels, "ARM64"], "ubuntu-latest"]) {
+      workflow(runner, [{ run: curl }, { run: docker }]);
+      run(0);
+    }
   },
 );
 

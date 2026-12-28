@@ -7,6 +7,7 @@ import {
   concurrently,
   consoleReporter,
   isRecord,
+  present,
   readRecord,
   records,
   spawnCapture,
@@ -82,6 +83,64 @@ function shellScript(file) {
   }
 }
 
+/** @param {unknown} runsOn */
+function neutralHomeRunner(runsOn) {
+  const labels = isRecord(runsOn) ? runsOn.labels : runsOn;
+  if (typeof labels === "string") {
+    // Check each literal label set separately: a macOS ARM64 branch doesn't pin Linux.
+    for (const [, list] of labels.matchAll(/fromJSON\(\s*'(\[[^']*\])'\s*\)/gi)) {
+      if (list !== undefined && neutralHomeRunner(JSON.parse(list))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!Array.isArray(labels)) {
+    return false;
+  }
+  const names = new Set(labels.filter(present).map((label) => label.toLowerCase()));
+  return (
+    names.has("self-hosted") &&
+    names.has("linux") &&
+    names.has("home-linux-isolated") &&
+    !names.has("x64") &&
+    !names.has("arm64")
+  );
+}
+
+/** @param {string} file */
+function checkRunnerArchitecture(file) {
+  const workflow = readRecord(parse(readFileSync(file, "utf8")));
+  for (const [id, job] of Object.entries(readRecord(workflow.jobs))) {
+    if (!isRecord(job) || !neutralHomeRunner(job["runs-on"])) {
+      continue;
+    }
+    for (const [index, step] of records(job.steps).entries()) {
+      if (typeof step.run !== "string") {
+        continue;
+      }
+      const script = step.run.replaceAll(/(?:^|[ \t])#.*$/gm, "").replaceAll(/\\\r?\n/g, " ");
+      const inputs = JSON.stringify([step.if, step.env]);
+      if (/\b(?:uname\s+-m|dpkg\s+--print-architecture|runner\.arch)\b/i.test(script + inputs)) {
+        continue;
+      }
+      // Expressions like ${{ env.VERSION }} can appear inside a download URL.
+      const command = script.replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
+      const download =
+        /\b(?:curl|wget)\s/.test(command) &&
+        /https?:\/\/[^/\s"']+\/[^\s"'?#]*(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])/i.test(
+          command + inputs,
+        );
+      const docker = /\bdocker\b.*\s--platform(?:=|\s+)["']?linux\/amd64(?=["'\s]|$)/.test(command);
+      if (download || docker) {
+        throw new Error(
+          `${file}: ${id} step ${index + 1}: home-linux-isolated can run on ARM64. Select the ${download ? "download" : "Docker platform"} by architecture or pin X64 in runs-on.`,
+        );
+      }
+    }
+  }
+}
+
 // actionlint 1.7.12 cannot validate queue: https://github.com/rhysd/actionlint/issues/657
 // Its ignore applies to the entire file, so never extend it to a job's queue.
 /** @param {string} file */
@@ -114,6 +173,9 @@ async function checkShell(files, report) {
   const workflows = files.filter((file) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file));
   if (workflows.length > 0) {
     tasks.push(async (output) => {
+      for (const file of workflows) {
+        checkRunnerArchitecture(file);
+      }
       // actionlint silently skips its shell integration if the executable is missing.
       await run(output, shellcheck, ["--version"]);
       const args = [

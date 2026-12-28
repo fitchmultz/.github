@@ -46,7 +46,7 @@ jobs:
   resolve:
     if: >-
       ${{ toJSON(github.event.repository.private) == 'false' || (
-        toJSON(github.event.repository.private) == 'true' &&
+        github.event.repository.private == true &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
         contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
         contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
@@ -79,7 +79,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          check-latest: true
           package-manager-cache: false
       - id: targets
         env:
@@ -106,8 +105,18 @@ jobs:
     if: >-
       ${{ needs.resolve.outputs.static-matrix != '{"include":[]}' && (
         toJSON(github.event.repository.private) == 'false' || (
+          github.event.repository.private == true &&
           vars.SELF_HOSTED_RUNNERS == 'true' &&
-          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+          contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+          (
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name != '' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+          )
         )
       ) }}
     strategy:
@@ -137,7 +146,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          check-latest: true
           # Isolated Linux runners already have a host-side npm tarball cache.
           cache: &npm-cache ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           package-manager-cache: false
@@ -201,7 +209,14 @@ jobs:
             "$RUNNER_TEMP/release.json" > "$RUNNER_TEMP/asset.json"
           digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/asset.json")"
           echo "pmd=${digest#sha256:}" >> "$GITHUB_OUTPUT"
-          echo "d2=5669ddc46b99e942cc96078f4a4e36d5e62103348f4c05179ede27802fdd87a9" >> "$GITHUB_OUTPUT"
+          arch="$(dpkg --print-architecture)"
+          case "$arch" in
+            amd64) d2=5669ddc46b99e942cc96078f4a4e36d5e62103348f4c05179ede27802fdd87a9 ;;
+            arm64) d2=ac2c028697199479acb321db1e3d68caee9f2ba492ed73caa3cd13f3829bf913 ;;
+            *) echo "Unsupported D2 architecture: $arch" >&2; exit 1 ;;
+          esac
+          echo "d2=$d2" >> "$GITHUB_OUTPUT"
+          echo "arch=$arch" >> "$GITHUB_OUTPUT"
       - &skills-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: *skills-tools
@@ -212,13 +227,14 @@ jobs:
         name: Verify and install D2 and PMD
         if: *skills-tools
         env:
+          D2_ARCH: ${{ steps.skills-assets.outputs.arch }}
           D2_SHA: ${{ steps.skills-assets.outputs.d2 }}
           PMD_SHA: ${{ steps.skills-assets.outputs.pmd }}
         run: |
           dir="$RUNNER_TEMP/skills-archives"
           mkdir -p "$dir"
           if [[ ! -f "$dir/d2.tar.gz" ]]; then
-            curl -fsSL https://github.com/d2lang/d2/releases/download/v0.9.0/d2-v0.9.0-linux-amd64.tar.gz -o "$dir/d2.tar.gz"
+            curl -fsSL "https://github.com/d2lang/d2/releases/download/v0.9.0/d2-v0.9.0-linux-$D2_ARCH.tar.gz" -o "$dir/d2.tar.gz"
           fi
           if [[ ! -f "$dir/pmd.zip" ]]; then
             curl -fL --retry 1 "$(jq -er .browser_download_url "$RUNNER_TEMP/asset.json")" -o "$dir/pmd.zip"
@@ -286,8 +302,18 @@ jobs:
     if: >-
       ${{ needs.resolve.outputs.fork-matrix != '{"include":[]}' && inputs.fork-artifact == '' && (
         toJSON(github.event.repository.private) == 'false' || (
+          github.event.repository.private == true &&
           vars.SELF_HOSTED_RUNNERS == 'true' &&
-          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+          contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+          (
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name != '' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+          )
         )
       ) }}
     runs-on: *linux-runner
@@ -310,7 +336,6 @@ jobs:
         id: node
         with:
           node-version: '24'
-          check-latest: true
           cache: *npm-cache
           package-manager-cache: false
           cache-dependency-path: fork/package-lock.json
@@ -363,8 +388,18 @@ jobs:
     if: >-
       ${{ needs.resolve.outputs.official-matrix != '{"include":[]}' && (
         toJSON(github.event.repository.private) == 'false' || (
+          github.event.repository.private == true &&
           vars.SELF_HOSTED_RUNNERS == 'true' &&
-          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+          contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+          (
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name != '' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+          )
         )
       ) }}
     strategy:
@@ -384,7 +419,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-          check-latest: true
           cache: *npm-cache
           package-manager-cache: false
           cache-dependency-path: |
@@ -464,8 +498,18 @@ jobs:
       needs.resolve.outputs.fork-matrix != '{"include":[]}' &&
       (needs.fork-package.result == 'success' || (inputs.fork-artifact != '' && needs.fork-package.result == 'skipped')) && (
         toJSON(github.event.repository.private) == 'false' || (
+          github.event.repository.private == true &&
           vars.SELF_HOSTED_RUNNERS == 'true' &&
-          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+          contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+          (
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name != '' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+          )
         )
       ) }}
     strategy:
@@ -481,15 +525,33 @@ jobs:
   compatibility:
     name: >-
       ${{ (toJSON(github.event.repository.private) == 'false' || (
-        needs.resolve.result != 'skipped' &&
+        github.event.repository.private == true &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        )
       )) && 'compatibility' || 'compatibility - CI not run (no admitted free runner)' }}
     if: >-
       ${{ !cancelled() && (toJSON(github.event.repository.private) == 'false' || (
-        needs.resolve.result != 'skipped' &&
+        github.event.repository.private == true &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor)
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        )
       )) }}
     needs: [resolve, static, fork-package, qualify-official, qualify-fork]
     runs-on: *linux-runner

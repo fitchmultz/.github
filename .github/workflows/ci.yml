@@ -37,7 +37,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          check-latest: true
           package-manager-cache: false
       - id: scope
         env:
@@ -67,7 +66,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-          check-latest: true
           package-manager-cache: false
       - run: |
           PM="$(node -p 'require("./package.json").packageManager')"
@@ -110,7 +108,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          check-latest: true
           cache: npm
       - run: |
           PM="$(node -p 'require("./package.json").packageManager')"
@@ -152,7 +149,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          check-latest: true
           package-manager-cache: false
       - env:
           SCOPE: ${{ needs.scope.result }}
