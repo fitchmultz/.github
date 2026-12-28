@@ -165,9 +165,9 @@ await test("published metadata normalizes npm records and permits only an owned 
   assert.throws(() => publishedMetadata(scoped, [], { env }), SyntaxError);
 });
 
-await test("fleetLanes resolves diagonal defaults, explicit full matrices, and macOS Node 26 extra platforms", () => {
+await test("fleetLanes resolves Node 26 host defaults, explicit nodes, and macOS extra platforms", () => {
   assert.deepEqual(fleetLanes({ repo: "ordinary", kind: "extension" }), [
-    { os: "ubuntu-latest", node: "24", host: "official", label: "official" },
+    { os: "ubuntu-latest", node: "26", host: "official", label: "official" },
     { os: "ubuntu-latest", node: "26", host: "fork", label: "fork" },
   ]);
   assert.deepEqual(fleetLanes({ repo: "ordinary", kind: "extension" }, "fork"), [
@@ -177,14 +177,12 @@ await test("fleetLanes resolves diagonal defaults, explicit full matrices, and m
     fleetLanes({
       repo: "complex",
       kind: "extension",
-      nodes: ["24", "26"],
+      nodes: ["27"],
       extraPlatforms: ["macos-latest"],
     }),
     [
-      { os: "ubuntu-latest", node: "24", host: "official", label: "official" },
-      { os: "ubuntu-latest", node: "24", host: "fork", label: "fork" },
-      { os: "ubuntu-latest", node: "26", host: "official", label: "official" },
-      { os: "ubuntu-latest", node: "26", host: "fork", label: "fork" },
+      { os: "ubuntu-latest", node: "27", host: "official", label: "official" },
+      { os: "ubuntu-latest", node: "27", host: "fork", label: "fork" },
       { os: "macos-latest", node: "26", host: "official", label: "official" },
       { os: "macos-latest", node: "26", host: "fork", label: "fork" },
     ],

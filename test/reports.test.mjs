@@ -19,7 +19,7 @@ const pass = {
   lane: "official",
   host: { version: "0.86.1", provenance: { version: "0.86.1" } },
   platform: "linux",
-  node: "v24.21.0",
+  node: "v26.13.1",
   source: "a".repeat(40),
   result: "passed",
 };
@@ -30,7 +30,7 @@ const fork = {
   host: { version: "0.86.1", provenance: { ref: "b".repeat(40) } },
 };
 const run = "https://github.com/fitchmultz/.github/actions/runs/123";
-const inventory = [{ repo: "pi-fitch-kit", kind: "extension", nodes: ["24"] }];
+const inventory = [{ repo: "pi-fitch-kit", kind: "extension", nodes: ["26"] }];
 
 await test("one repository report keeps every host, Node and platform result together", () => {
   const reports = failureReports(
@@ -39,7 +39,7 @@ await test("one repository report keeps every host, Node and platform result tog
       fork,
       {
         ...pass,
-        node: "v26.13.1",
+        node: "v26.14.0",
         result: "failed",
         phase: "package-contracts",
         error: "seeded fixture failure",
@@ -55,7 +55,7 @@ await test("one repository report keeps every host, Node and platform result tog
   assert.equal(reports[0].failed, true);
   assert.match(reports[0].body, /seeded fixture failure/);
   assert.match(reports[0].body, /Apple Silicon macOS and Linux/);
-  assert.match(reports[0].body, /v26\.13\.1/);
+  assert.match(reports[0].body, /v26\.14\.0/);
   assert.match(reports[0].body, /--target 0.86.1/);
   assert.match(reports[0].body, new RegExp(`fork ${"b".repeat(40)}`));
   // New host identities update the same report instead of opening another issue.
@@ -83,9 +83,9 @@ await test("only evidence for every required host, platform and Node major can c
   assert.ok(partial);
   assert.equal(partial.failed, false);
   assert.equal(partial.complete, false);
-  assert.equal(complete([pass, { ...pass, node: "v24.22.0" }]), false);
+  assert.equal(complete([pass, { ...pass, node: "v26.14.0" }]), false);
   assert.equal(complete([pass, { ...fork, platform: "darwin" }]), false);
-  assert.equal(complete([pass, { ...fork, node: "v26.13.1" }]), false);
+  assert.equal(complete([pass, { ...fork, node: "v22.21.0" }]), false);
   assert.equal(complete([pass, { ...fork, source: "c".repeat(40) }]), false);
   assert.equal(
     complete([

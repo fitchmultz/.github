@@ -54,7 +54,7 @@ function fixture(t, change) {
     prBase: releaseSource,
     extra: {},
     lanes: [
-      { os: "ubuntu-latest", host: "official", node: "24" },
+      { os: "ubuntu-latest", host: "official", node: "26" },
       { os: "ubuntu-latest", host: "fork", node: "26" },
     ],
   };
@@ -130,13 +130,13 @@ await test("a custom workflow can bind its own lanes and tooling", async (t) => 
   const { plan, receipt, api, workflow } = fixture(t);
   workflow.path = ".github/workflows/ci.yml";
   plan.workflowPath = workflow.path;
-  receipt.lanes = [{ os: "macos-latest", host: "fork", node: "24" }];
+  receipt.lanes = [{ os: "macos-latest", host: "fork", node: "26" }];
   plan.requiredLanes = JSON.stringify(receipt.lanes);
   receipt.extra = { editorRef: "f".repeat(40) };
   plan.extraJson = JSON.stringify(receipt.extra);
   assert.equal((await releaseCoverage(plan, api, () => receipt)).covered, true);
   assert.ok(receipt.lanes[0]);
-  receipt.lanes[0].node = "26";
+  receipt.lanes[0].node = "22";
   assert.equal((await releaseCoverage(plan, api, () => receipt)).covered, false);
 });
 
