@@ -145,18 +145,12 @@ jobs:
             extension/package-lock.json
             extension/package.json
       - &linux-setup
-        name: Configure Linux runner
-        if: runner.os == 'Linux'
-        run: |
-          # Isolated self-hosted VMs block direct UDP DNS (apt/HTTPS use the host proxy) and need overcommit for Oxlint's sparse virtual arenas.
-          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-            bash automation/scripts/setup-linux-dns.sh
-          else
-            sudo sysctl -w vm.overcommit_memory=1
-          fi
-      - &apt-installer
-        name: Check out the workflow's APT installer for pinned automation
-        id: apt-installer
+        name: Configure hosted Linux DNS
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: bash automation/scripts/setup-linux-dns.sh
+      - &linux-installers
+        name: Check out the workflow's Linux installers for pinned automation
+        id: linux-installers
         if: runner.os == 'Linux' && inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,13 +158,33 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: workflow-source
           persist-credentials: false
-          sparse-checkout: /scripts/apt-install.sh
+          sparse-checkout: |
+            /scripts/apt-install.sh
+            /scripts/install-baseline-tools.sh
           sparse-checkout-cone-mode: false
+      - name: &linux-linters-name Install verified ShellCheck, actionlint, and Ruff
+        if: runner.os == 'Linux'
+        env: &linux-linters-env
+          INSTALL_ROOT: &install-root ${{ steps.linux-installers.outcome == 'success' && 'workflow-source' || 'automation' }}
+        run: &linux-linters-run bash "$INSTALL_ROOT/scripts/install-baseline-tools.sh"
+      - &macos-prerequisites
+        name: Install native offline test prerequisites (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          missing=()
+          command -v fd >/dev/null 2>&1 || missing+=(fd)
+          command -v rg >/dev/null 2>&1 || missing+=(ripgrep)
+          command -v zstd >/dev/null 2>&1 || missing+=(zstd)
+          command -v actionlint >/dev/null 2>&1 || missing+=(actionlint)
+          command -v shellcheck >/dev/null 2>&1 || missing+=(shellcheck)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"
+          fi
       - name: Install native skills packages
         if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
         timeout-minutes: 5
         env:
-          APT_INSTALL_ROOT: ${{ steps.apt-installer.outcome == 'success' && 'workflow-source' || 'automation' }}
+          APT_INSTALL_ROOT: *install-root
         run: bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" jq librsvg2-bin
       # The renderer and code-smell tooling belongs to the static suite, or to
       # each full check:compat lane for older sources without split contracts.
@@ -385,12 +399,17 @@ jobs:
           name: ${{ inputs.fork-artifact || format('fork-host-{0}', needs.resolve.outputs.fork-ref) }}
           path: ${{ runner.temp }}/fork-package
       - *linux-setup
-      - *apt-installer
+      - *linux-installers
+      - name: *linux-linters-name
+        if: runner.os == 'Linux' && !matrix.hasStatic
+        env: *linux-linters-env
+        run: *linux-linters-run
+      - *macos-prerequisites
       - name: Install native offline test prerequisites (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 5
         env:
-          APT_INSTALL_ROOT: ${{ steps.apt-installer.outcome == 'success' && 'workflow-source' || 'automation' }}
+          APT_INSTALL_ROOT: *install-root
           SKILLS_TOOLS: ${{ matrix.repo == 'pi-agent-skills' && !matrix.hasStatic }}
         run: |
           extra=()
@@ -399,16 +418,6 @@ jobs:
           fi
           bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
-      - name: Install native offline test prerequisites (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          missing=()
-          command -v fd >/dev/null 2>&1 || missing+=(fd)
-          command -v rg >/dev/null 2>&1 || missing+=(ripgrep)
-          command -v zstd >/dev/null 2>&1 || missing+=(zstd)
-          if [ "${#missing[@]}" -gt 0 ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"
-          fi
       - *skills-assets
       - *skills-cache
       - *skills-install

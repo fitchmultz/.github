@@ -6,6 +6,7 @@ import { checkQuality, inventory } from "./check-quality.mjs";
 import {
   concurrently,
   consoleReporter,
+  isRecord,
   readRecord,
   records,
   spawnCapture,
@@ -22,7 +23,7 @@ const ruff = process.env.RUFF ?? "ruff";
  * @param {Reporter} report
  * @param {string} command
  * @param {readonly string[]} args
- * @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number }} [options]
+ * @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number, env?: NodeJS.ProcessEnv }} [options]
  * @returns {Promise<string>}
  */
 async function run(report, command, args, { quiet = false, timeout = 600_000, ...options } = {}) {
@@ -81,6 +82,24 @@ function shellScript(file) {
   }
 }
 
+// actionlint 1.7.12 cannot validate queue: https://github.com/rhysd/actionlint/issues/657
+// Its ignore applies to the entire file, so never extend it to a job's queue.
+/** @param {string} file */
+function versionQueue(file) {
+  if (file !== ".github/workflows/npm-version.yml") {
+    return false;
+  }
+  const { concurrency, jobs } = readRecord(parse(readFileSync(file, "utf8")));
+  return (
+    isRecord(concurrency) &&
+    concurrency.queue === "max" &&
+    (concurrency["cancel-in-progress"] ?? false) === false &&
+    !Object.values(readRecord(jobs)).some(
+      (job) => isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
+    )
+  );
+}
+
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkShell(files, report) {
   const scripts = files.filter(shellScript);
@@ -97,13 +116,26 @@ async function checkShell(files, report) {
     tasks.push(async (output) => {
       // actionlint silently skips its shell integration if the executable is missing.
       await run(output, shellcheck, ["--version"]);
-      await run(output, actionlint, [
+      const args = [
         "-shellcheck",
         shellcheck,
+        // actionlint 1.7.12: https://github.com/rhysd/actionlint/issues/757
         "-ignore",
         'property "workflow_(sha|repository)" is not defined',
-        ...workflows,
-      ]);
+      ];
+      const version = workflows.find(versionQueue);
+      const strict = workflows.filter((file) => file !== version);
+      if (strict.length > 0) {
+        await run(output, actionlint, [...args, ...strict]);
+      }
+      if (version !== undefined) {
+        await run(output, actionlint, [
+          ...args,
+          "-ignore",
+          'unexpected key "queue" for "concurrency" section',
+          version,
+        ]);
+      }
     });
   }
   await concurrently(report, tasks);
@@ -111,24 +143,26 @@ async function checkShell(files, report) {
 
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkRust(files, report) {
+  const env = { ...process.env, CARGO_BUILD_WARNINGS: "deny" };
   /** @type {Set<string>} */
   const workspaces = new Set();
   for (const file of files.filter((path) => basename(path) === "Cargo.toml")) {
     const manifest = (
       await run(report, "cargo", ["locate-project", "--workspace", "--message-format", "plain"], {
         cwd: dirname(file),
+        env,
         quiet: true,
       })
     ).trim();
     workspaces.add(dirname(manifest));
   }
   for (const cwd of workspaces) {
-    await run(report, "cargo", ["fmt", "--all", "--check"], { cwd });
+    await run(report, "cargo", ["fmt", "--all", "--check"], { cwd, env });
     await run(
       report,
       "cargo",
       ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
-      { cwd, timeout: 0 },
+      { cwd, env, timeout: 0 },
     );
   }
 }

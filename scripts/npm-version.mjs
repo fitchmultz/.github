@@ -732,7 +732,7 @@ npm-unpublished automatic version while preserving existing release records.`);
   const entry = fleet.find((item) => `fitchmultz/${item.repo}` === repository);
   assert.ok(entry?.npmRelease === "automatic", "Repository has no automatic npm release channel");
   assert.ok(
-    entry.releaseQualification !== true || values["package-qualified"],
+    !entry.releaseQualification || values["package-qualified"],
     `${repository} requires its package-specific release qualification before automatic versioning`,
   );
   assert.equal(positionals[0], "reconcile", "Choose reconcile");

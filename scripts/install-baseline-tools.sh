@@ -24,11 +24,29 @@ case "$(uname -m)" in
     ;;
 esac
 
-cd "$(mktemp -d "$RUNNER_TEMP/baseline.XXXXXXXX")"
+directory=$(mktemp -d "$RUNNER_TEMP/baseline.XXXXXXXX")
+download=
+cleanup() {
+  if [[ -n "$download" ]]; then
+    kill "$download" 2>/dev/null || true
+    wait "$download" 2>/dev/null || true
+  fi
+  rm -rf -- "$directory"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cd "$directory"
+mkdir bin
 fetch() {
-  curl -fsSL --retry 3 -o "$1" "$2"
+  curl -fsSL --retry 3 -o "$1" "$2" &
+  download=$!
+  wait "$download"
+  download=
   printf '%s  %s\n' "$3" "$1" | sha256sum -c -
   tar -xf "$1" "$4"
+  mv -- "$4" bin/
+  rm -- "$1"
 }
 
 # SC2337 requires ShellCheck 0.12 or newer.
@@ -42,7 +60,10 @@ fetch ruff.tar.gz \
   "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-${ruff_arch}-unknown-linux-gnu.tar.gz" \
   "$ruff_sha" "ruff-${ruff_arch}-unknown-linux-gnu/ruff"
 {
-  echo "SHELLCHECK=$PWD/shellcheck-v0.12.0/shellcheck"
-  echo "ACTIONLINT=$PWD/actionlint"
-  echo "RUFF=$PWD/ruff-${ruff_arch}-unknown-linux-gnu/ruff"
+  echo "SHELLCHECK=$PWD/bin/shellcheck"
+  echo "ACTIONLINT=$PWD/bin/actionlint"
+  echo "RUFF=$PWD/bin/ruff"
 } >> "$GITHUB_ENV"
+echo "$PWD/bin" >> "$GITHUB_PATH"
+# Later steps use these binaries until the runner clears RUNNER_TEMP.
+trap - EXIT INT TERM

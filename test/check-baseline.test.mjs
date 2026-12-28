@@ -23,8 +23,15 @@ const options = { skip: !installed && "Runs in configuration after npm ci" };
 const link = "https://fitchhub.com/standards/agent-baseline.md";
 const compilerOptions = {
   strict: true,
+  noUnusedLocals: true,
+  noUnusedParameters: true,
+  noImplicitReturns: true,
+  noFallthroughCasesInSwitch: true,
+  noImplicitOverride: true,
   noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true,
+  noUncheckedSideEffectImports: true,
+  forceConsistentCasingInFileNames: true,
   erasableSyntaxOnly: true,
   lib: ["es2024", "ESNext.Disposable"],
 };
@@ -113,16 +120,42 @@ await test(
       "tsconfig.json",
       JSON.stringify({
         compilerOptions: { ...compilerOptions, allowJs: true, checkJs: true, noEmit: true },
-        files: ["index.ts", "module.mjs"],
+        files: ["index.ts", "module.mjs", "index.test-d.ts"],
       }),
     );
     track("index.ts", "export const value: number = 1;\n");
-    track("module.mjs", "export const value = 1;\n");
+    track("module.mjs", 'export const example = "// @ts-nocheck";\n');
+    track("index.test-d.ts", '// @ts-expect-error Requires a number\nMath.abs("bad");\n');
     run(0);
     track("module.mjs", "// @ts-nocheck\nexport const value = 1;\n");
     assert.match(run(1), /ban-ts-comment/);
     track("module.mjs", "export const value = 1;\n");
+    track(
+      "index.ts",
+      '// oxlint-disable-next-line repo-policy/ban-ts-comment\n// @ts-nocheck\nexport const value: number = "bad";\n',
+    );
+    assert.match(run(1), /index\.ts:2: repo-policy\/ban-ts-comment/);
     track("index.ts", "// @TS-IGNORE\nexport const value: number = 1;\n");
+    assert.match(run(1), /ban-ts-comment/);
+  },
+);
+
+await test(
+  "external callers can document a local lint exception without relaxing the baseline TS policy",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".oxlintrc.json", '{"rules":{"no-control-regex":"error"}}');
+    track("tsconfig.json", JSON.stringify({ compilerOptions }));
+    const source = "export const control = /[\\x00-\\x1f]/;\n";
+    track("index.ts", source);
+    assert.match(run(1), /no-control-regex/);
+    const exception =
+      "// oxlint-disable-next-line no-control-regex -- QX-001: Reject ASCII control characters.\n";
+    track("index.ts", exception + source);
+    run(0);
+    track("index.ts", `// @ts-nocheck\n${exception}${source}`);
     assert.match(run(1), /ban-ts-comment/);
   },
 );
@@ -133,7 +166,7 @@ await test(
   (t) => {
     const { track, run } = checkout(t);
     track("AGENTS.md", link);
-    track(".oxlintrc.json", '{"rules":{"no-unused-vars":"off","no-control-regex":"off"}}');
+    track(".oxlintrc.json", '{"rules":{"no-control-regex":"off"}}');
     track(
       "tsconfig.json",
       JSON.stringify({
@@ -142,7 +175,6 @@ await test(
       }),
     );
     const source =
-      "const unused = 1;\n" +
       "const pattern = /[\\x00-\\x1f]/;\n" +
       'export const value: number = pattern.test("a") ? 1 : 2;\n';
     track("index.ts", source);
@@ -304,6 +336,19 @@ await test(
   },
 );
 
+await test("only admitted runs use the required baseline check name", options, async () => {
+  const { parse } = await import("yaml");
+  const workflow = readRecord(
+    parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
+  );
+  const job = readRecord(readRecord(workflow.jobs).baseline);
+  const admission = string(job.if).slice(3, -2).trim();
+  assert.equal(
+    job.name,
+    `\${{ (${admission}) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}`,
+  );
+});
+
 await test(
   "baseline Node resolver parses version files and BOM package manifests",
   options,
@@ -451,16 +496,44 @@ await test(
 );
 
 await test(
+  "the actionlint queue exception covers only npm-version.yml with workflow-level queue: max",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    const version = ".github/workflows/npm-version.yml";
+    const workflow =
+      "on: push\nconcurrency:\n  group: npm-version\n  cancel-in-progress: false\n  queue: max\n" +
+      "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    track(version, workflow);
+    run(0);
+    track(version, workflow.replace("queue: max", "queue: typo"));
+    assert.match(run(1), /queue/);
+    track(version, workflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
+    assert.match(run(1), /queue/);
+    track(
+      version,
+      workflow.replace(
+        "    steps:",
+        "    concurrency:\n      group: job\n      queue: typo\n    steps:",
+      ),
+    );
+    assert.match(run(1), /queue/);
+    track(version, workflow);
+    track(".github/workflows/ci.yaml", workflow);
+    assert.match(run(1), /ci\.yaml:.*unexpected key "queue"/);
+  },
+);
+
+await test(
   "baseline checks nested Cargo workspaces once and runs both Ruff checks",
   options,
   (t) => {
     const { cwd, track, run } = checkout(t);
     track("AGENTS.md", link);
     track("native/Cargo.toml", '[workspace]\nmembers = ["lib"]\nresolver = "2"\n');
-    track(
-      "native/lib/Cargo.toml",
-      '[package]\nname = "example"\nversion = "0.1.0"\nedition = "2021"\n',
-    );
+    const manifest = '[package]\nname = "example"\nversion = "0.1.0"\nedition = "2021"\n';
+    track("native/lib/Cargo.toml", manifest);
     track("native/lib/src/lib.rs", "pub fn example() { let unused = 1; }\n");
     execFileSync("cargo", ["generate-lockfile", "--offline"], { cwd: join(cwd, "native") });
     execFileSync("git", ["add", "native/Cargo.lock"], { cwd });
@@ -468,6 +541,9 @@ await test(
     track("native/lib/src/lib.rs", "pub fn example() {\n    let unused = 1;\n}\n");
     assert.match(run(1), /unused variable/);
     track("native/lib/src/lib.rs", "pub fn example() {}\n");
+    track("native/lib/Cargo.toml", `${manifest}[lints.cargo]\nnonexistent_lint = "deny"\n`);
+    assert.match(run(1), /warnings are denied by `build.warnings`/);
+    track("native/lib/Cargo.toml", manifest);
     track("tools/example.py", "import sys\n");
     assert.match(run(1), /F401/);
     track("tools/example.py", "value=1\n");

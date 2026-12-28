@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: Linux runner label or JSON array of labels
+        description: Linux runner label or JSON array of labels for public repositories
         type: string
         default: ''
       node-version:
@@ -17,7 +17,40 @@ permissions:
 
 jobs:
   baseline:
-    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on || github.event.repository.private && fromJSON('["self-hosted","Linux","home-linux-isolated"]') || 'ubuntu-latest' }}
+    name: >-
+      ${{ (toJSON(github.event.repository.private) == 'false' || (
+        toJSON(github.event.repository.private) == 'true' &&
+        vars.SELF_HOSTED_RUNNERS == 'true' &&
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        )
+      )) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}
+    if: >-
+      ${{ toJSON(github.event.repository.private) == 'false' || (
+        toJSON(github.event.repository.private) == 'true' &&
+        vars.SELF_HOSTED_RUNNERS == 'true' &&
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        )
+      ) }}
+    runs-on: >-
+      ${{ toJSON(github.event.repository.private) == 'false' && (
+        startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest'
+      ) || fromJSON('["self-hosted","Linux","home-linux-isolated"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,9 +156,6 @@ jobs:
           node-version: ${{ steps.node_version.outputs.version }}
           check-latest: true
           package-manager-cache: false
-      - name: Allow Oxlint's sparse virtual arenas in isolated VMs
-        if: runner.environment == 'self-hosted'
-        run: sudo sysctl -w vm.overcommit_memory=1
       - run: bash automation/scripts/install-baseline-tools.sh
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: hashFiles('source/**/pnpm-lock.yaml', '!source/**/node_modules/**') != ''

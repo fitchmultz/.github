@@ -711,6 +711,7 @@ await test("version automation stays held when a package's required release gate
   for (const name of [
     "pi-subagents",
     "pi-agent-browser-native",
+    "pi-apply-edits",
     "pi-oracle",
     "pi-cursor-sdk",
     "pi-zai-mcp",
