@@ -1,0 +1,5 @@
+# actionlint 1.7.12 lacks the reusable workflow contexts: https://github.com/rhysd/actionlint/issues/757
+paths:
+  .github/workflows/{baseline,npm-release,npm-release-*,pi-compatibility,resolve-hosts}.yml:
+    ignore:
+      - 'property "workflow_(sha|repository)" is not defined'

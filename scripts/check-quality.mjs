@@ -476,22 +476,14 @@ async function lintSources(sources, output) {
   const tasks = [
     async (/** @type {Reporter} */ report) =>
       (await check(report, "lint", oxlint, lintArgs)).passed,
-    (/** @type {Reporter} */ report) => directivesAbsent(sources, report),
-    ...(root === automation
-      ? []
-      : [(/** @type {Reporter} */ report) => baselinePolicy(sources, report)]),
+    (/** @type {Reporter} */ report) =>
+      root === automation ? directivesAbsent(sources, report) : baselinePolicy(sources, report),
   ];
-  const [lint, directives, baseline] = await concurrently(output, tasks);
+  const [lint, policy] = await concurrently(output, tasks);
   if (existsSync(join(root, "oxlint-suppressions.json"))) {
     throw new Error("Remove bulk Oxlint suppressions");
   }
-  return (
-    lintFiles.passed &&
-    unlinted.length === 0 &&
-    lint === true &&
-    directives === true &&
-    (root === automation || baseline === true)
-  );
+  return lintFiles.passed && unlinted.length === 0 && lint === true && policy === true;
 }
 
 /**

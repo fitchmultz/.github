@@ -136,6 +136,26 @@ await test(
 );
 
 await test(
+  "external callers can document a local lint exception without relaxing the baseline TS policy",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".oxlintrc.json", '{"rules":{"no-control-regex":"error"}}');
+    track("tsconfig.json", JSON.stringify({ compilerOptions }));
+    const source = "export const control = /[\\x00-\\x1f]/;\n";
+    track("index.ts", source);
+    assert.match(run(1), /no-control-regex/);
+    const exception =
+      "// oxlint-disable-next-line no-control-regex -- QX-001: Reject ASCII control characters.\n";
+    track("index.ts", exception + source);
+    run(0);
+    track("index.ts", `// @ts-nocheck\n${exception}${source}`);
+    assert.match(run(1), /ban-ts-comment/);
+  },
+);
+
+await test(
   "baseline policy preserves caller-disabled lint rules while banning ts comments",
   options,
   (t) => {
@@ -311,6 +331,19 @@ await test(
   },
 );
 
+await test("only admitted runs use the required baseline check name", options, async () => {
+  const { parse } = await import("yaml");
+  const workflow = readRecord(
+    parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
+  );
+  const job = readRecord(readRecord(workflow.jobs).baseline);
+  const admission = string(job.if).slice(3, -2).trim();
+  assert.equal(
+    job.name,
+    `\${{ (${admission}) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}`,
+  );
+});
+
 await test(
   "baseline Node resolver parses version files and BOM package manifests",
   options,
@@ -447,14 +480,43 @@ await test(
     track(".github/actions/nested/action.yaml", `${action}        echo $1\n`);
     assert.match(run(1), /SC2086/);
     track(".github/actions/nested/action.yaml", `${action}        echo "$1"\n`);
-    const workflow =
-      "on: push\nconcurrency:\n  group: build\n  queue: max\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n";
+    const workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n";
     track(".github/workflows/ci.yml", `${workflow}      - run: echo $1\n`);
     assert.match(run(1), /SC2086/);
     track(".github/workflows/ci.yml", `${workflow}      - run: echo "$1"\n`);
     run(0);
     assert.match(run(1, { SHELLCHECK: "/missing/shellcheck" }), /ENOENT/);
     assert.match(run(1, { ACTIONLINT: "/missing/actionlint" }), /ENOENT/);
+  },
+);
+
+await test(
+  "the actionlint queue exception covers only npm-version.yml with workflow-level queue: max",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    const version = ".github/workflows/npm-version.yml";
+    const workflow =
+      "on: push\nconcurrency:\n  group: npm-version\n  cancel-in-progress: false\n  queue: max\n" +
+      "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    track(version, workflow);
+    run(0);
+    track(version, workflow.replace("queue: max", "queue: typo"));
+    assert.match(run(1), /queue/);
+    track(version, workflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
+    assert.match(run(1), /queue/);
+    track(
+      version,
+      workflow.replace(
+        "    steps:",
+        "    concurrency:\n      group: job\n      queue: typo\n    steps:",
+      ),
+    );
+    assert.match(run(1), /queue/);
+    track(version, workflow);
+    track(".github/workflows/ci.yaml", workflow);
+    assert.match(run(1), /ci\.yaml:.*unexpected key "queue"/);
   },
 );
 

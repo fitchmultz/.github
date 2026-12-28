@@ -17,6 +17,21 @@ permissions:
 
 jobs:
   baseline:
+    name: >-
+      ${{ (toJSON(github.event.repository.private) == 'false' || (
+        toJSON(github.event.repository.private) == 'true' &&
+        vars.SELF_HOSTED_RUNNERS == 'true' &&
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        )
+      )) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}
     if: >-
       ${{ toJSON(github.event.repository.private) == 'false' || (
         toJSON(github.event.repository.private) == 'true' &&
