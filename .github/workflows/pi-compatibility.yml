@@ -162,12 +162,11 @@ jobs:
             /scripts/apt-install.sh
             /scripts/install-baseline-tools.sh
           sparse-checkout-cone-mode: false
-      - &linux-linters
-        name: Install verified ShellCheck, actionlint, and Ruff
-        if: runner.os == 'Linux' && !matrix.hasStatic
-        env:
+      - name: &linux-linters-name Install verified ShellCheck, actionlint, and Ruff
+        if: runner.os == 'Linux'
+        env: &linux-linters-env
           INSTALL_ROOT: &install-root ${{ steps.linux-installers.outcome == 'success' && 'workflow-source' || 'automation' }}
-        run: bash "$INSTALL_ROOT/scripts/install-baseline-tools.sh"
+        run: &linux-linters-run bash "$INSTALL_ROOT/scripts/install-baseline-tools.sh"
       - &macos-prerequisites
         name: Install native offline test prerequisites (macOS)
         if: runner.os == 'macOS'
@@ -401,7 +400,10 @@ jobs:
           path: ${{ runner.temp }}/fork-package
       - *linux-setup
       - *linux-installers
-      - *linux-linters
+      - name: *linux-linters-name
+        if: runner.os == 'Linux' && !matrix.hasStatic
+        env: *linux-linters-env
+        run: *linux-linters-run
       - *macos-prerequisites
       - name: Install native offline test prerequisites (Linux)
         if: runner.os == 'Linux'
