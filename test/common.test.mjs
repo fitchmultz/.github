@@ -177,12 +177,12 @@ await test("fleetLanes resolves Node 26 host defaults, explicit nodes, and macOS
     fleetLanes({
       repo: "complex",
       kind: "extension",
-      nodes: ["26"],
+      nodes: ["27"],
       extraPlatforms: ["macos-latest"],
     }),
     [
-      { os: "ubuntu-latest", node: "26", host: "official", label: "official" },
-      { os: "ubuntu-latest", node: "26", host: "fork", label: "fork" },
+      { os: "ubuntu-latest", node: "27", host: "official", label: "official" },
+      { os: "ubuntu-latest", node: "27", host: "fork", label: "fork" },
       { os: "macos-latest", node: "26", host: "official", label: "official" },
       { os: "macos-latest", node: "26", host: "fork", label: "fork" },
     ],

@@ -36,9 +36,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 /** @typedef {Omit<SpawnSyncOptions, "encoding"> & { quiet?: boolean }} RunOptions */
 
 export const codingAgent = "@earendil-works/pi-coding-agent";
-export const defaultOfficialNode = "26";
-export const defaultForkNode = "26";
-export const extraPlatformNode = "26";
+export const defaultNode = "26";
 /**
  * @param {string} os
  * @returns {"darwin" | "linux"}
@@ -56,31 +54,27 @@ export const runnerPlatform = (os) => {
 /**
  * @param {string} os
  * @param {string} node
- * @param {string} [forkNode]
  * @returns {FleetLane[]}
  */
-function hostLanes(os, node, forkNode = node) {
+function hostLanes(os, node) {
   return [
     { os, node, host: "official", label: "official" },
-    { os, node: forkNode, host: "fork", label: "fork" },
+    { os, node, host: "fork", label: "fork" },
   ];
 }
 
 /**
  * Resolves the required (os, node, host) matrix lanes for one repository entry.
- * Entries without an explicit `nodes` array use the default pair (official and fork on
- * Node 26); entries with `nodes` run the full host x node cross-product.
+ * Entries without an explicit `nodes` array use the default Node major; entries with `nodes`
+ * run the full host x node cross-product.
  * @param {FleetEntry} entry
  * @param {"both" | "official" | "fork"} [hostMode]
  * @returns {FleetLane[]}
  */
 export function fleetLanes(entry, hostMode = "both") {
   const primaryOs = entry.os ?? "ubuntu-latest";
-  const primary =
-    entry.nodes === undefined
-      ? hostLanes(primaryOs, defaultOfficialNode, defaultForkNode)
-      : entry.nodes.flatMap((node) => hostLanes(primaryOs, node));
-  const extra = (entry.extraPlatforms ?? []).flatMap((os) => hostLanes(os, extraPlatformNode));
+  const primary = (entry.nodes ?? [defaultNode]).flatMap((node) => hostLanes(primaryOs, node));
+  const extra = (entry.extraPlatforms ?? []).flatMap((os) => hostLanes(os, defaultNode));
   return [...primary, ...extra].filter((lane) => hostMode === "both" || lane.host === hostMode);
 }
 
