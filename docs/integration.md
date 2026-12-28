@@ -47,7 +47,7 @@ jobs:
 
 Public callers default to `ubuntu-latest` and can pass a Linux runner label or JSON array of labels in `runs-on`. Private callers use only `[self-hosted, Linux, home-linux-isolated]`, regardless of `runs-on`. They need `SELF_HOSTED_RUNNERS=true` and the same trusted actors and events as [Pi compatibility](../.github/workflows/pi-compatibility.yml): a push to `main`, manual dispatch, or same-repository pull request.
 
-Require the `baseline` check. Missing visibility or failed admission skips the job under `baseline - CI not run (no admitted free runner)`, so the [skipped job](https://docs.github.com/en/pull-requests/reference/status-checks) cannot satisfy that requirement or consume hosted minutes.
+Require the `baseline / baseline` check (or `<caller-job> / baseline` if your caller job uses another name). Missing visibility or failed admission skips the job under `baseline - CI not run (no admitted free runner)`, so the [skipped job](https://docs.github.com/en/pull-requests/reference/status-checks) cannot satisfy that requirement or consume hosted minutes.
 
 Tool downloads match the runner's `x86_64` or `aarch64` architecture. The workflow uses the `node-version` input when set, then `.nvmrc`, `.node-version` or the caller `package.json` Node declaration, and defaults to Node 26. Caller dependency installation uses that resolved version, while the baseline checker and pinned quality tools run on Node 26 so callers on Node 22, 24 or 26 work.
 
