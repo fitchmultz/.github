@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempDisposableSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   statSync,
   symlinkSync,
@@ -13,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync } from "oxc-parser";
 import {
   concurrently,
   consoleReporter,
@@ -22,6 +24,7 @@ import {
   string,
   worktreePaths,
 } from "./common.mjs";
+import { tsCommentViolation } from "./oxlint-ts-comments.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
 
@@ -137,27 +140,40 @@ async function directivesAbsent(files, output) {
 }
 
 /**
- * Runs the baseline suppression policy with the automation copy of the rule plugin,
- * independently from the caller's own Oxlint configuration.
+ * Check parsed comments directly: Oxlint's native directives can suppress even a
+ * rule run with a separate configuration and ESLint directives disabled.
  * @param {readonly string[]} files
  * @param {Reporter} output
- * @returns {Promise<boolean>}
  */
-async function baselinePolicy(files, output) {
-  using directory = mkdtempDisposableSync(join(tmpdir(), "baseline-policy-"));
-  const config = join(directory.path, "oxlint.json");
-  writeFileSync(
-    config,
-    JSON.stringify({
-      categories: Object.fromEntries(categories.map((category) => [category, "off"])),
-      jsPlugins: [join(automation, "scripts", "oxlint-ts-comments.mjs")],
-      options: { respectEslintDisableDirectives: false },
-      rules: { "repo-policy/ban-ts-comment": "error" },
-    }),
-  );
-  return (
-    await check(output, "baseline lint", oxlint, ["-c", config, ...lintSelection, "--", ...files])
-  ).passed;
+function baselinePolicy(files, output) {
+  let passed = true;
+  for (const file of files) {
+    const source = readFileSync(join(root, file), "utf8");
+    if (!/@ts-/i.test(source)) {
+      continue;
+    }
+    // Oxlint accepts JSX in JavaScript files, including CommonJS.
+    const { comments, errors } = parseSync(
+      file,
+      source,
+      file.endsWith("js")
+        ? { lang: "jsx", sourceType: file.endsWith(".cjs") ? "commonjs" : "unambiguous" }
+        : undefined,
+    );
+    for (const error of errors) {
+      output.errorLine(error.codeframe ?? `${file}: ${error.message}`);
+      passed = false;
+    }
+    for (const comment of comments) {
+      const message = tsCommentViolation(file, comment.value);
+      if (message !== undefined) {
+        const line = source.slice(0, comment.start).split(/\r\n|[\r\n\u2028\u2029]/).length;
+        output.errorLine(`${file}:${line}: repo-policy/ban-ts-comment: ${message}`);
+        passed = false;
+      }
+    }
+  }
+  return passed;
 }
 
 /**
@@ -476,7 +492,7 @@ async function lintSources(sources, output) {
   const tasks = [
     async (/** @type {Reporter} */ report) =>
       (await check(report, "lint", oxlint, lintArgs)).passed,
-    (/** @type {Reporter} */ report) =>
+    async (/** @type {Reporter} */ report) =>
       root === automation ? directivesAbsent(sources, report) : baselinePolicy(sources, report),
   ];
   const [lint, policy] = await concurrently(output, tasks);

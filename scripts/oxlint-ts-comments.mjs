@@ -13,6 +13,14 @@ function forbidden(line, negativeTest) {
   return !negativeTest || kind !== "expect-error" || !/^.{10}/u.test(description.trim());
 }
 
+/** @param {string} filename @param {string} value */
+export function tsCommentViolation(filename, value) {
+  const negativeTest = typeTest.test(filename);
+  return value.split(/[\r\n\u2028\u2029]/).some((line) => forbidden(line, negativeTest))
+    ? "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed."
+    : undefined;
+}
+
 export default definePlugin({
   meta: { name: "repo-policy" },
   rules: {
@@ -24,20 +32,12 @@ export default definePlugin({
         },
       },
       create(context) {
-        const negativeTest = typeTest.test(context.filename);
         return {
           Program() {
             for (const comment of context.sourceCode.getAllComments()) {
-              if (
-                comment.value
-                  .split(/[\r\n\u2028\u2029]/)
-                  .some((line) => forbidden(line, negativeTest))
-              ) {
-                context.report({
-                  node: comment,
-                  message:
-                    "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
-                });
+              const message = tsCommentViolation(context.filename, comment.value);
+              if (message !== undefined) {
+                context.report({ node: comment, message });
               }
             }
           },

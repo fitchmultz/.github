@@ -124,12 +124,17 @@ await test(
       }),
     );
     track("index.ts", "export const value: number = 1;\n");
-    track("module.mjs", "export const value = 1;\n");
+    track("module.mjs", 'export const example = "// @ts-nocheck";\n');
     track("index.test-d.ts", '// @ts-expect-error Requires a number\nMath.abs("bad");\n');
     run(0);
     track("module.mjs", "// @ts-nocheck\nexport const value = 1;\n");
     assert.match(run(1), /ban-ts-comment/);
     track("module.mjs", "export const value = 1;\n");
+    track(
+      "index.ts",
+      '// oxlint-disable-next-line repo-policy/ban-ts-comment\n// @ts-nocheck\nexport const value: number = "bad";\n',
+    );
+    assert.match(run(1), /index\.ts:2: repo-policy\/ban-ts-comment/);
     track("index.ts", "// @TS-IGNORE\nexport const value: number = 1;\n");
     assert.match(run(1), /ban-ts-comment/);
   },
