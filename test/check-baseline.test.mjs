@@ -336,18 +336,40 @@ await test(
   },
 );
 
-await test("only admitted runs use the required baseline check name", options, async () => {
-  const { parse } = await import("yaml");
-  const workflow = readRecord(
-    parse(readFileSync(new URL("../.github/workflows/baseline.yml", import.meta.url), "utf8")),
-  );
-  const job = readRecord(readRecord(workflow.jobs).baseline);
-  const admission = string(job.if).slice(3, -2).trim();
-  assert.equal(
-    job.name,
-    `\${{ (${admission}) && 'baseline' || 'baseline - CI not run (no admitted free runner)' }}`,
-  );
-});
+await test(
+  "every home runner job and required check name uses the same admission",
+  options,
+  async () => {
+    const { parse } = await import("yaml");
+    /** @param {string} name */
+    function jobs(name) {
+      const file = new URL(`../.github/workflows/${name}.yml`, import.meta.url);
+      return readRecord(readRecord(parse(readFileSync(file, "utf8"))).jobs);
+    }
+    /** @param {unknown} expression */
+    const normalize = (expression) => string(expression).replaceAll(/\s+/g, " ");
+    const baseline = readRecord(jobs("baseline").baseline);
+    const admission = normalize(baseline.if).slice(3, -2).trim();
+    assert.ok(
+      admission.startsWith(
+        "toJSON(github.event.repository.private) == 'false' || ( github.event.repository.private == true &&",
+      ),
+    );
+    const compatibility = jobs("pi-compatibility");
+    for (const [id, job] of Object.entries(compatibility)) {
+      assert.ok(normalize(readRecord(job).if).includes(admission), id);
+    }
+    for (const [name, job] of Object.entries({
+      baseline,
+      compatibility: readRecord(compatibility.compatibility),
+    })) {
+      assert.equal(
+        normalize(job.name),
+        `\${{ (${admission}) && '${name}' || '${name} - CI not run (no admitted free runner)' }}`,
+      );
+    }
+  },
+);
 
 await test(
   "baseline Node resolver parses version files and BOM package manifests",
@@ -492,6 +514,96 @@ await test(
     run(0);
     assert.match(run(1, { SHELLCHECK: "/missing/shellcheck" }), /ENOENT/);
     assert.match(run(1, { ACTIONLINT: "/missing/actionlint" }), /ENOENT/);
+  },
+);
+
+await test(
+  "arch-neutral home Linux jobs select downloads and Docker platforms per step",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
+    const file = ".github/workflows/tools.yml";
+    const labels = ["self-hosted", "Linux", "home-linux-isolated"];
+    const mixed = `\${{ github.event.repository.private && fromJSON('["self-hosted","macOS","ARM64"]') || fromJSON('${JSON.stringify(labels)}') }}`;
+    /** @param {string | string[]} runner @param {object[]} steps */
+    function workflow(runner, steps) {
+      track(file, JSON.stringify({ on: "push", jobs: { tools: { "runs-on": runner, steps } } }));
+    }
+    const curl = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
+    const wget = "wget https://example.org/x86_64/tool";
+    const docker = "docker run --platform linux/amd64 image";
+    const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
+    const switched = `case "$(uname -m)" in\n  x86_64) ${curl} ;;\n  aarch64) ${arm} ;;\nesac`;
+    const x86Url = "https://example.org/tool-linux-amd64.tar.gz";
+    const otherUrl = "https://example.org/tool";
+    for (const command of [
+      curl,
+      wget,
+      "curl https://example.org/${{ env.VERSION }}/tool_linux_amd64.zip",
+      `echo "$(uname -m)"\n${curl}`,
+      `${switched}\n${curl}`,
+      `case "$(uname -m)" in x86_64) ${curl} ;; esac`,
+      `case "$(uname -m)" in arm64) ${arm} ;; *) ${curl} ;; esac`,
+      `if [ "$(uname -m)" = arm64 ]; then ${arm}; else ${curl}; fi`,
+      `if ${curl}; then echo downloaded; fi`,
+      `if [ "$(uname -m)" = x86_64 ]; then echo x86; elif ${wget}; then echo downloaded; fi`,
+      `case "$(uname -m)" in a*) ${curl} ;; aarch64) echo ARM ;; esac`,
+      `case "$(dpkg --print-architecture)" in a?m64) ${wget} ;; arm64) echo ARM ;; esac`,
+      `url=https://example.org/tool-linux-amd64.tar.gz\ncurl -fsSL "$url"`,
+      `url=${x86Url}\nif [ -f override ]; then url=${otherUrl}; fi\ncurl "$url"`,
+      `if [ -f override ]; then url=${x86Url}; else url=${otherUrl}; fi\nwget "$url"`,
+      'url=https://example.org/tool-amd64; if [ -f override ]; then curl "$url"; elif url=https://example.org/tool-arm64; then echo fallback; fi',
+      `curl -O ${x86Url}`,
+      `curl -fsSLo tool --url=${x86Url}`,
+      `wget -O tool ${x86Url}`,
+      docker,
+      `sudo ${docker}`,
+      "docker build --platform=linux/amd64 .",
+    ]) {
+      workflow(labels, [{ run: switched }, { run: command }]);
+      assert.match(run(1), /tools\.yml: tools step 2:.*home-linux-isolated/);
+    }
+    workflow(labels, [{ env: { ARCH: "${{ runner.arch }}" }, run: curl }]);
+    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
+    workflow(labels, [{ env: { URL: "https://example.org/tool-amd64" }, run: 'wget "$URL"' }]);
+    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
+    workflow(mixed, [{ run: curl }]);
+    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
+    workflow(labels, [
+      { run: switched },
+      { run: `if [ "$(dpkg --print-architecture)" = amd64 ]; then ${wget}; else ${arm}; fi` },
+      { run: `arch=$(uname -m)\ncase "$arch" in x86_64) ${curl} ;; aarch64) ${arm} ;; esac` },
+      { run: `case "$(uname -m)" in aarch64) ${arm} ;; a*) ${curl} ;; esac` },
+      { run: `if [ "$(uname -m)" = aarch64 ]; then ${arm}; elif ${curl}; then echo x86; fi` },
+      {
+        run: `if [ -f override ]; then echo override; elif [ "$(uname -m)" = x86_64 ]; then ${curl}; else ${arm}; fi`,
+      },
+      { run: `curl https://example.org/tool; echo "https://example.org/tool-amd64"` },
+      { run: `url=https://example.org/tool-amd64\necho "$url"\n${arm}` },
+      { run: `url=${x86Url}\nurl=${otherUrl}\ncurl "$url"` },
+      {
+        run: `url=${x86Url}\nif [ "$(uname -m)" = aarch64 ]; then url=${otherUrl}; else echo x86; fi\ncurl "$url"`,
+      },
+      { run: `curl -H ${x86Url} -e ${x86Url} -A ${x86Url} -d ${x86Url} -o ${x86Url} ${otherUrl}` },
+      {
+        run: `curl --header ${x86Url} --referer ${x86Url} --user-agent ${x86Url} --data-raw ${x86Url} --output ${x86Url} ${otherUrl}`,
+      },
+      { run: `wget -O ${x86Url} --referer ${x86Url} --header ${x86Url} -U ${x86Url} ${otherUrl}` },
+      { run: `echo "${docker}"` },
+      { run: 'curl "https://example.org/tool-$(uname -m)"' },
+      { run: "curl https://example.org/tool-${{ runner.arch == 'X64' && 'amd64' || 'arm64' }}" },
+      { if: "runner.arch == 'X64'", run: docker },
+      { run: `# ${curl}\necho amd64` },
+      { run: "docker buildx build --platform linux/amd64,linux/arm64 ." },
+      { run: "curl https://example.org/tool && echo amd64" },
+    ]);
+    run(0);
+    for (const runner of [[...labels, "X64"], [...labels, "ARM64"], "ubuntu-latest"]) {
+      workflow(runner, [{ run: curl }, { run: docker }]);
+      run(0);
+    }
   },
 );
 
