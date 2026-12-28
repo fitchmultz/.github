@@ -534,22 +534,38 @@ await test(
     const curl = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
     const wget = "wget https://example.org/x86_64/tool";
     const docker = "docker run --platform linux/amd64 image";
-    const switched = `case "$(uname -m)" in\n  x86_64) ${curl} ;;\nesac`;
+    const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
+    const switched = `case "$(uname -m)" in\n  x86_64) ${curl} ;;\n  aarch64) ${arm} ;;\nesac`;
     for (const command of [
       curl,
       wget,
       "curl https://example.org/${{ env.VERSION }}/tool_linux_amd64.zip",
+      `echo "$(uname -m)"\n${curl}`,
+      `${switched}\n${curl}`,
+      `case "$(uname -m)" in x86_64) ${curl} ;; esac`,
+      `url=https://example.org/tool-linux-amd64.tar.gz\ncurl -fsSL "$url"`,
       docker,
+      `sudo ${docker}`,
       "docker build --platform=linux/amd64 .",
     ]) {
       workflow(labels, [{ run: switched }, { run: command }]);
       assert.match(run(1), /tools\.yml: tools step 2:.*home-linux-isolated/);
     }
+    workflow(labels, [{ env: { ARCH: "${{ runner.arch }}" }, run: curl }]);
+    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
+    workflow(labels, [{ env: { URL: "https://example.org/tool-amd64" }, run: 'wget "$URL"' }]);
+    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
     workflow(mixed, [{ run: curl }]);
     assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
     workflow(labels, [
       { run: switched },
-      { run: `if [ "$(dpkg --print-architecture)" = amd64 ]; then ${wget}; fi` },
+      { run: `if [ "$(dpkg --print-architecture)" = amd64 ]; then ${wget}; else ${arm}; fi` },
+      { run: `arch=$(uname -m)\ncase "$arch" in x86_64) ${curl} ;; arm64) ${arm} ;; esac` },
+      { run: `curl https://example.org/tool; echo "https://example.org/tool-amd64"` },
+      { run: `url=https://example.org/tool-amd64\necho "$url"\n${arm}` },
+      { run: `echo "${docker}"` },
+      { run: 'curl "https://example.org/tool-$(uname -m)"' },
+      { run: "curl https://example.org/tool-${{ runner.arch == 'X64' && 'amd64' || 'arm64' }}" },
       { if: "runner.arch == 'X64'", run: docker },
       { run: `# ${curl}\necho amd64` },
       { run: "docker buildx build --platform linux/amd64,linux/arm64 ." },

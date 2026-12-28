@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { closeSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { basename, dirname, extname } from "node:path";
+import { forEachChild, parse as parseShell } from "unbash";
 import { parse } from "yaml";
 import { checkQuality, inventory } from "./check-quality.mjs";
 import {
@@ -108,6 +109,103 @@ function neutralHomeRunner(runsOn) {
   );
 }
 
+/** @param {string} text */
+function shellSource(text) {
+  return text
+    .replaceAll(/\$\{\{\s*runner\.arch\s*\}\}/gi, "$RUNNER_ARCH")
+    .replaceAll(/\$\{\{\s*env\.(\w+)\s*\}\}/gi, "$$$1")
+    .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
+}
+
+/** @param {string} script @param {Map<string, unknown>} values @param {string} location */
+function checkHomeCommands(script, values, location) {
+  const source = shellSource(script);
+  /** @param {string} text */
+  const expand = (text) =>
+    text.replaceAll(/\$\{?(\w+)\}?/g, (match, name) => {
+      const value = values.get(string(name));
+      return typeof value === "string" ? shellSource(value) : match;
+    });
+  const probe =
+    /^(?:\$\(\s*(?:uname\s+-m|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
+  const x64 = /^(?:amd64|x86_64|x64)$/i;
+  const arm = /^(?:arm64|aarch64)$/i;
+  /** @param {import("unbash").If} node */
+  function architectureTest(node) {
+    if (node.else === undefined && node.elif.length === 0) {
+      return "";
+    }
+    const condition = expand(source.slice(node.clause.pos, node.clause.end));
+    const test = /^(?:\[{1,2}|test)\s+["']?(.+?)["']?\s+==?\s+["']?(\w+)["']?(?:\s+\]{1,2})?$/.exec(
+      condition.trim(),
+    );
+    return test?.[1] !== undefined && probe.test(test[1]) ? (test[2] ?? "") : "";
+  }
+  /** @param {import("unbash").Command} node */
+  function checkCommand(node) {
+    let command = basename(node.name?.value ?? "");
+    const args = node.args.map((arg) => (arg.type === "Word" ? expand(arg.value) : arg.text));
+    if (command === "sudo" || command === "command") {
+      command = basename(args.shift() ?? "");
+    }
+    const download =
+      (command === "curl" || command === "wget") &&
+      args.some((arg) =>
+        /^(?:--url=)?https?:\/\/[^/\s"']+\/[^\s"'?#]*(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])/i.test(
+          arg,
+        ),
+      );
+    const docker =
+      command === "docker" &&
+      args.some(
+        (arg, index) =>
+          arg === "--platform=linux/amd64" ||
+          (arg === "--platform" && args[index + 1] === "linux/amd64"),
+      );
+    if (download || docker) {
+      throw new Error(
+        `${location}: home-linux-isolated can run on ARM64. Select the ${download ? "download" : "Docker platform"} by architecture or pin X64 in runs-on.`,
+      );
+    }
+  }
+  /** @param {import("unbash").SyntaxNode} node */
+  function visit(node) {
+    // Only the commands in the architecture switch are guarded, never later commands.
+    if (node.type === "Case" && probe.test(expand(node.word.value))) {
+      if (node.items.some((item) => item.pattern.some((word) => arm.test(word.value)))) {
+        for (const item of node.items) {
+          if (!item.pattern.every((word) => x64.test(word.value))) {
+            visit(item.body);
+          }
+        }
+        return;
+      }
+    }
+    if (node.type === "If") {
+      const target = architectureTest(node);
+      if (x64.test(target)) {
+        if (node.else !== undefined) {
+          visit(node.else);
+        }
+        node.elif.forEach(visit);
+        return;
+      }
+      if (arm.test(target)) {
+        visit(node.then);
+        return;
+      }
+    }
+    if (node.type === "Assignment" && node.value.type === "Word") {
+      values.set(node.name, expand(node.value.value));
+    }
+    if (node.type === "Command") {
+      checkCommand(node);
+    }
+    forEachChild(node, visit);
+  }
+  visit(parseShell(source));
+}
+
 /** @param {string} file */
 function checkRunnerArchitecture(file) {
   const workflow = readRecord(parse(readFileSync(file, "utf8")));
@@ -119,24 +217,16 @@ function checkRunnerArchitecture(file) {
       if (typeof step.run !== "string") {
         continue;
       }
-      const script = step.run.replaceAll(/(?:^|[ \t])#.*$/gm, "").replaceAll(/\\\r?\n/g, " ");
-      const inputs = JSON.stringify([step.if, step.env]);
-      if (/\b(?:uname\s+-m|dpkg\s+--print-architecture|runner\.arch)\b/i.test(script + inputs)) {
+      if (
+        typeof step.if === "string" &&
+        /^\s*(?:\$\{\{\s*)?runner\.arch\s*==\s*'X64'\s*(?:\}\})?\s*$/i.test(step.if)
+      ) {
         continue;
       }
-      // Expressions like ${{ env.VERSION }} can appear inside a download URL.
-      const command = script.replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
-      const download =
-        /\b(?:curl|wget)\s/.test(command) &&
-        /https?:\/\/[^/\s"']+\/[^\s"'?#]*(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])/i.test(
-          command + inputs,
-        );
-      const docker = /\bdocker\b.*\s--platform(?:=|\s+)["']?linux\/amd64(?=["'\s]|$)/.test(command);
-      if (download || docker) {
-        throw new Error(
-          `${file}: ${id} step ${index + 1}: home-linux-isolated can run on ARM64. Select the ${download ? "download" : "Docker platform"} by architecture or pin X64 in runs-on.`,
-        );
-      }
+      const env = new Map(
+        [workflow.env, job.env, step.env].filter(isRecord).flatMap((vars) => Object.entries(vars)),
+      );
+      checkHomeCommands(step.run, env, `${file}: ${id} step ${index + 1}`);
     }
   }
 }
