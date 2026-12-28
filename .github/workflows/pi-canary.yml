@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pi-release-canary
+  group: pi-release-canary-${{ inputs.repository || 'all' }}
   cancel-in-progress: false
 
 jobs:
