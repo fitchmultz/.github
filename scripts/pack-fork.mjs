@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   codingAgent,
@@ -67,6 +75,163 @@ const packages = records(artifactSet.packages).map((pkg) => ({
   tarballPath: string(pkg.tarballPath),
   integrity: string(pkg.integrity),
 }));
+const stringEscapes = new Map([
+  ["0", "\0"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["v", "\v"],
+  ["\n", ""],
+  ["\r", ""],
+  ["\r\n", ""],
+  ["\u2028", ""],
+  ["\u2029", ""],
+]);
+
+/** @param {string} literal */
+function decodeSpecifier(literal) {
+  return literal
+    .slice(1, -1)
+    .replace(/\\(?:u\{[\da-fA-F]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|\r\n|.)/gs, (match) => {
+      const escape = match.slice(1);
+      if (escape.startsWith("u{")) {
+        return String.fromCodePoint(Number.parseInt(escape.slice(2, -1), 16));
+      }
+      if (escape.length > 1 && (escape.startsWith("u") || escape.startsWith("x"))) {
+        return String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
+      }
+      return stringEscapes.get(escape) ?? escape;
+    });
+}
+
+/** @param {string} text */
+function* declarationTokens(text) {
+  const tokenPattern =
+    /^#![^\r\n\u2028\u2029]*|\s+|\/\*.*?\*\/|\/\/[^\r\n\u2028\u2029]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:[$\u200C\u200D\p{ID_Continue}]|\\u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\}))+|./suy;
+  const templatePart = /(?:\\.|[^`$\\]|\$(?!\{))*(`|\$\{)/sy;
+  /** @type {number[]} */
+  const interpolationDepths = [];
+  let offset = 0;
+  while (offset < text.length) {
+    tokenPattern.lastIndex = offset;
+    const match = tokenPattern.exec(text);
+    assert.ok(match !== null);
+    const token = match[0];
+    offset = tokenPattern.lastIndex;
+    if (token.trim() !== "") {
+      yield token;
+    }
+
+    // Ignore raw template text but resume tokenization inside ${...} types.
+    const depth = interpolationDepths.at(-1);
+    if (token === "`" || (token === "}" && depth === 0)) {
+      if (token === "}") {
+        interpolationDepths.pop();
+      }
+      templatePart.lastIndex = offset;
+      const part = templatePart.exec(text);
+      assert.ok(part !== null, "Unterminated declaration template literal");
+      offset = templatePart.lastIndex;
+      if (part[1] === "${") {
+        interpolationDepths.push(0);
+      }
+    } else if (depth !== undefined && (token === "{" || token === "}")) {
+      interpolationDepths[interpolationDepths.length - 1] = depth + (token === "{" ? 1 : -1);
+    }
+  }
+}
+
+/** @param {string} comment */
+function referencePath(comment) {
+  const attributes = /^\/\/\/\s*<reference\s+(.*?)\/>\s*$/.exec(comment)?.[1];
+  if (attributes !== undefined) {
+    for (const [, name, doubleQuoted, singleQuoted] of attributes.matchAll(
+      /(?:^|\s)([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g,
+    )) {
+      if (name === "path") {
+        return doubleQuoted ?? singleQuoted ?? null;
+      }
+    }
+  }
+  return null;
+}
+
+/** @param {readonly string[]} recent */
+function expectsModuleSpecifier(recent) {
+  switch (recent.at(-1) ?? "") {
+    case "from":
+    case "module":
+    case "import":
+      return true;
+    case "(":
+      return (
+        recent.at(-2) === "import" ||
+        (recent.at(-2) === "require" &&
+          recent.at(-3) === "=" &&
+          (recent.at(-5) === "import" || (recent.at(-5) === "type" && recent.at(-6) === "import")))
+      );
+    default:
+      return false;
+  }
+}
+
+/** @param {string} text @returns {Generator<{ specifier: string, reference: boolean }>} */
+function* declarationSpecifiers(text) {
+  /** @type {string[]} */
+  const recent = [];
+  for (const token of declarationTokens(text)) {
+    if (token.startsWith("//") || token.startsWith("/*") || token.startsWith("#!")) {
+      // Triple-slash references are only directives before the first code token.
+      const specifier = recent.length === 0 ? referencePath(token) : null;
+      if (specifier !== null) {
+        yield { specifier, reference: true };
+      }
+      continue;
+    }
+    if (/^["']/.test(token) && expectsModuleSpecifier(recent)) {
+      yield { specifier: decodeSpecifier(token), reference: false };
+    }
+    recent.push(token);
+    if (recent.length > 6) {
+      recent.shift();
+    }
+  }
+}
+
+/** @param {string} name @param {string} tarballPath */
+function checkDeclarations(name, tarballPath) {
+  using extracted = mkdtempDisposableSync(join(tmpdir(), "pi-fork-declarations-"));
+  run("tar", ["-xf", tarballPath, "-C", extracted.path], { quiet: true });
+  const packageRoot = join(extracted.path, "package");
+  for (const entry of readdirSync(packageRoot, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.d\.[cm]?ts$/.test(entry.name)) {
+      continue;
+    }
+    const file = join(entry.parentPath, entry.name);
+    const packageFile = posix.relative(packageRoot, file);
+    for (const { specifier, reference } of declarationSpecifiers(readFileSync(file, "utf8"))) {
+      const path = specifier.replaceAll("\\", "/");
+      if (reference ? posix.isAbsolute(path) : !/^\.\.?(?:\/|$)/.test(path)) {
+        continue;
+      }
+      const target = posix.join(posix.dirname(packageFile), path);
+      assert.ok(
+        target !== ".." && !target.startsWith("../"),
+        `Declaration specifier escapes package in ${name}/${packageFile}: ${specifier}. Rebuild the fork outside .git* directories.`,
+      );
+    }
+  }
+}
+try {
+  for (const { name, tarballPath } of packages) {
+    checkDeclarations(name, tarballPath);
+  }
+} catch (error) {
+  rmSync(output, { recursive: true, force: true });
+  throw error;
+}
 mkdirSync(join(output, "install-lock"));
 for (const file of ["package.json", "package-lock.json"]) {
   copyFileSync(join(source, installSource, file), join(output, "install-lock", file));

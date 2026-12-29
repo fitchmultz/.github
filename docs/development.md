@@ -25,7 +25,7 @@ node scripts/qualify.mjs --repo pi-fitch-kit --source /path/to/checkout \
   --host fork --target /tmp/fork-package --output /tmp/pi-fork-qualification
 ```
 
-Fork packing requires an already-built offline fork checkout and a new output directory (retaining `tarballs/`, `install-lock/`, `receipt.json`, and SHA-256/SHA-512 integrities). Disposable development consumers link to prepared Pi hosts via `--install-links=false`; local qualification copies dirty checkouts into a temp tree and records dirty provenance.
+Fork packing requires an already-built offline fork checkout and a new output directory (retaining `tarballs/`, `install-lock/`, `receipt.json`, and SHA-256/SHA-512 integrities). Build the fork outside `.git*` directories: TypeScript 7.1.2 can emit relative imports into sibling workspace `dist/` directories. The packer rejects declaration specifiers that escape their package. Disposable development consumers link to prepared Pi hosts via `--install-links=false`; local qualification copies dirty checkouts into a temp tree and records dirty provenance.
 
 Use ShellCheck 0.12.0 and actionlint 1.7.12. The baseline installation test also needs pnpm on `PATH`. The baseline command checks inline shell in composite actions. Run it from a caller's checkout using the absolute path to this repository's `scripts/check-baseline.mjs` after installing both projects' dependencies. Linux CI verifies tool archives in `scripts/install-baseline-tools.sh` and gives actionlint the exact ShellCheck path. The [reusable workflow](integration.md#engineering-baseline) checks out its own tools at the commit resolved for the run via `job.workflow_sha`.
 
