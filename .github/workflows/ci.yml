@@ -73,14 +73,14 @@ jobs:
       - if: needs.hosts.result == 'success' && needs.hosts.outputs.official-installer-sha256 != ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/official-installer.json
+          path: .pi-official-installer-cache/official-installer.json
           key: official-installer-v1-${{ needs.hosts.outputs.official-version }}-${{ needs.hosts.outputs.official-installer-sha256 }}
       - name: Install this run's latest official host in an empty profile
         if: needs.hosts.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           OFFICIAL_VERSION: ${{ needs.hosts.outputs.official-version }}
-          PI_OFFICIAL_INSTALLER_CACHE: ${{ runner.temp }}/official-installer.json
+          PI_OFFICIAL_INSTALLER_CACHE: ${{ github.workspace }}/.pi-official-installer-cache/official-installer.json
           PI_OFFICIAL_INSTALLER_SHA256: ${{ needs.hosts.outputs.official-installer-sha256 }}
         run: |
           node --input-type=module <<'JS'
