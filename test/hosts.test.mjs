@@ -84,6 +84,78 @@ await test("host resolution recovers from a sustained 503 burst with exponential
   assert.deepEqual(delays, [500, 1000, 2000, 4000]);
 });
 
+await test("host resolution recovers from Retry-After 10s 503 and per-attempt TimeoutError on the installer source lock", async (t) => {
+  const version = "9.8.7";
+  const official = officialHost(version);
+  const main = "https://api.github.com/repos/fitchmultz/pi/commits/main";
+  const forkRef = "b".repeat(40);
+  let sourceAttempts = 0;
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
+    if (url === sourceLock) {
+      sourceAttempts++;
+      if (sourceAttempts === 1) {
+        return new Response(null, { status: 503, headers: { "Retry-After": "10" } });
+      }
+      if (sourceAttempts === 2) {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
+    }
+    return url === main ? Response.json({ sha: forkRef }) : official(url);
+  });
+  assert.deepEqual(await resolveHostTargets(), { officialVersion: version, forkRef });
+  assert.equal(sourceAttempts, 3);
+  assert.deepEqual(delays, [10_000, 1000]);
+});
+
+await test("verified official installer cache eliminates redundant fetches and fails closed on digest mismatch", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-official-cache-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const version = "9.8.7";
+  const official = officialHost(version);
+  const cachePath = join(root, "official-installer.json");
+  let fetchCount = 0;
+  t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
+    fetchCount++;
+    return official(url);
+  });
+  const first = await resolveHostTargets({
+    host: "official",
+    officialVersion: version,
+    officialInstallerCache: cachePath,
+  });
+  assert.equal(first.officialVersion, version);
+  assert.match(first.officialInstallerSha256 ?? "", /^[a-f0-9]{64}$/);
+  assert.ok(fetchCount > 0);
+
+  fetchCount = 0;
+  const cached = await resolveHostTargets({
+    host: "official",
+    officialVersion: version,
+    officialInstallerCache: cachePath,
+    officialInstallerSha256: first.officialInstallerSha256,
+  });
+  assert.equal(cached.officialVersion, version);
+  assert.equal(cached.officialInstallerSha256, first.officialInstallerSha256);
+  assert.equal(fetchCount, 0, "Cached official installer should not re-fetch");
+
+  writeFileSync(cachePath, '{"tampered":true}\n');
+  await assert.rejects(
+    resolveHostTargets({
+      host: "official",
+      officialVersion: version,
+      officialInstallerCache: cachePath,
+      officialInstallerSha256: first.officialInstallerSha256,
+    }),
+    /Cached official installer digest mismatch/,
+  );
+  assert.equal(fetchCount, 0);
+});
+
 await test("installer source lock reports the final HTTP error after bounded retries", async (t) => {
   const official = officialHost();
   for (const status of [503, 404]) {

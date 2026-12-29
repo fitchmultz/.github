@@ -208,9 +208,13 @@ await test("the signed version commit synchronizes the declared Roam plugin with
   });
   mkdirSync(join(f.writer, "roam"));
   const plugin = "roam/plugin.json";
+  const pluginPackage = "roam/package.json";
   const original =
     '{\n\t"nested": { "version": "4.0.0" },\n\t"id": 9007199254740992,\n\t"version" : "4.0.0"\n}\n';
+  const originalPackage =
+    '{\n\t"name": "pi-oracle-roam",\n\t"version": "1.0.0",\n\t"private": true\n}\n';
   writeFileSync(join(f.writer, plugin), original);
+  writeFileSync(join(f.writer, pluginPackage), originalPackage);
   chmodSync(join(f.writer, plugin), 0o755);
   const parent = f.advance("Add a Roam plugin");
   success(f.reconcile());
@@ -219,14 +223,18 @@ await test("the signed version commit synchronizes the declared Roam plugin with
   assert.equal(versionOnly(f.source, parent, bump), true);
   assert.equal(
     git(f.source, "diff", "--name-only", parent, bump),
-    "CHANGELOG.md\npackage-lock.json\npackage.json\nroam/plugin.json",
+    "CHANGELOG.md\npackage-lock.json\npackage.json\nroam/package.json\nroam/plugin.json",
   );
-  for (const file of ["package.json", "package-lock.json", plugin]) {
+  for (const file of ["package.json", "package-lock.json", plugin, pluginPackage]) {
     assert.equal(readRecord(JSON.parse(git(f.source, "show", `${bump}:${file}`))).version, "4.0.1");
   }
   assert.equal(
     readFileSync(join(f.source, plugin), "utf8"),
     original.replace(': "4.0.0"\n', ': "4.0.1"\n'),
+  );
+  assert.equal(
+    readFileSync(join(f.source, pluginPackage), "utf8"),
+    originalPackage.replace('"1.0.0"', '"4.0.1"'),
   );
   assert.match(rawChangelog(f), /## 4\.0\.1 /);
   const bumped = readFileSync(join(f.source, plugin), "utf8");
@@ -264,12 +272,22 @@ await test("fixing a malformed plugin is a release change, but a malformed targe
 await test("only declared, versioned plugin files inside the checkout are updated", (t) => {
   const f = fixture(t);
   const path = join(f.writer, "package.json");
-  const plugins = ["roam", "./plugins/*", "./literal/widget[1]", "../outside", "linked", "alias"];
+  const plugins = [
+    ".",
+    "roam",
+    "./plugins/*",
+    "./literal/widget[1]",
+    "../outside",
+    "linked",
+    "alias",
+  ];
   write(path, { ...read(path), chord: { plugins } });
+  write(join(f.writer, "plugin.json"), { version: "4.0.0" });
   for (const dir of [
     "roam",
     "plugins/one",
     "plugins/two",
+    "plugins/helper",
     "literal/widget[1]",
     "literal/widget1",
     "other",
@@ -277,23 +295,31 @@ await test("only declared, versioned plugin files inside the checkout are update
     "alias",
   ]) {
     mkdirSync(join(f.writer, dir), { recursive: true });
-    if (dir !== "alias") {
+    if (dir !== "alias" && dir !== "plugins/helper") {
       write(join(f.writer, dir, "plugin.json"), { version: "4.0.0" });
     }
   }
+  write(join(f.writer, "roam/package.json"), { name: "roam-pkg", version: "1.0.0" });
+  write(join(f.writer, "plugins/two/package.json"), { name: "unversioned-pkg" });
+  write(join(f.writer, "plugins/helper/package.json"), { name: "helper-pkg", version: "1.0.0" });
   symlinkSync("../outside", join(f.writer, "linked"));
   symlinkSync("../../outside/plugin.json", join(f.writer, "alias/plugin.json"));
   write(join(f.writer, "plugins/two/plugin.json"), { name: "unversioned" });
-  stageVersion(f.writer, {
+  const staged = stageVersion(f.writer, {
     version: "4.0.1",
     date: "2026-10-01",
     notes: "Update",
     supersededVersion: undefined,
     fragmentNotes: [],
   });
+  assert.equal(staged.filter((file) => file === "package.json").length, 1);
+  assert.equal(read(join(f.writer, "plugin.json")).version, "4.0.1");
   for (const dir of ["roam", "plugins/one", "literal/widget[1]"]) {
     assert.equal(read(join(f.writer, dir, "plugin.json")).version, "4.0.1");
   }
+  assert.equal(read(join(f.writer, "roam/package.json")).version, "4.0.1");
+  assert.deepEqual(read(join(f.writer, "plugins/two/package.json")), { name: "unversioned-pkg" });
+  assert.equal(read(join(f.writer, "plugins/helper/package.json")).version, "1.0.0");
   assert.deepEqual(read(join(f.writer, "plugins/two/plugin.json")), { name: "unversioned" });
   for (const dir of ["literal/widget1", "other", "../outside"]) {
     assert.equal(read(join(f.writer, dir, "plugin.json")).version, "4.0.0");
@@ -731,7 +757,13 @@ await test("a package is the published one only when every installed file and ma
   }
   await t.test("packed Roam versions are metadata, but must agree with the release", () => {
     /** @param {string} label @param {string} version */
-    const plugin = (label, version, id = "9007199254740992", pluginVersion = version) =>
+    const plugin = (
+      label,
+      version,
+      id = "9007199254740992",
+      pluginVersion = version,
+      pluginPkgVersion = version,
+    ) =>
       pack(label, (directory, manifest) => {
         manifest({ version, chord: { plugins: ["./roam"] } });
         mkdirSync(join(directory, "roam"));
@@ -739,15 +771,24 @@ await test("a package is the published one only when every installed file and ma
           join(directory, "roam/plugin.json"),
           `{"id":${id},"version":"${pluginVersion}"}\n`,
         );
+        writeFileSync(
+          join(directory, "roam/package.json"),
+          `{"name":"pi-oracle-roam","version":"${pluginPkgVersion}"}\n`,
+        );
       });
     const old = plugin("old", "4.0.0");
     const next = plugin("next", "4.0.1");
     const changed = plugin("changed", "4.0.1", "9007199254740993");
     const stale = plugin("stale", "4.0.1", undefined, "4.0.0");
+    const stalePkg = plugin("stale-pkg", "4.0.1", undefined, "4.0.1", "1.0.0");
     assert.equal(packageDifference(next, old, join(root, "bump"), process.env), null);
     assert.equal(
       packageDifference(next, stale, join(root, "repair"), process.env),
       "roam/plugin.json differs",
+    );
+    assert.equal(
+      packageDifference(next, stalePkg, join(root, "repair-pkg"), process.env),
+      "roam/package.json differs",
     );
     assert.equal(
       packageDifference(stale, next, join(root, "regress"), process.env),
@@ -763,11 +804,16 @@ await test("a package is the published one only when every installed file and ma
     );
     assert.equal(packedManifest(next).version, "4.0.1");
     assert.throws(() => packedManifest(stale), /roam\/plugin\.json/);
+    assert.throws(() => packedManifest(stalePkg), /roam\/package\.json/);
     for (const [label, text] of Object.entries({ syntax: "{", shape: "[]" })) {
       const malformed = pack(label, (directory, manifest) => {
         manifest({ version: "4.0.0", chord: { plugins: ["./roam"] } });
         mkdirSync(join(directory, "roam"));
         writeFileSync(join(directory, "roam/plugin.json"), text);
+        writeFileSync(
+          join(directory, "roam/package.json"),
+          '{"name":"pi-oracle-roam","version":"4.0.0"}\n',
+        );
       });
       assert.equal(
         packageDifference(next, malformed, join(root, `${label}-repair`), process.env),

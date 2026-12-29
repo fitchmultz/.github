@@ -35,12 +35,14 @@ if (requested === "all") {
   });
 }
 assert.ok(selected.length > 0, `No applicable fleet repository: ${requested} (host: ${host})`);
-const { officialVersion, forkRef } = docsOnly
-  ? { officialVersion: "", forkRef: "" }
+const { officialVersion, forkRef, officialInstallerSha256 } = docsOnly
+  ? { officialVersion: "", forkRef: "", officialInstallerSha256: "" }
   : await resolveHostTargets({
       host,
       officialVersion: process.env.OFFICIAL_VERSION,
       forkRef: process.env.FORK_REF,
+      officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
+      officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
     });
 if (forkRef !== "") {
   assert.match(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA");
@@ -103,6 +105,7 @@ const outputs = {
   "static-matrix": JSON.stringify({ include: staticJobs }),
   forkRef,
   officialVersion,
+  officialInstallerSha256: officialInstallerSha256 ?? "",
   testedTree: targets.length === 1 ? targets[0]?.tree : "",
 };
 for (const [name, value] of Object.entries(outputs)) {

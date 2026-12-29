@@ -5,6 +5,7 @@ const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
 const RETRY_AFTER_STATUSES = new Set([429, 503]);
 const RETRY_BASE_DELAY_MS = 500;
 const RETRY_MAX_DELAY_MS = 8_000;
+const RETRY_BUDGET_MS = 30_000;
 const MAX_RETRIES = 4;
 const LONG_WEEKDAYS = [
   "Sunday",
@@ -16,7 +17,8 @@ const LONG_WEEKDAYS = [
   "Saturday",
 ];
 
-/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined }} ReleaseRequest */
+/** @typedef {NonNullable<Parameters<typeof fetch>[1]> & { attemptTimeoutMs?: number | undefined }} ReleaseFetchOptions */
+/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number }} ReleaseRequest */
 
 /** @param {string} service @param {string|URL} input */
 function requestUrl(service, input) {
@@ -84,6 +86,24 @@ function retryAfterDelay(header) {
 const exponentialDelay = (attempt) =>
   Math.min(RETRY_BASE_DELAY_MS * 2 ** attempt, RETRY_MAX_DELAY_MS);
 
+/** @param {ReleaseRequest} request @param {number} delay @returns {number|undefined} */
+function claimBudget(request, delay) {
+  if (delay > request.remainingBudgetMs) {
+    return;
+  }
+  request.remainingBudgetMs -= delay;
+  return delay;
+}
+
+/** @param {ReleaseRequest} request @returns {AbortSignal | undefined} */
+function attemptSignal(request) {
+  if (request.attemptTimeoutMs === undefined) {
+    return;
+  }
+  const timeout = AbortSignal.timeout(request.attemptTimeoutMs);
+  return request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+}
+
 /**
  * @param {ReleaseRequest} request
  * @param {Response} response
@@ -97,11 +117,11 @@ function responseDelay(request, response, attempt) {
   if (RETRY_AFTER_STATUSES.has(response.status)) {
     const delay = retryAfterDelay(response.headers.get("retry-after"));
     if (delay !== undefined) {
-      // Waiting longer than the retry budget would fire requests into an active limit.
-      return delay <= RETRY_MAX_DELAY_MS ? delay : undefined;
+      // Honor Retry-After within the cumulative wait budget instead of firing into an active limit.
+      return claimBudget(request, delay);
     }
   }
-  return exponentialDelay(attempt);
+  return claimBudget(request, exponentialDelay(attempt));
 }
 
 /** @param {number|undefined} delay @param {AbortSignal|null|undefined} signal */
@@ -144,7 +164,10 @@ const hasRetry = (request, attempt) => request.retryable && attempt < MAX_RETRIE
  * @returns {Promise<boolean>}
  */
 async function retryTransportFailure(request, attempt) {
-  return hasRetry(request, attempt) && (await wait(exponentialDelay(attempt), request.signal));
+  if (!hasRetry(request, attempt) || request.signal?.aborted === true) {
+    return false;
+  }
+  return await wait(claimBudget(request, exponentialDelay(attempt)), request.signal);
 }
 
 /**
@@ -155,8 +178,10 @@ async function retryTransportFailure(request, attempt) {
  * @returns {Promise<Response|undefined>}
  */
 async function fetchAttempt(request, input, options, attempt) {
+  const signal = attemptSignal(request);
+  const attemptOptions = signal === undefined ? options : { ...options, signal };
   try {
-    return await fetch(input, options);
+    return await fetch(input, attemptOptions);
   } catch (cause) {
     if (await retryTransportFailure(request, attempt)) {
       return;
@@ -173,18 +198,27 @@ async function discardResponse(response) {
   });
 }
 
-/** @param {string} service @param {string | URL} input @param {NonNullable<Parameters<typeof fetch>[1]>} [options] */
+/** @param {string} service @param {string | URL} input @param {ReleaseFetchOptions} [options] */
 export async function releaseFetch(service, input, options = {}) {
-  const method = options.method ?? "GET";
+  const { attemptTimeoutMs, ...fetchOptions } = options;
+  if (attemptTimeoutMs !== undefined) {
+    assert.ok(
+      Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0,
+      `${service} attemptTimeoutMs must be a positive finite number`,
+    );
+  }
+  const method = fetchOptions.method ?? "GET";
   const request = {
     service,
     method,
     url: requestUrl(service, input),
     retryable: ["GET", "HEAD"].includes(method.toUpperCase()),
-    signal: options.signal,
+    signal: fetchOptions.signal,
+    attemptTimeoutMs,
+    remainingBudgetMs: RETRY_BUDGET_MS,
   };
   for (let attempt = 0; ; attempt++) {
-    const response = await fetchAttempt(request, input, options, attempt);
+    const response = await fetchAttempt(request, input, fetchOptions, attempt);
     if (response === undefined) {
       continue;
     }

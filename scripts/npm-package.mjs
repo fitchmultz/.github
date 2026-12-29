@@ -60,12 +60,22 @@ export function pluginFiles(manifest, paths) {
       ? [normalize(path).replace(/\/$/, "")]
       : [],
   );
-  return [...paths()].filter(
+  const allPaths = [...paths()];
+  const manifests = new Set(
+    allPaths.filter(
+      (path) =>
+        basename(path) === "plugin.json" &&
+        patterns.some((pattern) =>
+          /[*?]/.test(pattern) ? matchesGlob(dirname(path), pattern) : dirname(path) === pattern,
+        ),
+    ),
+  );
+  const pluginDirs = new Set(
+    [...manifests].map((path) => dirname(path)).filter((dir) => dir !== "."),
+  );
+  return allPaths.filter(
     (path) =>
-      basename(path) === "plugin.json" &&
-      patterns.some((pattern) =>
-        /[*?]/.test(pattern) ? matchesGlob(dirname(path), pattern) : dirname(path) === pattern,
-      ),
+      manifests.has(path) || (basename(path) === "package.json" && pluginDirs.has(dirname(path))),
   );
 }
 
