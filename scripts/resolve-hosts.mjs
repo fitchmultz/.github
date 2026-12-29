@@ -21,11 +21,13 @@ try {
       host: values.host,
       officialVersion: values["official-version"],
       forkRef: values["fork-ref"],
+      officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
+      officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
     });
     if (process.env.GITHUB_OUTPUT !== undefined && process.env.GITHUB_OUTPUT !== "") {
       appendFileSync(
         process.env.GITHUB_OUTPUT,
-        `official-version=${targets.officialVersion}\nfork-ref=${targets.forkRef}\n`,
+        `official-version=${targets.officialVersion}\nfork-ref=${targets.forkRef}\nofficial-installer-sha256=${targets.officialInstallerSha256 ?? ""}\n`,
       );
     }
     console.log(JSON.stringify(targets, null, 2));

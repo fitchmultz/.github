@@ -62,6 +62,8 @@ async function resolveFixture(
     SOURCE_REF: undefined,
     OFFICIAL_VERSION: undefined,
     FORK_REF: undefined,
+    PI_OFFICIAL_INSTALLER_CACHE: undefined,
+    PI_OFFICIAL_INSTALLER_SHA256: undefined,
     GH_TOKEN: undefined,
     ...environment,
     GITHUB_OUTPUT: output,

@@ -70,11 +70,18 @@ jobs:
           npm exec --yes --package="$PM" -- npm install --global "$PM"
       - run: npm ci --omit=dev --ignore-scripts --no-audit
       - run: npm test
+      - if: needs.hosts.result == 'success' && needs.hosts.outputs.official-installer-sha256 != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pi-official-installer-cache/official-installer.json
+          key: official-installer-v1-${{ needs.hosts.outputs.official-version }}-${{ needs.hosts.outputs.official-installer-sha256 }}
       - name: Install this run's latest official host in an empty profile
         if: needs.hosts.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           OFFICIAL_VERSION: ${{ needs.hosts.outputs.official-version }}
+          PI_OFFICIAL_INSTALLER_CACHE: ${{ github.workspace }}/.pi-official-installer-cache/official-installer.json
+          PI_OFFICIAL_INSTALLER_SHA256: ${{ needs.hosts.outputs.official-installer-sha256 }}
         run: |
           node --input-type=module <<'JS'
           import { join } from 'node:path';
@@ -132,6 +139,7 @@ jobs:
       repository: ${{ needs.scope.outputs.fleet-repository }}
       platforms: ${{ needs.scope.outputs.fleet-platforms }}
       official-version: ${{ needs.hosts.outputs.official-version }}
+      official-installer-sha256: ${{ needs.hosts.outputs.official-installer-sha256 }}
       fork-ref: ${{ needs.hosts.outputs.fork-ref }}
       # During the initial cross-repository PR rollout, this variable selects the candidate branches.
       # Clear it once those branches have merged; normal operation always qualifies main.

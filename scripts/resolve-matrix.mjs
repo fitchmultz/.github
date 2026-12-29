@@ -50,7 +50,6 @@ async function githubResponse(path) {
   }
   return response;
 }
-
 /** @param {string} path */
 async function github(path) {
   return readRecord(await (await githubResponse(path)).json());
@@ -177,12 +176,14 @@ export async function resolveMatrix(inventory = fleet) {
   const platforms = selectedPlatforms();
   const selected = selectEntries(inventory, requested, host);
   assert.ok(selected.length > 0, `No applicable fleet repository: ${requested} (host: ${host})`);
-  const { officialVersion, forkRef } = docsOnly
-    ? { officialVersion: "", forkRef: "" }
+  const { officialVersion, forkRef, officialInstallerSha256 } = docsOnly
+    ? { officialVersion: "", forkRef: "", officialInstallerSha256: "" }
     : await resolveHostTargets({
         host,
         officialVersion: process.env.OFFICIAL_VERSION,
         forkRef: process.env.FORK_REF,
+        officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
+        officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
       });
   if (forkRef !== "") {
     assert.match(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA");
@@ -241,6 +242,7 @@ export async function resolveMatrix(inventory = fleet) {
     "static-matrix": JSON.stringify({ include: staticJobs }),
     forkRef,
     officialVersion,
+    officialInstallerSha256: officialInstallerSha256 ?? "",
     testedTree: targets.length === 1 ? targets[0]?.tree : "",
   };
   const output = process.env.GITHUB_OUTPUT;

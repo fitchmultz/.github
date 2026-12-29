@@ -212,7 +212,10 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     ["/503-iso", { status: 503, header: "2026-01-01T00:00:02Z" }],
     ["/503-seconds", { status: 503, header: "1.5" }],
     ["/503-exact-budget", { status: 503, header: "8" }],
-    ["/503-date-exact-budget", { status: 503, header: new Date(now + 8_000).toUTCString() }],
+    ["/503-retry-after-10", { status: 503, header: "10" }],
+    ["/429-retry-after-15", { status: 429, header: "15" }],
+    ["/503-retry-after-30", { status: 503, header: "30" }],
+    ["/503-date-exact-budget", { status: 503, header: new Date(now + 30_000).toUTCString() }],
     ["/503-missing", { status: 503 }],
     ["/429-missing", { status: 429 }],
     ["/503-invalid", { status: 503, header: "not-a-date" }],
@@ -283,7 +286,10 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     ["/503-iso", 500],
     ["/503-seconds", 1500],
     ["/503-exact-budget", 8000],
-    ["/503-date-exact-budget", 8000],
+    ["/503-retry-after-10", 10_000],
+    ["/429-retry-after-15", 15_000],
+    ["/503-retry-after-30", 30_000],
+    ["/503-date-exact-budget", 30_000],
     ["/503-missing", 500],
     ["/429-missing", 500],
     ["/503-invalid", 500],
@@ -313,6 +319,120 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     assert.equal(calls.get(path), 1, path);
     assert.deepEqual(delays, [], path);
   }
+});
+
+await test("releaseFetch enforces a cumulative 30s retry wait budget across repeated Retry-After 503 responses", async (t) => {
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  let attempts = 0;
+  const server = createServer((_incoming, outgoing) => {
+    attempts++;
+    outgoing.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "10" });
+    outgoing.end("unavailable");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  t.after(() => server.close());
+  const response = await releaseFetch("GitHub", `http://127.0.0.1:${address.port}/persistent-10`);
+  assert.equal(response.status, 503);
+  assert.equal(attempts, 4);
+  assert.deepEqual(delays, [10_000, 10_000, 10_000]);
+});
+
+await test("releaseFetch retries per-attempt TimeoutError when attemptTimeoutMs is set, while respecting caller abort", async (t) => {
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  let attempts = 0;
+  const fetchMock = t.mock.method(
+    globalThis,
+    "fetch",
+    async (/** @type {unknown} */ _input, /** @type {RequestInit | undefined} */ init) => {
+      attempts++;
+      assert.ok(init?.signal !== undefined && init.signal !== null);
+      assert.equal(init.signal.aborted, false);
+      if (attempts <= 2) {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
+      return Response.json({ ok: true, attempts });
+    },
+  );
+  const response = await releaseFetch("GitHub", "https://example.invalid/slow", {
+    attemptTimeoutMs: 5_000,
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, attempts: 3 });
+  assert.deepEqual(delays, [500, 1000]);
+
+  const callerError = new DOMException("caller cancelled", "AbortError");
+  const controller = new AbortController();
+  controller.abort(callerError);
+  let abortedAttempts = 0;
+  fetchMock.mock.mockImplementation(async () => {
+    abortedAttempts++;
+    throw new DOMException("aborted", "AbortError");
+  });
+  await assert.rejects(
+    releaseFetch("GitHub", "https://example.invalid/aborted", {
+      signal: controller.signal,
+      attemptTimeoutMs: 5_000,
+    }),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.cause, callerError);
+      return true;
+    },
+  );
+  assert.equal(abortedAttempts, 1);
+});
+
+await test("releaseFetch retries when a 200 response stalls after flushing headers", async (t) => {
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  let attempts = 0;
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
+  const server = createServer((incoming, outgoing) => {
+    sockets.add(incoming.socket);
+    incoming.socket.once("close", () => sockets.delete(incoming.socket));
+    attempts++;
+    if (attempts === 1) {
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.flushHeaders();
+      outgoing.write('{"ok":');
+      return;
+    }
+    outgoing.writeHead(200, { "Content-Type": "application/json" });
+    outgoing.end(JSON.stringify({ ok: true, attempts }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  t.after(() => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    server.close();
+  });
+
+  const response = await releaseFetch("GitHub", `http://127.0.0.1:${address.port}/stalled-body`, {
+    attemptTimeoutMs: 100,
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, attempts: 2 });
+  assert.equal(attempts, 2);
+  assert.deepEqual(delays, [500]);
 });
 
 await test("releaseFetch rejects with the caller timeout reason when aborted during backoff", async (t) => {

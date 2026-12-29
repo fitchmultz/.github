@@ -31,6 +31,10 @@ on:
         description: Official version already resolved earlier in this run; empty resolves latest
         default: ''
         type: string
+      official-installer-sha256:
+        description: SHA-256 of the verified official installer bundle cached earlier in this run
+        default: ''
+        type: string
       fork-ref:
         description: Exact fork commit; defaults to maintained fitchmultz/pi main resolved once per run
         default: ''
@@ -76,6 +80,7 @@ jobs:
       static-matrix: ${{ steps.targets.outputs.static-matrix }}
       tested-tree: ${{ steps.targets.outputs.testedTree }}
       official-version: ${{ steps.targets.outputs.officialVersion }}
+      official-installer-sha256: ${{ steps.targets.outputs.officialInstallerSha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,6 +92,12 @@ jobs:
           node-version: '26'
           package-manager-cache: false
       - run: npm ci --omit=dev --ignore-scripts --no-audit
+      - id: installer-cache
+        if: inputs.official-version != '' && inputs.official-installer-sha256 != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pi-official-installer-cache/official-installer.json
+          key: official-installer-v1-${{ inputs.official-version }}-${{ inputs.official-installer-sha256 }}
       - id: targets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,7 +112,14 @@ jobs:
           HOST: ${{ inputs.host }}
           OFFICIAL_VERSION: ${{ inputs.official-version }}
           FORK_REF: ${{ inputs.fork-ref }}
+          PI_OFFICIAL_INSTALLER_CACHE: ${{ github.workspace }}/.pi-official-installer-cache/official-installer.json
+          PI_OFFICIAL_INSTALLER_SHA256: ${{ inputs.official-installer-sha256 }}
         run: node scripts/resolve-matrix.mjs
+      - if: steps.targets.outputs.officialInstallerSha256 != '' && steps.installer-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pi-official-installer-cache/official-installer.json
+          key: official-installer-v1-${{ steps.targets.outputs.officialVersion }}-${{ steps.targets.outputs.officialInstallerSha256 }}
       # Split here so callers pinning an older resolver still use the same frozen lanes.
       - id: lanes
         env:
@@ -455,11 +473,43 @@ jobs:
           fi
           bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: tmux-cache
+        if: runner.os == 'Linux' && matrix.repo == 'pi-model-eval'
+        with:
+          path: ${{ runner.temp }}/tmux-3.8-bin
+          key: tmux-3.8-v1-${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}
+      - name: Build and install pinned tmux 3.8 (Linux)
+        if: runner.os == 'Linux' && matrix.repo == 'pi-model-eval'
+        timeout-minutes: 5
+        env:
+          APT_INSTALL_ROOT: *install-root
+          TMUX_CACHE_HIT: ${{ steps.tmux-cache.outputs.cache-hit }}
+        run: |
+          # Distro tmux <3.7 can drop or stall pane_dead_status on exit.
+          bin_dir="$RUNNER_TEMP/tmux-3.8-bin"
+          if [[ "$TMUX_CACHE_HIT" != true || ! -x "$bin_dir/tmux" ]] || ! "$bin_dir/tmux" -V >/dev/null 2>&1; then
+            bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" bison pkg-config libevent-dev libncurses-dev
+            mkdir -p "$bin_dir"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/tmux-3.8.tar.gz" \
+              "https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz"
+            echo "e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e  $RUNNER_TEMP/tmux-3.8.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/tmux-3.8.tar.gz" -C "$RUNNER_TEMP"
+            (cd "$RUNNER_TEMP/tmux-3.8" && ./configure --prefix=/usr/local && make -j"$(nproc)")
+            install -m 755 "$RUNNER_TEMP/tmux-3.8/tmux" "$bin_dir/tmux"
+          fi
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$bin_dir/tmux" -V
       - *skills-assets
       - *skills-cache
       - *skills-install
       - *skills-uv
       - *verify-skills
+      - if: matrix.host == 'official' && needs.resolve.outputs.official-installer-sha256 != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .pi-official-installer-cache/official-installer.json
+          key: official-installer-v1-${{ matrix.version }}-${{ needs.resolve.outputs.official-installer-sha256 }}
       - name: Check out the pinned fork for local qualification
         if: &private-local-fork matrix.host == 'fork' && inputs.fork-artifact == '' && toJSON(github.event.repository.private) == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -495,6 +545,8 @@ jobs:
           RUNTIME_ONLY: ${{ matrix.hasStatic }}
           PI_COMPAT_LANE_LABEL: ${{ matrix.label }}
           PI_COMPAT_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
+          PI_OFFICIAL_INSTALLER_CACHE: ${{ github.workspace }}/.pi-official-installer-cache/official-installer.json
+          PI_OFFICIAL_INSTALLER_SHA256: ${{ needs.resolve.outputs.official-installer-sha256 }}
         run: |
           set -o pipefail
           target="$VERSION"

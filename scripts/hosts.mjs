@@ -21,6 +21,7 @@ import {
   codingAgent,
   githubHeaders,
   isRecord,
+  present,
   readArray,
   readJson,
   readMatch,
@@ -56,7 +57,7 @@ async function maintainedForkMain() {
     "https://api.github.com/repos/fitchmultz/pi/commits/main",
     {
       headers: githubHeaders(),
-      signal: AbortSignal.timeout(30_000),
+      attemptTimeoutMs: 30_000,
     },
   );
   assert.ok(response.ok, `GitHub maintained fork: HTTP ${response.status}`);
@@ -69,10 +70,16 @@ async function maintainedForkMain() {
 }
 
 /**
- * @param {{ host?: string | undefined, officialVersion?: string | undefined, forkRef?: string | undefined }} [targets]
- * @returns {Promise<{ officialVersion: string, forkRef: string }>}
+ * @param {{ host?: string | undefined, officialVersion?: string | undefined, forkRef?: string | undefined, officialInstallerCache?: string | undefined, officialInstallerSha256?: string | undefined }} [targets]
+ * @returns {Promise<{ officialVersion: string, forkRef: string, officialInstallerSha256?: string }>}
  */
-export async function resolveHostTargets({ host = "both", officialVersion, forkRef } = {}) {
+export async function resolveHostTargets({
+  host = "both",
+  officialVersion,
+  forkRef,
+  officialInstallerCache,
+  officialInstallerSha256,
+} = {}) {
   assert.ok(["both", "official", "fork"].includes(host), "Host must be both, official or fork");
   let ref = "";
   if (host !== "official") {
@@ -82,12 +89,22 @@ export async function resolveHostTargets({ host = "both", officialVersion, forkR
         : await maintainedForkMain();
   }
   if (host === "fork") {
-    return { officialVersion: "", forkRef: ref };
+    return present(officialInstallerCache)
+      ? { officialVersion: "", forkRef: ref, officialInstallerSha256: "" }
+      : { officialVersion: "", forkRef: ref };
   }
   // npm can publish before the matching GitHub installer. Fail before scheduling any lanes.
-  const release = await officialRelease(officialVersion === "" ? "latest" : officialVersion);
-  await officialInstaller(release);
-  return { officialVersion: release.version, forkRef: ref };
+  const resolved = await resolveOfficialHost(officialVersion === "" ? "latest" : officialVersion, {
+    cachePath: officialInstallerCache,
+    cacheSha256: officialInstallerSha256,
+  });
+  return resolved.cacheSha256 !== undefined
+    ? {
+        officialVersion: resolved.release.version,
+        forkRef: ref,
+        officialInstallerSha256: resolved.cacheSha256,
+      }
+    : { officialVersion: resolved.release.version, forkRef: ref };
 }
 
 /**
@@ -124,6 +141,7 @@ async function cohortMember(name, version) {
   const response = await releaseFetch(
     "npm",
     `https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`,
+    { attemptTimeoutMs: 30_000 },
   );
   assert.ok(
     response.ok,
@@ -145,6 +163,7 @@ export async function officialRelease(version = "latest") {
   const response = await releaseFetch(
     "npm",
     `https://registry.npmjs.org/${encodeURIComponent(codingAgent)}/${version}`,
+    { attemptTimeoutMs: 30_000 },
   );
   if (!response.ok) {
     throw new Error(`Official Pi metadata: HTTP ${response.status}`);
@@ -216,7 +235,7 @@ const cohortDeclarations = [
 async function installerInput(url, headers) {
   const response = await releaseFetch("GitHub", url, {
     headers,
-    signal: AbortSignal.timeout(30_000),
+    attemptTimeoutMs: 30_000,
   });
   assert.ok(response.ok, `Official installer input: ${url} (HTTP ${response.status})`);
   return Buffer.from(await response.arrayBuffer());
@@ -394,6 +413,124 @@ async function officialInstaller(release) {
       sumsSha256: digest(sumsBytes),
     },
   };
+}
+
+/**
+ * @typedef {Awaited<ReturnType<typeof officialInstaller>>} OfficialInstaller
+ * @typedef {{ cachePath?: string | undefined, cacheSha256?: string | undefined }} OfficialInstallerCache
+ */
+
+/** @param {unknown} value @param {string} expectedVersion @returns {OfficialRelease} */
+function readCachedRelease(value, expectedVersion) {
+  const release = readRecord(value, "Invalid cached official release");
+  const version = readMatch(release.version, /^\d+\.\d+\.\d+$/, "Invalid cached official version");
+  assert.ok(version === expectedVersion, "Cached official installer version mismatch");
+  const integrity = readMatch(release.integrity, /^.+$/, "Invalid cached official integrity");
+  const tarball = readMatch(release.tarball, /^.+$/, "Invalid cached official tarball");
+  const rawCohort = readRecord(release.cohort, "Invalid cached official cohort");
+  /** @type {Record<string, string>} */
+  const cohort = {};
+  for (const [name, member] of Object.entries(rawCohort)) {
+    cohort[name] = readMatch(member, /^\d+\.\d+\.\d+$/, `Invalid cached cohort version: ${name}`);
+  }
+  const rawPackages = readRecord(release.packages, "Invalid cached official packages");
+  /** @type {Record<string, PublishedPackage>} */
+  const packages = {};
+  for (const [name, pkg] of Object.entries(rawPackages)) {
+    const record = readRecord(pkg, `Invalid cached cohort package: ${name}`);
+    assertPublishedIntegrity(record, `Missing cached cohort integrity: ${name}`);
+    packages[name] = record;
+  }
+  return { version, integrity, tarball, gitHead: release.gitHead, cohort, packages };
+}
+
+/** @param {unknown} value @param {string} expectedVersion @returns {OfficialInstaller} */
+function readCachedInstaller(value, expectedVersion) {
+  const installer = readRecord(value, "Invalid cached official installer");
+  const manifest = readRecord(installer.manifest, "Invalid cached official installer manifest");
+  const lock = readRecord(installer.lock, "Invalid cached official installer lock");
+  const rawProvenance = readRecord(
+    installer.provenance,
+    "Invalid cached official installer provenance",
+  );
+  assert.equal(manifest.version, expectedVersion, "Cached official installer manifest mismatch");
+  assert.equal(lock.lockfileVersion, 3, "Invalid cached official installer lock");
+  return {
+    manifest,
+    lock,
+    provenance: {
+      sourceRef: readMatch(rawProvenance.sourceRef, /^[a-f0-9]{40}$/),
+      releaseUrl: rawProvenance.releaseUrl,
+      manifestSha256: readMatch(rawProvenance.manifestSha256, /^[a-f0-9]{64}$/),
+      lockSha256: readMatch(rawProvenance.lockSha256, /^[a-f0-9]{64}$/),
+      sumsSha256: readMatch(rawProvenance.sumsSha256, /^[a-f0-9]{64}$/),
+    },
+  };
+}
+
+/**
+ * Reads a digest-verified official installer bundle written earlier in the same workflow run.
+ * @param {string | undefined} cachePath
+ * @param {string} expectedVersion
+ * @param {string | undefined} expectedSha256
+ * @returns {{ release: OfficialRelease, installer: OfficialInstaller } | null}
+ */
+function readOfficialInstallerCache(cachePath, expectedVersion, expectedSha256) {
+  if (
+    !present(cachePath) ||
+    !present(expectedSha256) ||
+    !/^\d+\.\d+\.\d+$/.test(expectedVersion) ||
+    !existsSync(cachePath)
+  ) {
+    return null;
+  }
+  const expected = readMatch(
+    expectedSha256,
+    /^[a-f0-9]{64}$/,
+    "Invalid official installer cache digest",
+  );
+  const bytes = readFileSync(cachePath);
+  assert.ok(digest(bytes) === expected, "Cached official installer digest mismatch");
+  const bundle = readRecord(parseJson(bytes), "Invalid cached official installer bundle");
+  assert.equal(bundle.schema, 1, "Unsupported cached official installer schema");
+  return {
+    release: readCachedRelease(bundle.release, expectedVersion),
+    installer: readCachedInstaller(bundle.installer, expectedVersion),
+  };
+}
+
+/**
+ * @param {string} cachePath
+ * @param {OfficialRelease} release
+ * @param {OfficialInstaller} installer
+ * @returns {string}
+ */
+function writeOfficialInstallerCache(cachePath, release, installer) {
+  const bytes = Buffer.from(`${JSON.stringify({ schema: 1, release, installer })}\n`, "utf8");
+  mkdirSync(dirname(cachePath), { recursive: true });
+  writeFileSync(cachePath, bytes);
+  return digest(bytes);
+}
+
+/**
+ * Resolves and verifies the official release and installer, reusing a digest-verified cache file when available.
+ * @param {string} [version]
+ * @param {OfficialInstallerCache} [cache]
+ */
+async function resolveOfficialHost(version = "latest", cache = {}) {
+  const cached = readOfficialInstallerCache(cache.cachePath, version, cache.cacheSha256);
+  if (cached !== null) {
+    return {
+      ...cached,
+      cacheSha256: readMatch(cache.cacheSha256, /^[a-f0-9]{64}$/),
+    };
+  }
+  const release = await officialRelease(version);
+  const installer = await officialInstaller(release);
+  const cacheSha256 = present(cache.cachePath)
+    ? writeOfficialInstallerCache(cache.cachePath, release, installer)
+    : undefined;
+  return { release, installer, cacheSha256 };
 }
 
 /**
@@ -607,12 +744,21 @@ function installHost(directory, env) {
  * @param {"official" | "fork"} flavor
  * @param {string} target
  * @param {NodeJS.ProcessEnv} env
+ * @param {OfficialInstallerCache} [installerCache]
  */
-export async function prepareHost(directory, flavor, target, env) {
+export async function prepareHost(
+  directory,
+  flavor,
+  target,
+  env,
+  installerCache = {
+    cachePath: process.env.PI_OFFICIAL_INSTALLER_CACHE,
+    cacheSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
+  },
+) {
   mkdirSync(directory, { recursive: true });
   if (flavor === "official") {
-    const release = await officialRelease(target);
-    const installer = await officialInstaller(release);
+    const { release, installer } = await resolveOfficialHost(target, installerCache);
     const provenance = { ...release, installer: installer.provenance };
     writeJson(join(directory, "package.json"), installer.manifest);
     writeJson(join(directory, "package-lock.json"), installer.lock);
