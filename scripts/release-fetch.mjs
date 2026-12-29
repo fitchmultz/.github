@@ -192,7 +192,9 @@ async function fetchAttempt(request, input, options, attempt) {
   const attemptOptions = signal === undefined ? options : { ...options, signal };
   try {
     const response = await fetch(input, attemptOptions);
-    return response.ok && request.retryable ? await bufferResponse(response) : response;
+    return response.ok && request.retryable && request.attemptTimeoutMs !== undefined
+      ? await bufferResponse(response)
+      : response;
   } catch (cause) {
     if (await retryTransportFailure(request, attempt)) {
       return;
