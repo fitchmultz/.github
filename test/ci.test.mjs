@@ -496,11 +496,20 @@ await test("fleet.json changes target only entries whose compatibility configura
   planned(removedOnly.scope(removedOnly.commit()), false, "");
 
   const oneRepo = fixture(t);
+  const withExtra = { ...oneRepo.baseFleet[1], extraPlatforms: ["macos-latest"] };
+  oneRepo.write("fleet.json", [oneRepo.baseFleet[0], withExtra]);
+  const beforeTimeout = oneRepo.commit();
+  planned(oneRepo.scope(beforeTimeout), true, "fitchmultz/pi-zai-mcp", "all");
   oneRepo.write("fleet.json", [
     oneRepo.baseFleet[0],
-    { ...oneRepo.baseFleet[1], extraPlatforms: ["macos-latest"] },
+    { ...withExtra, contractTimeoutMs: { darwin: 1000 } },
   ]);
-  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp", "fleet-pr");
+  planned(
+    oneRepo.scope(oneRepo.commit(), "pull_request", beforeTimeout),
+    true,
+    "fitchmultz/pi-zai-mcp",
+    "all",
+  );
 
   const mac = fixture(t);
   const macEntry = { repo: "macuse", kind: "extension", os: "macos-latest" };
@@ -508,9 +517,9 @@ await test("fleet.json changes target only entries whose compatibility configura
   const withMac = mac.commit();
   const darwinScope = { ...macEntry, darwinPaths: ["native/**"] };
   mac.write("fleet.json", [...mac.baseFleet, darwinScope]);
-  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "fitchmultz/macuse", "fleet-pr");
+  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "fitchmultz/macuse", "all");
   mac.write("scripts/setup-linux-dns.sh", "linux-only change\n");
-  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "all", "fleet-pr");
+  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "all", "all");
 
   const staticOnly = fixture(t);
   staticOnly.write("fleet.json", [

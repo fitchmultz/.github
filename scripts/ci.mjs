@@ -27,24 +27,6 @@ Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or fail
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
 const smokeRepo = "pi-fitch-kit";
-const sharedDarwinPaths = new Set([
-  "package.json",
-  "package-lock.json",
-  "scripts/qualify.mjs",
-  "scripts/pack-fork.mjs",
-  "scripts/hosts.mjs",
-  "scripts/select-development-host.mjs",
-  "scripts/cli-probe.mjs",
-  "scripts/observer/observe.ts",
-  "scripts/observer/probe-model.mjs",
-  "scripts/resolve-matrix.mjs",
-  "scripts/resolve-hosts.mjs",
-  "scripts/common.mjs",
-  "scripts/release-fetch.mjs",
-  "scripts/npm-package.mjs",
-  ".github/workflows/pi-compatibility.yml",
-  ".github/workflows/resolve-hosts.yml",
-]);
 const linuxOnlyFleetPaths = new Set([
   ".github/actions/setup-linux-dns/action.yml",
   "scripts/apt-install.sh",
@@ -92,8 +74,7 @@ const ciWiringPath = (path) => path === ".github/workflows/ci.yml" || path === "
 /** @param {string} path */
 const fullFleetPath = (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json";
 /** @param {string} path */
-const darwinFleetPath = (path) =>
-  sharedDarwinPaths.has(path) || (fullFleetPath(path) && !linuxOnlyFleetPaths.has(path));
+const darwinFleetPath = (path) => fullFleetPath(path) && !linuxOnlyFleetPaths.has(path);
 
 /** @param {Record<string,unknown>&{repo:string}} entry */
 function compatibilityEntry({
@@ -202,12 +183,10 @@ function scope(values) {
     .split("\0")
     .filter(Boolean);
   const fleetDiff = files.includes("fleet.json") ? diffFleet(before, head) : [];
+  const darwinEntryChanged = fleetDiff !== "all" && fleetDiff.some(hasDarwinLanes);
   const wantsDarwin =
-    files.length === 0 ||
-    fleetDiff === "all" ||
-    fleetDiff.some(hasDarwinLanes) ||
-    files.some(darwinFleetPath);
-  const macPlatforms = values.event === "pull_request" ? "fleet-pr" : "all";
+    darwinEntryChanged || files.length === 0 || fleetDiff === "all" || files.some(darwinFleetPath);
+  const macPlatforms = values.event === "pull_request" && !darwinEntryChanged ? "fleet-pr" : "all";
   const fleetPlatforms = wantsDarwin ? macPlatforms : "linux";
   return { ...changedScope(files, fleetDiff, head), fleetPlatforms };
 }
