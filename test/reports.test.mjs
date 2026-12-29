@@ -2,7 +2,7 @@ import { readRecord, records, string } from "../scripts/common.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -164,7 +164,7 @@ await test("retirement requires an open automation marker for a repository absen
   );
 });
 
-await test("the reporter retires removed entries only on the current default branch, preserving active and failure evidence", () => {
+await test("only full canaries maintain fleet trackers and retire removed entries on the default branch", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-retired-reports-"));
   const script = fileURLToPath(new URL("../scripts/report-canary.mjs", import.meta.url));
   const callsFile = join(root, "calls.json");
@@ -178,26 +178,11 @@ await test("the reporter retires removed entries only on the current default bra
     { number: 128, state: "open", body: reportKey("macuse") },
     { number: 129, state: "open", body: reportKey("pi-agent-skills") },
     { number: 130, state: "open", body: "<!-- pi-compatibility:infrastructure -->" },
+    { number: 131, state: "open", body: reportKey(pass.repo) },
   ];
   try {
-    for (const { ref, defaultBranch, mayRetire, conclusion = "failure" } of [
-      { ref: "refs/heads/main", defaultBranch: "main", mayRetire: false, conclusion: "success" },
-      {
-        ref: "refs/heads/main",
-        defaultBranch: "main",
-        mayRetire: false,
-        conclusion: "download-failed",
-      },
-      { ref: "refs/heads/candidate", defaultBranch: "main", mayRetire: false },
-      { ref: "refs/heads/main", defaultBranch: "main", mayRetire: true },
-      { ref: "refs/heads/trunk", defaultBranch: "trunk", mayRetire: true },
-      { ref: "refs/heads/main", defaultBranch: "trunk", mayRetire: false },
-      { ref: "refs/heads/main", defaultBranch: "", mayRetire: false },
-      { ref: "", defaultBranch: "main", mayRetire: false },
-    ]) {
-      if (conclusion !== "success") {
-        writeFileSync(join(root, "qualification.json"), JSON.stringify(pass));
-      }
+    /** @param {string} ref @param {string} defaultBranch @param {string} conclusion */
+    function invoke(ref, defaultBranch, conclusion, selection = "all") {
       const result = spawnSync(
         process.execPath,
         [
@@ -230,10 +215,36 @@ await test("the reporter retires removed entries only on the current default bra
             GITHUB_RUN_ID: "123",
             GH_TOKEN: "fixture-only",
             GITHUB_REF: ref,
-            CANARY_DEFAULT_BRANCH: "",
+            CANARY_REPOSITORY: selection,
           },
         },
       );
+      const calls = records(JSON.parse(readFileSync(callsFile, "utf8"))).map((call) => ({
+        url: string(call.url),
+        method: call.method,
+        body: call.body,
+      }));
+      return { result, calls };
+    }
+    for (const { ref, defaultBranch, mayRetire, conclusion = "failure" } of [
+      { ref: "refs/heads/main", defaultBranch: "main", mayRetire: false, conclusion: "success" },
+      {
+        ref: "refs/heads/main",
+        defaultBranch: "main",
+        mayRetire: false,
+        conclusion: "download-failed",
+      },
+      { ref: "refs/heads/candidate", defaultBranch: "main", mayRetire: false },
+      { ref: "refs/heads/main", defaultBranch: "main", mayRetire: true },
+      { ref: "refs/heads/trunk", defaultBranch: "trunk", mayRetire: true },
+      { ref: "refs/heads/main", defaultBranch: "trunk", mayRetire: false },
+      { ref: "refs/heads/main", defaultBranch: "", mayRetire: false },
+      { ref: "", defaultBranch: "main", mayRetire: false },
+    ]) {
+      if (conclusion !== "success") {
+        writeFileSync(join(root, "qualification.json"), JSON.stringify(pass));
+      }
+      const { result, calls } = invoke(ref, defaultBranch, conclusion);
       if (conclusion !== "failure") {
         assert.equal(result.status, 1, result.stderr);
         assert.match(result.stderr, /no qualification evidence/i);
@@ -241,11 +252,6 @@ await test("the reporter retires removed entries only on the current default bra
       } else {
         assert.equal(result.status, 0, result.stderr);
       }
-      const calls = records(JSON.parse(readFileSync(callsFile, "utf8"))).map((call) => ({
-        url: string(call.url),
-        method: call.method,
-        body: call.body,
-      }));
       for (const number of [96, 97]) {
         const mutations = calls.filter((call) => call.url.includes(`/issues/${number}`));
         if (!mayRetire) {
@@ -287,6 +293,26 @@ await test("the reporter retires removed entries only on the current default bra
         assert.doesNotMatch(result.stdout, /RETIRED/);
       }
     }
+    const targeted = () => invoke("refs/heads/main", "main", "success", "fitchmultz/pi-fitch-kit");
+    writeFileSync(join(root, "qualification.json"), JSON.stringify(pass));
+    const partial = targeted();
+    assert.equal(partial.result.status, 1);
+    assert.match(
+      partial.result.stderr,
+      /Incomplete or inconsistent source evidence: pi-fitch-kit\./,
+    );
+    assert.ok(partial.calls.every((call) => call.method === "GET"));
+
+    mkdirSync(join(root, "fork"));
+    writeFileSync(join(root, "fork", "qualification.json"), JSON.stringify(fork));
+    const complete = targeted();
+    assert.equal(complete.result.status, 0, complete.result.stderr);
+    assert.deepEqual(
+      complete.calls
+        .filter((call) => call.method !== "GET")
+        .map((call) => [call.method, call.url, readRecord(call.body).state]),
+      [["PATCH", "https://api.github.com/repos/fitchmultz/.github/issues/131", "closed"]],
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -73,11 +73,22 @@ function compatibilityEntry({
   npmPackage,
   npmRelease,
   os,
+  staticOs,
   nodes,
   extraPlatforms,
   contractTimeoutMs,
 }) {
-  return { repo, kind, npmPackage, npmRelease, os, nodes, extraPlatforms, contractTimeoutMs };
+  return {
+    repo,
+    kind,
+    npmPackage,
+    npmRelease,
+    os,
+    staticOs,
+    nodes,
+    extraPlatforms,
+    contractTimeoutMs,
+  };
 }
 
 /** @param {string} revision */

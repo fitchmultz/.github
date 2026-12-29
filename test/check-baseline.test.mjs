@@ -608,7 +608,7 @@ await test(
 );
 
 await test(
-  "the actionlint queue exception covers only npm-version.yml with workflow-level queue: max",
+  "the actionlint queue exception covers only validated queue: max sections in npm-version.yml and pi-canary.yml",
   options,
   (t) => {
     const { track, run } = checkout(t);
@@ -632,6 +632,17 @@ await test(
     );
     assert.match(run(1), /queue/);
     track(version, workflow);
+    const canary = ".github/workflows/pi-canary.yml";
+    const canaryWorkflow =
+      "on: workflow_dispatch\nconcurrency:\n  group: pi-release-canary\n  cancel-in-progress: false\n  queue: max\n" +
+      "jobs:\n  qualify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    track(canary, canaryWorkflow);
+    run(0);
+    track(canary, canaryWorkflow.replace("queue: max", "queue: typo"));
+    assert.match(run(1), /queue/);
+    track(canary, canaryWorkflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
+    assert.match(run(1), /queue/);
+    track(canary, canaryWorkflow);
     track(".github/workflows/ci.yaml", workflow);
     assert.match(run(1), /ci\.yaml:.*unexpected key "queue"/);
   },

@@ -157,16 +157,23 @@ function statusLabel(report) {
   return report.complete ? "PASS" : "INCOMPLETE";
 }
 
-/** @param {string} directory @param {string} conclusion @param {string} runUrl */
-function canaryReports(directory, conclusion, runUrl) {
+/** @param {string} directory @param {string} conclusion @param {string} runUrl @param {string} selection */
+function canaryReports(directory, conclusion, runUrl, selection) {
+  const names = new Set(selection.split(","));
+  const inventory =
+    selection === "all" ? fleet : fleet.filter(({ repo }) => names.has(`fitchmultz/${repo}`));
+  assert.ok(
+    selection === "all" || inventory.length === names.size,
+    `Unknown fleet selection: ${selection}`,
+  );
   const artifacts =
     conclusion === "download-failed" ? [] : globSync("**/qualification.json", { cwd: directory });
-  const qualifications = artifacts.map((file) =>
-    evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8"))),
-  );
+  const qualifications = artifacts
+    .map((file) => evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8"))))
+    .filter(({ repo }) => selection === "all" || names.has(`fitchmultz/${repo}`));
   /** @type {Report[]} */
   const reports = failureReports(qualifications, runUrl);
-  const incomplete = fleet
+  const incomplete = inventory
     .filter((entry) => !reports.some((report) => report.repo === entry.repo && report.complete))
     .map((entry) => entry.repo);
   const missing = qualifications.length === 0;
@@ -174,6 +181,11 @@ function canaryReports(directory, conclusion, runUrl) {
   const diagnostic = missing
     ? "No qualification evidence was downloaded."
     : `Incomplete or inconsistent source evidence: ${incomplete.join(", ")}.`;
+  const error = invalid ? diagnostic : undefined;
+  // A targeted rerun cannot establish the state of fleet-wide infrastructure.
+  if (selection !== "all") {
+    return { reports, error };
+  }
   // Resolver/build/runner failures can happen before any per-repository evidence exists.
   reports.push({
     key: "<!-- pi-compatibility:infrastructure -->",
@@ -182,7 +194,7 @@ function canaryReports(directory, conclusion, runUrl) {
     title: "Pi compatibility: fleet qualification infrastructure",
     body: `<!-- pi-compatibility:infrastructure -->\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}. ${invalid ? diagnostic : ""} A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
   });
-  return { reports, error: invalid ? diagnostic : undefined };
+  return { reports, error };
 }
 
 async function main() {
@@ -198,7 +210,8 @@ async function main() {
     "Canary reports belong in the automation repository",
   );
   const runUrl = `https://github.com/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)}`;
-  const { reports, error } = canaryReports(directory, conclusion, runUrl);
+  const selection = process.env.CANARY_REPOSITORY ?? "all";
+  const { reports, error } = canaryReports(directory, conclusion, runUrl, selection);
   if (error !== undefined) {
     console.error(error);
     process.exitCode = 1;
@@ -287,6 +300,7 @@ async function main() {
     );
   }
   const canRetire =
+    selection === "all" &&
     error === undefined &&
     present(defaultBranch) &&
     process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;

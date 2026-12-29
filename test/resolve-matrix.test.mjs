@@ -37,6 +37,7 @@ async function resolveFixture(
   const env = {
     REPOSITORY: "all",
     ALLOW_UNLISTED: undefined,
+    DOCS_ONLY: undefined,
     HOST: undefined,
     SOURCE_REF: undefined,
     OFFICIAL_VERSION: undefined,
@@ -319,10 +320,30 @@ await test("static gates run once per frozen source only for complete split cont
       ref: sourceSha,
       os: "ubuntu-latest",
     },
-    { repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "macos-latest" },
+    { repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "ubuntu-latest" },
   ]);
+  assert.deepEqual(platformLabels(result.lanes, "macuse"), ["macos-latest/26", "macos-latest/26"]);
   assert.equal(result.lanes.filter((lane) => lane.hasStatic === true).length, 6);
   assert.ok(result.lanes.every((lane) => lane.hasStatic === (lane.repo !== "pi-fitch-kit")));
+});
+
+await test("docs-only resolves just the static job at the selected commit without fetching either host", async (t) => {
+  const env = { DOCS_ONLY: "true", REPOSITORY: "fitchmultz/macuse", SOURCE_REF: sourceSha };
+  const scripts = { "check:static": "lint", "check:runtime": "test" };
+  const result = await resolveFixture(t, env, { manifests: { macuse: { scripts } } });
+  assert.ifError(result.error);
+  assert.deepEqual(result.requests, [
+    `https://api.github.com/repos/fitchmultz/macuse/commits/${sourceSha}`,
+    `https://api.github.com/repos/fitchmultz/macuse/contents/package.json?ref=${sourceSha}`,
+  ]);
+  assert.deepEqual(result.outputs.matrix, '{"include":[]}');
+  assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"]))).include, [
+    { repo: "macuse", repository: env.REPOSITORY, ref: sourceSha, os: "ubuntu-latest" },
+  ]);
+
+  const missing = await resolveFixture(t, env);
+  assert.match(missing.error?.message ?? "", /macuse.*check:static/);
+  assert.deepEqual(missing.outputs, {});
 });
 
 await test("official-only selection preserves every official lane without resolving the fork", async (t) => {
@@ -425,12 +446,21 @@ await test("unlisted caller repositories derive lanes from their own package.jso
           name: "@fitchmultz/pi-mac-only",
           private: true,
           os: ["darwin"],
+          scripts: { "check:static": "lint", "check:runtime": "test" },
           pi: { extensions: ["./index.ts"] },
         },
       },
     },
   );
   passed(mac);
+  assert.deepEqual(readRecord(JSON.parse(string(mac.outputs["static-matrix"]))).include, [
+    {
+      repo: "pi-mac-only",
+      repository: "fitchmultz/pi-mac-only",
+      ref: sourceSha,
+      os: "macos-latest",
+    },
+  ]);
   assert.deepEqual(
     mac.lanes.map(({ os, node, host }) => ({ os, node, host })),
     [
