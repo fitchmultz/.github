@@ -604,3 +604,34 @@ jobs:
           path: qualification-receipt.json
           if-no-files-found: error
           retention-days: 14
+
+  prune-fork-host:
+    name: Prune fork host artifact
+    needs: [resolve, fork-package, qualify-fork]
+    if: >-
+      ${{ !cancelled() && inputs.fork-artifact == '' &&
+      needs.fork-package.result == 'success' &&
+      needs.qualify-fork.result == 'success' && (
+        toJSON(github.event.repository.private) == 'false' || (
+          github.event.repository.private == true &&
+          vars.SELF_HOSTED_RUNNERS == 'true' &&
+          contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+          contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+          (
+            (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+            github.event_name == 'workflow_dispatch' ||
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name != '' &&
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+          )
+        )
+      ) }}
+    runs-on: *linux-runner
+    steps:
+      - name: Prune temporary fork host artifact
+        uses: geekyeggo/delete-artifact@176a747ab7e287e3ff4787bf8a148716375ca118 # v6.0.0
+        continue-on-error: true
+        with:
+          name: fork-host-${{ needs.resolve.outputs.fork-ref }}
+          failOnError: false

@@ -88,6 +88,30 @@ await test("fork-package cache keys hash every pack-fork script input instead of
   }
 });
 
+await test("prune-fork-host removes only its own fork-host artifact in parallel once fork lanes succeed without delaying compatibility or elevating permissions", () => {
+  const workflow = readFileSync(
+    new URL("../.github/workflows/pi-compatibility.yml", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(workflow, /^\s*actions:\s*write\b/m);
+  const compatibility = workflow.split("\n  compatibility:\n")[1]?.split(/\n  \w[^ ]*:\n/)[0];
+  assert.ok(compatibility !== undefined);
+  assert.doesNotMatch(compatibility, /delete-artifact/);
+  const prune = workflow.split("\n  prune-fork-host:\n")[1]?.split(/\n  \w[^ ]*:\n/)[0];
+  assert.ok(prune !== undefined);
+  assert.doesNotMatch(prune, /^\s*permissions:/m);
+  assert.match(prune, /^\s+needs:\s+\[resolve, fork-package, qualify-fork\]$/m);
+  assert.match(prune, /^\s+runs-on:\s+\*linux-runner$/m);
+  assert.match(prune, /uses:\s+geekyeggo\/delete-artifact@[a-f0-9]{40}\b/);
+  assert.match(prune, /^\s+continue-on-error:\s+true$/m);
+  assert.match(prune, /^\s+name:\s+fork-host-\$\{\{\s*needs\.resolve\.outputs\.fork-ref\s*\}\}$/m);
+  assert.match(prune, /^\s+failOnError:\s+false$/m);
+  assert.match(
+    prune.replaceAll(/\s+/g, " "),
+    /if: >- \$\{\{ !cancelled\(\) && inputs\.fork-artifact == '' && needs\.fork-package\.result == 'success' && needs\.qualify-fork\.result == 'success' && \(/,
+  );
+});
+
 const gate = {
   SCOPE: "success",
   HOSTS: "success",
