@@ -6,7 +6,15 @@ import { join } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
 import { codingAgent, readRecord, records, string } from "../scripts/common.mjs";
+import { resolveMatrix } from "../scripts/resolve-matrix.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
+
+/** @import { FleetEntry } from "../scripts/common.mjs" */
+/**
+ * @typedef {{official?:boolean, fault?:string, main?:object, mainStatus?:number,
+ *   manifests?:Record<string,object>, inventory?:readonly FleetEntry[],
+ *   pullRequest?:(url: URL) => Response}} FixtureOptions
+ */
 
 const sourceSha = "a".repeat(40);
 const forkSha = "b".repeat(40);
@@ -25,11 +33,19 @@ function applyEnvironment(environment) {
 }
 // Execute the actual script, including environment parsing and GITHUB_OUTPUT writes.
 // Only external HTTP is replaced; no matrix-selection logic is reimplemented here.
-/** @param {import("node:test").TestContext} t @param {NodeJS.ProcessEnv} [environment] @param {{official?:boolean,fault?:string,main?:object,mainStatus?:number,manifests?:Record<string,object>}} [options] */
+/** @param {import("node:test").TestContext} t @param {NodeJS.ProcessEnv} [environment] @param {FixtureOptions} [options] */
 async function resolveFixture(
   t,
   environment = {},
-  { official = true, fault, main = { sha: mainSha }, mainStatus = 200, manifests = {} } = {},
+  {
+    official = true,
+    fault,
+    main = { sha: mainSha },
+    mainStatus = 200,
+    manifests = {},
+    inventory,
+    pullRequest,
+  } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "pi-resolve-"));
   const output = join(root, "output");
@@ -39,6 +55,10 @@ async function resolveFixture(
     ALLOW_UNLISTED: undefined,
     DOCS_ONLY: undefined,
     HOST: undefined,
+    EVENT: undefined,
+    PR_NUMBER: undefined,
+    PLATFORMS: undefined,
+    FLEET_RUN: undefined,
     SOURCE_REF: undefined,
     OFFICIAL_VERSION: undefined,
     FORK_REF: undefined,
@@ -60,10 +80,15 @@ async function resolveFixture(
     if (response) {
       return response;
     }
-    const { hostname, pathname } = new URL(url);
-    assert.equal(hostname, "api.github.com");
+    const parsed = new URL(url);
+    assert.equal(parsed.hostname, "api.github.com");
+    const { pathname } = parsed;
     if (String(url) === mainUrl) {
       return Response.json(main, { status: mainStatus });
+    }
+    if (pathname.includes("/pulls/")) {
+      assert.ok(pullRequest, `Unexpected pull request lookup: ${String(url)}`);
+      return pullRequest(parsed);
     }
     const match = pathname.match(
       /^\/repos\/fitchmultz\/([^/]+)\/(commits\/[^/]+|contents\/package\.json)$/,
@@ -74,13 +99,13 @@ async function resolveFixture(
     );
     const manifest = manifests[match[1]];
     assert.ok(
-      fleet.some((entry) => entry.repo === match[1]) || manifest,
+      (inventory ?? fleet).some((entry) => entry.repo === match[1]) || manifest,
       `Unexpected GitHub request: ${String(url)}`,
     );
     if (match[2].startsWith("commits/")) {
       return Response.json({ sha: sourceSha, commit: { tree: { sha: "d".repeat(40) } } });
     }
-    assert.equal(new URL(url).searchParams.get("ref"), sourceSha);
+    assert.equal(parsed.searchParams.get("ref"), sourceSha);
     if (manifest) {
       return Response.json({ content: Buffer.from(JSON.stringify(manifest)).toString("base64") });
     }
@@ -93,11 +118,14 @@ async function resolveFixture(
   const log = t.mock.method(console, "log", () => {
     /* Capture CLI output through GITHUB_OUTPUT. */
   });
+  const warn = t.mock.method(console, "warn", () => {
+    /* Expected scoped-PR lookup errors retain macOS. */
+  });
   try {
     applyEnvironment(env);
     let error;
     try {
-      await import(`../scripts/resolve-matrix.mjs?fixture=${encodeURIComponent(root)}`);
+      await resolveMatrix(inventory);
     } catch (caught) {
       assert.ok(caught instanceof Error);
       error = caught;
@@ -119,6 +147,7 @@ async function resolveFixture(
   } finally {
     fetch.mock.restore();
     log.mock.restore();
+    warn.mock.restore();
     applyEnvironment(previous);
     rmSync(root, { recursive: true, force: true });
   }
@@ -198,7 +227,7 @@ await test("default and explicit both preserve all fleet repositories and requir
   assert.equal(result.requests.filter((url) => url.endsWith("/SHA256SUMS")).length, 1);
 });
 
-await test("fork reverse dependencies preserve all 14 required fork lanes without any official npm or CLI lookup", async (t) => {
+await test("fork reverse dependencies preserve all required fork lanes without any official npm or CLI lookup", async (t) => {
   const both = await resolveFixture(t);
   const fork = await resolveFixture(
     t,
@@ -367,6 +396,268 @@ await test("invalid host selectors fail closed before fetching or emitting outpu
     assert.deepEqual(result.outputs, {});
     assert.deepEqual(result.requests, []);
   }
+});
+
+const scopedInventory = [
+  {
+    repo: "pi-fitch-kit",
+    extraPlatforms: ["macos-latest"],
+    darwinPaths: ["native/**/*.swift", ".github/workflows/native.yml", "package-lock.json"],
+  },
+];
+const prEnvironment = {
+  REPOSITORY: "fitchmultz/pi-fitch-kit",
+  EVENT: "pull_request",
+  PR_NUMBER: "42",
+  SOURCE_REF: sourceSha,
+};
+const pullUrl = "https://api.github.com/repos/fitchmultz/pi-fitch-kit/pulls/42";
+const linuxLanes = ["ubuntu-latest/26", "ubuntu-latest/26"];
+const allLanes = [...linuxLanes, "macos-latest/26", "macos-latest/26"];
+const docsPage = Array.from({ length: 100 }, (_, index) => ({
+  filename: `docs/${index}.md`,
+}));
+
+/** @param {number} page */
+const filesUrl = (page) => `${pullUrl}/files?per_page=100&page=${page}`;
+
+/** @param {object[]} files @param {number} nextPage */
+const nextFiles = (files, nextPage) =>
+  Response.json(files, { headers: { link: `<${filesUrl(nextPage)}>; rel="next"` } });
+
+await test("platform overrides filter runtime lanes only, without fetching PR files", async (t) => {
+  for (const PLATFORMS of ["linux", "all"]) {
+    const result = await resolveFixture(
+      t,
+      { ...prEnvironment, PLATFORMS },
+      {
+        inventory: scopedInventory,
+      },
+    );
+    passed(result);
+    assert.deepEqual(
+      platformLabels(result.lanes, "pi-fitch-kit"),
+      PLATFORMS === "linux" ? linuxLanes : allLanes,
+    );
+    assert.ok(result.requests.every((url) => !url.includes("/pulls/")));
+  }
+
+  const linuxFleet = await resolveFixture(
+    t,
+    { REPOSITORY: "all", PLATFORMS: "linux", FLEET_RUN: "true" },
+    { manifests: { macuse: { scripts: { "check:static": "lint", "check:runtime": "test" } } } },
+  );
+  passed(linuxFleet);
+  assert.equal(linuxFleet.lanes.length, 22);
+  assert.deepEqual(platformLabels(linuxFleet.lanes, "macuse"), []);
+  assert.deepEqual(
+    records(readRecord(JSON.parse(string(linuxFleet.outputs["static-matrix"]))).include),
+    [{ repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "ubuntu-latest" }],
+  );
+});
+
+await test("automation PRs keep primary macOS lanes without dropping extras from full fleet runs", async (t) => {
+  const scoped = await resolveFixture(t, {
+    PLATFORMS: "fleet-pr",
+    EVENT: "pull_request",
+    FLEET_RUN: "true",
+  });
+  const all = await resolveFixture(t, {
+    PLATFORMS: "all",
+    EVENT: "workflow_dispatch",
+    FLEET_RUN: "true",
+  });
+  passed(scoped);
+  passed(all);
+  assert.equal(scoped.lanes.length, 24);
+  assert.equal(all.lanes.length, 28);
+  assert.deepEqual(platformLabels(scoped.lanes, "macuse"), ["macos-latest/26", "macos-latest/26"]);
+  for (const repo of ["pi-subagents", "pi-apply-edits"]) {
+    assert.deepEqual(platformLabels(scoped.lanes, repo), linuxLanes);
+    assert.deepEqual(platformLabels(all.lanes, repo), allLanes);
+  }
+});
+
+await test("an unsplit macOS-only package cannot qualify with an empty runtime matrix", async (t) => {
+  const inventory = [{ repo: "pi-fitch-kit", os: "macos-latest", darwinPaths: ["native/**"] }];
+  const options = {
+    inventory,
+    /** @param {URL} url */
+    pullRequest: (url) =>
+      url.href === filesUrl(1)
+        ? Response.json([{ filename: "docs/README.md" }])
+        : Response.json({ changed_files: 1, merge_commit_sha: sourceSha }),
+  };
+  const auto = await resolveFixture(t, prEnvironment, options);
+  passed(auto);
+  assert.deepEqual(platformLabels(auto.lanes, "pi-fitch-kit"), [
+    "macos-latest/26",
+    "macos-latest/26",
+  ]);
+
+  const linux = await resolveFixture(t, { ...prEnvironment, PLATFORMS: "linux" }, options);
+  assert.match(linux.error?.message ?? "", /No qualification jobs .* with platforms: linux/);
+  assert.deepEqual(linux.outputs, {});
+});
+
+await test("invalid platform selectors fail before resolving hosts or emitting outputs", async (t) => {
+  for (const PLATFORMS of ["", "Linux", "macos", "all ", "none"]) {
+    const result = await resolveFixture(t, { PLATFORMS });
+    assert.match(result.error?.message ?? "", /Platforms must be auto, all, linux or fleet-pr/);
+    assert.deepEqual(result.outputs, {});
+    assert.deepEqual(result.requests, []);
+  }
+});
+
+await test("auto retains configured macOS lanes outside caller PRs or without a Darwin path list", async (t) => {
+  for (const environment of [
+    { EVENT: "push" },
+    { EVENT: "schedule" },
+    { EVENT: "workflow_call" },
+    { EVENT: "workflow_dispatch" },
+    { FLEET_RUN: "true" },
+    { PR_NUMBER: "" },
+  ]) {
+    const result = await resolveFixture(
+      t,
+      { ...prEnvironment, ...environment, PLATFORMS: "auto" },
+      { inventory: scopedInventory },
+    );
+    passed(result);
+    assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), allLanes);
+    assert.ok(result.requests.every((url) => !url.includes("/pulls/")));
+  }
+
+  const macuse = await resolveFixture(t, { ...prEnvironment, REPOSITORY: "fitchmultz/macuse" });
+  passed(macuse);
+  assert.deepEqual(platformLabels(macuse.lanes, "macuse"), ["macos-latest/26", "macos-latest/26"]);
+  assert.ok(macuse.requests.every((url) => !url.includes("/pulls/")));
+});
+
+await test("auto restores both macOS lanes for Darwin changes on later PR pages, including renames out of native paths", async (t) => {
+  for (const match of [
+    { filename: "native/cli/runner.swift", status: "removed" },
+    {
+      filename: "docs/moved.md",
+      previous_filename: ".github/workflows/native.yml",
+      status: "renamed",
+    },
+    { filename: "package-lock.json" },
+  ]) {
+    const result = await resolveFixture(t, prEnvironment, {
+      inventory: scopedInventory,
+      pullRequest: (url) => {
+        if (url.href === filesUrl(1)) {
+          return nextFiles(docsPage, 2);
+        }
+        assert.equal(url.href, filesUrl(2));
+        return Response.json([match]);
+      },
+    });
+    passed(result);
+    assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), allLanes);
+    assert.deepEqual(
+      result.requests.filter((url) => url.includes("/pulls/")),
+      [filesUrl(1), filesUrl(2)],
+    );
+  }
+});
+
+await test("auto skips macOS only with a complete non-matching PR file list for the tested commit", async (t) => {
+  const result = await resolveFixture(t, prEnvironment, {
+    inventory: scopedInventory,
+    pullRequest: (url) => {
+      if (url.href === filesUrl(1)) {
+        return nextFiles(docsPage, 2);
+      }
+      if (url.href === filesUrl(2)) {
+        return Response.json([{ filename: "native/cli/README.md" }]);
+      }
+      assert.equal(url.href, pullUrl);
+      return Response.json({ changed_files: 101, merge_commit_sha: sourceSha });
+    },
+  });
+  passed(result);
+  assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), linuxLanes);
+  assert.deepEqual(
+    result.requests.filter((url) => url.includes("/pulls/")),
+    [filesUrl(1), filesUrl(2), pullUrl],
+  );
+});
+
+await test("auto matches wildcard Darwin paths through hidden files and directories", async (t) => {
+  /** @type {[string, string][]} */
+  const cases = [
+    ["native/**/*.swift", "native/.hidden/a.swift"],
+    ["native/*.swift", "native/.helper.swift"],
+    ["**", ".github/workflows/a.yml"],
+  ];
+  for (const [pattern, filename] of cases) {
+    const result = await resolveFixture(t, prEnvironment, {
+      inventory: [
+        { repo: "pi-fitch-kit", extraPlatforms: ["macos-latest"], darwinPaths: [pattern] },
+      ],
+      pullRequest: (url) =>
+        url.href === filesUrl(1)
+          ? Response.json([{ filename }])
+          : Response.json({ changed_files: 1, merge_commit_sha: sourceSha }),
+    });
+    passed(result);
+    assert.deepEqual(
+      platformLabels(result.lanes, "pi-fitch-kit"),
+      allLanes,
+      `${pattern}: ${filename}`,
+    );
+  }
+});
+
+await test("auto keeps macOS when PR file evidence is unavailable, truncated, or stale", async (t) => {
+  /** @type {[string, (url:URL) => Response][]} */
+  const responses = [
+    ["unavailable", () => Response.json({ message: "Resource not accessible" }, { status: 403 })],
+    ["empty", () => Response.json([])],
+    [
+      "missing previous name",
+      () => Response.json([{ filename: "docs/moved.md", status: "renamed" }]),
+    ],
+    [
+      "truncated",
+      (url) =>
+        url.href === filesUrl(1)
+          ? Response.json(docsPage)
+          : Response.json({ changed_files: 101, merge_commit_sha: sourceSha }),
+    ],
+    [
+      "newer PR commit",
+      (url) =>
+        url.href === filesUrl(1)
+          ? Response.json(docsPage)
+          : Response.json({
+              changed_files: 100,
+              merge_commit_sha: mainSha,
+              head: { sha: forkSha },
+            }),
+    ],
+  ];
+  for (const [name, pullRequest] of responses) {
+    const result = await resolveFixture(t, prEnvironment, {
+      inventory: scopedInventory,
+      pullRequest,
+    });
+    passed(result);
+    assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), allLanes, name);
+  }
+
+  const capped = await resolveFixture(t, prEnvironment, {
+    inventory: scopedInventory,
+    pullRequest: (url) => {
+      const page = Number(url.searchParams.get("page"));
+      return page === 30 ? Response.json(docsPage) : nextFiles(docsPage, page + 1);
+    },
+  });
+  passed(capped);
+  assert.deepEqual(platformLabels(capped.lanes, "pi-fitch-kit"), allLanes);
+  assert.equal(capped.requests.filter((url) => url.includes("/pulls/")).length, 30);
 });
 
 await test("failed or invalid maintained-main resolution emits no qualification outputs", async (t) => {

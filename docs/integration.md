@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or private repositories (whose `kind` and `os` derive from `package.json` when `repository` input is omitted). Private repositories fail closed unless `vars.SELF_HOSTED_RUNNERS == 'true'` on a trusted same-repo event: unadmitted runs skip all jobs (leaving the required `compatibility` check absent rather than green), while admitted private runs execute on `["self-hosted", "Linux", "home-linux-isolated"]` and `["self-hosted", "macOS", "ARM64"]`.
+Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or private repositories (whose `kind` and `os` derive from `package.json` when `repository` input is omitted). Private repositories fail closed unless `vars.SELF_HOSTED_RUNNERS == 'true'` on a trusted same-repo event: unadmitted runs skip all jobs (leaving the required `compatibility` check absent rather than green), while admitted private runs execute on `["self-hosted", "Linux", "home-linux-isolated"]` and `["self-hosted", "macOS", "ARM64"]`. Ordinary private compatibility runs build the fork in each fork lane and do not upload GitHub artifacts.
 
 ## Connect a repository
 
@@ -34,6 +34,8 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
    ```
 
 3. Require the successful `compatibility` aggregate check in branch protection. See [qualification](qualification.md) for host lanes/budgets and [npm releases](npm-releases.md) for automatic publishing.
+
+To scope macOS on PRs for a repository that has shared macOS lanes, list its Darwin-sensitive paths in `fleet.json` as `darwinPaths` and add `pull-requests: read` alongside `contents: read` in the caller. Leave `platforms` at its `auto` default. If the API cannot verify the PR file list, or the repository has no `darwinPaths` list, the workflow retains its configured macOS lanes. Use `platforms: all` to force full platform coverage or `platforms: linux` for an intentionally Linux-only runtime run.
 
 ## Engineering baseline
 
