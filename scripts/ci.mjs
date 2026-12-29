@@ -8,8 +8,8 @@ const help = `Usage:
   node scripts/ci.mjs check
 
 scope compares immutable Git commits (the merge base for a PR), prints JSON,
-and writes fleet-required=true|false plus fleet-repository=all|<repos>|"" to
-GITHUB_OUTPUT when set.
+and writes fleet-required=true|false, fleet-repository=all|<repos>|"", and
+fleet-platforms=all|fleet-pr|linux to GITHUB_OUTPUT when set.
 Manual dispatch always requires the full fleet and needs no base/head.
 check requires SCOPE, HOSTS, TESTS and CONFIGURATION=success, plus an explicit
 FLEET_REQUIRED=true|false and FLEET=success (or skipped only when not required, or intentionally
@@ -27,6 +27,12 @@ Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or fail
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
 const smokeRepo = "pi-fitch-kit";
+const linuxOnlyFleetPaths = new Set([
+  ".github/actions/setup-linux-dns/action.yml",
+  "scripts/apt-install.sh",
+  "scripts/install-baseline-tools.sh",
+  "scripts/setup-linux-dns.sh",
+]);
 const nonFleetExact = new Set([
   "AGENTS.md",
   "README.md",
@@ -65,6 +71,10 @@ const nonFleetPath = (path) =>
   path.startsWith("test/");
 /** @param {string} path */
 const ciWiringPath = (path) => path === ".github/workflows/ci.yml" || path === "scripts/ci.mjs";
+/** @param {string} path */
+const fullFleetPath = (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json";
+/** @param {string} path */
+const darwinFleetPath = (path) => fullFleetPath(path) && !linuxOnlyFleetPaths.has(path);
 
 /** @param {Record<string,unknown>&{repo:string}} entry */
 function compatibilityEntry({
@@ -76,6 +86,7 @@ function compatibilityEntry({
   staticOs,
   nodes,
   extraPlatforms,
+  darwinPaths,
   contractTimeoutMs,
 }) {
   return {
@@ -87,6 +98,7 @@ function compatibilityEntry({
     staticOs,
     nodes,
     extraPlatforms,
+    darwinPaths,
     contractTimeoutMs,
   };
 }
@@ -136,12 +148,18 @@ function diffFleet(before, head) {
     return "all";
   }
   const beforeMap = new Map(beforeFleet.map((entry) => [entry.repo, entry]));
-  return headFleet
-    .filter(
-      (entry) => !beforeMap.has(entry.repo) || !isDeepStrictEqual(beforeMap.get(entry.repo), entry),
-    )
-    .map((entry) => `fitchmultz/${entry.repo}`);
+  return headFleet.filter(
+    (entry) => !beforeMap.has(entry.repo) || !isDeepStrictEqual(beforeMap.get(entry.repo), entry),
+  );
 }
+
+/** @param {unknown} os */
+const darwinRunner = (os) => typeof os === "string" && os.startsWith("macos-");
+
+/** @param {ReturnType<typeof compatibilityEntry>} entry */
+const hasDarwinLanes = ({ os, extraPlatforms }) =>
+  darwinRunner(os) ||
+  (Array.isArray(extraPlatforms) && readArray(extraPlatforms).some(darwinRunner));
 
 /** @param {{event?:string,base?:string,head?:string}} values */
 function scope(values) {
@@ -149,6 +167,7 @@ function scope(values) {
     return {
       fleetRequired: true,
       fleetRepository: "all",
+      fleetPlatforms: "all",
       reason: "Manual dispatch requires full qualification.",
       files: [],
     };
@@ -163,7 +182,13 @@ function scope(values) {
   const files = git("diff", "--name-only", "-z", "--no-renames", before, head, "--")
     .split("\0")
     .filter(Boolean);
-  return changedScope(files, before, head);
+  const fleetDiff = files.includes("fleet.json") ? diffFleet(before, head) : [];
+  const darwinEntryChanged = fleetDiff !== "all" && fleetDiff.some(hasDarwinLanes);
+  const wantsDarwin =
+    darwinEntryChanged || files.length === 0 || fleetDiff === "all" || files.some(darwinFleetPath);
+  const macPlatforms = values.event === "pull_request" && !darwinEntryChanged ? "fleet-pr" : "all";
+  const fleetPlatforms = wantsDarwin ? macPlatforms : "linux";
+  return { ...changedScope(files, fleetDiff, head), fleetPlatforms };
 }
 /** @param {string} name @param {string|undefined} value */
 function verifiedRevision(name, value) {
@@ -173,8 +198,8 @@ function verifiedRevision(name, value) {
   git("rev-parse", "--verify", `${value}^{commit}`);
   return value;
 }
-/** @param {string[]} files @param {string} before @param {string} head */
-function changedScope(files, before, head) {
+/** @param {string[]} files @param {ReturnType<typeof diffFleet>} fleetDiff @param {string} head */
+function changedScope(files, fleetDiff, head) {
   if (files.length === 0) {
     return {
       fleetRequired: true,
@@ -183,9 +208,7 @@ function changedScope(files, before, head) {
       files,
     };
   }
-  const fullFleetPaths = files.filter(
-    (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json",
-  );
+  const fullFleetPaths = files.filter(fullFleetPath);
   if (fullFleetPaths.length > 0) {
     const paths = fullFleetPaths.map((path) => JSON.stringify(path)).join(", ");
     return {
@@ -195,28 +218,25 @@ function changedScope(files, before, head) {
       files,
     };
   }
-  return targetFleet(files, before, head);
+  return targetFleet(files, fleetDiff, head);
 }
-/** @param {string[]} files @param {string} before @param {string} head */
-function targetFleet(files, before, head) {
+/** @param {string[]} files @param {ReturnType<typeof diffFleet>} fleetDiff @param {string} head */
+function targetFleet(files, fleetDiff, head) {
   const targeted = new Set();
   const reasons = [];
-  if (files.includes("fleet.json")) {
-    const fleetDiff = diffFleet(before, head);
-    if (fleetDiff === "all") {
-      return {
-        fleetRequired: true,
-        fleetRepository: "all",
-        reason: "fleet.json could not be compared across revisions, so the full fleet is required.",
-        files,
-      };
-    }
-    for (const repo of fleetDiff) {
-      targeted.add(repo);
-    }
-    if (fleetDiff.length > 0) {
-      reasons.push(`fleet.json compatibility entries changed (${fleetDiff.join(", ")})`);
-    }
+  if (fleetDiff === "all") {
+    return {
+      fleetRequired: true,
+      fleetRepository: "all",
+      reason: "fleet.json could not be compared across revisions, so the full fleet is required.",
+      files,
+    };
+  }
+  for (const { repo } of fleetDiff) {
+    targeted.add(`fitchmultz/${repo}`);
+  }
+  if (targeted.size > 0) {
+    reasons.push(`fleet.json compatibility entries changed (${[...targeted].join(", ")})`);
   }
   const wiringPaths = targeted.size === 0 ? files.filter(ciWiringPath) : [];
   if (wiringPaths.length > 0) {
@@ -307,11 +327,17 @@ function reportScope(plan) {
   if (process.env.GITHUB_OUTPUT !== undefined && process.env.GITHUB_OUTPUT !== "") {
     appendFileSync(
       process.env.GITHUB_OUTPUT,
-      `fleet-required=${plan.fleetRequired}\nfleet-repository=${plan.fleetRepository}\n`,
+      `fleet-required=${plan.fleetRequired}\nfleet-repository=${plan.fleetRepository}\nfleet-platforms=${plan.fleetPlatforms}\n`,
     );
   }
   console.log(JSON.stringify(plan, null, 2));
-  return `Fleet required: **${plan.fleetRequired}**${plan.fleetRepository !== "" ? ` (\`${plan.fleetRepository}\`)` : ""}. ${plan.reason}`;
+  let runnerScope = "Linux only";
+  if (plan.fleetPlatforms === "fleet-pr") {
+    runnerScope = "Linux and primary macOS lanes";
+  } else if (plan.fleetPlatforms === "all") {
+    runnerScope = "all configured platforms";
+  }
+  return `Fleet required: **${plan.fleetRequired}**${plan.fleetRepository !== "" ? ` (\`${plan.fleetRepository}\`; ${runnerScope})` : ""}. ${plan.reason}`;
 }
 function main() {
   const { values, positionals } = parseArgs({

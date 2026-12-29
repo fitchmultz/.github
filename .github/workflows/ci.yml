@@ -29,6 +29,7 @@ jobs:
     outputs:
       fleet-required: ${{ steps.scope.outputs.fleet-required }}
       fleet-repository: ${{ steps.scope.outputs.fleet-repository }}
+      fleet-platforms: ${{ steps.scope.outputs.fleet-platforms }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +68,7 @@ jobs:
           PM="$(node -p 'require("./package.json").packageManager')"
           # Install with the target npm itself: an older npm cannot replace itself across majors in place.
           npm exec --yes --package="$PM" -- npm install --global "$PM"
+      - run: npm ci --omit=dev --ignore-scripts --no-audit
       - run: npm test
       - if: needs.hosts.result == 'success' && needs.hosts.outputs.official-installer-sha256 != ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -135,6 +137,7 @@ jobs:
     uses: ./.github/workflows/pi-compatibility.yml
     with:
       repository: ${{ needs.scope.outputs.fleet-repository }}
+      platforms: ${{ needs.scope.outputs.fleet-platforms }}
       official-version: ${{ needs.hosts.outputs.official-version }}
       official-installer-sha256: ${{ needs.hosts.outputs.official-installer-sha256 }}
       fork-ref: ${{ needs.hosts.outputs.fork-ref }}
