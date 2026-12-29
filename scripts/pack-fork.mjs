@@ -136,6 +136,7 @@ function* declarationTokens(text) {
       offset = templatePart.lastIndex;
       if (part[1] === "${") {
         interpolationDepths.push(0);
+        yield "${";
       }
     } else if (depth !== undefined && (token === "{" || token === "}")) {
       interpolationDepths[interpolationDepths.length - 1] = depth + (token === "{" ? 1 : -1);
@@ -158,45 +159,146 @@ function referencePath(comment) {
   return null;
 }
 
-/** @param {readonly string[]} recent */
-function expectsModuleSpecifier(recent) {
-  switch (recent.at(-1) ?? "") {
-    case "from":
-    case "module":
+/** @param {string | undefined} token */
+function stringLiteral(token) {
+  return token !== undefined && /^["']/.test(token) ? token : null;
+}
+
+/** @param {string | undefined} token */
+function identifier(token) {
+  return token !== undefined && /^(?:[$_\p{ID_Start}]|\\u)/u.test(token);
+}
+
+/** @param {readonly string[]} tokens @param {number} start */
+function afterNamedBindings(tokens, start) {
+  if (tokens[start] === "{") {
+    const end = tokens.indexOf("}", start + 1);
+    return end === -1 ? start : end + 1;
+  }
+  return tokens[start] === "*" ? start + (tokens[start + 1] === "as" ? 3 : 1) : start;
+}
+
+/** @param {readonly string[]} tokens @param {number} start */
+function fromClause(tokens, start) {
+  return tokens[start] === "from" ? stringLiteral(tokens[start + 1]) : null;
+}
+
+/** @param {readonly string[]} tokens @param {number} start */
+function importClause(tokens, start) {
+  if (!identifier(tokens[start])) {
+    return fromClause(tokens, afterNamedBindings(tokens, start));
+  }
+  const next = tokens[start + 1];
+  if (next === "=" && tokens[start + 2] === "require" && tokens[start + 3] === "(") {
+    return stringLiteral(tokens[start + 4]);
+  }
+  if (next === ",") {
+    return fromClause(tokens, afterNamedBindings(tokens, start + 2));
+  }
+  return fromClause(tokens, start + 1);
+}
+
+/** @param {readonly string[]} tokens @param {number} index */
+function moduleClause(tokens, index) {
+  const start = index + 1;
+  const next = tokens[start];
+  switch (tokens[index] ?? "") {
     case "import":
-      return true;
-    case "(":
       return (
-        recent.at(-2) === "import" ||
-        (recent.at(-2) === "require" &&
-          recent.at(-3) === "=" &&
-          (recent.at(-5) === "import" || (recent.at(-5) === "type" && recent.at(-6) === "import")))
+        stringLiteral(next) ??
+        importClause(tokens, start) ??
+        (next === "type" || next === "defer" || next === "source"
+          ? importClause(tokens, start + 1)
+          : null)
       );
+    case "export": {
+      const bindings = next === "type" ? start + 1 : start;
+      const end = afterNamedBindings(tokens, bindings);
+      return end !== bindings ? fromClause(tokens, end) : null;
+    }
     default:
-      return false;
+      return null;
+  }
+}
+
+/** @param {readonly string[]} tokens @param {number} index */
+function ambientBlock(tokens, index) {
+  const keyword = tokens[index];
+  if (keyword === "global" && tokens[index - 1] === "declare") {
+    return { body: index + 1, specifier: null };
+  }
+  if (keyword !== "module" && keyword !== "namespace") {
+    return null;
+  }
+  const name = tokens[index + 1];
+  const specifier = keyword === "module" ? stringLiteral(name) : null;
+  let body = index + 2;
+  if (specifier === null) {
+    if (!identifier(name)) {
+      return null;
+    }
+    while (tokens[body] === "." && identifier(tokens[body + 1])) {
+      body += 2;
+    }
+  }
+  return { body, specifier };
+}
+
+/** @param {readonly string[]} tokens */
+function* moduleSpecifiers(tokens) {
+  // Only the file and ambient module blocks contain declaration statements.
+  const statementScopes = [true];
+  let moduleBody = -1;
+  for (const [index, token] of tokens.entries()) {
+    if (token === "{" || token === "${") {
+      statementScopes.push(index === moduleBody);
+      continue;
+    }
+    if (token === "}") {
+      statementScopes.pop();
+      continue;
+    }
+    if (token === "import" && tokens[index + 1] === "(" && tokens[index - 1] !== ".") {
+      const specifier = stringLiteral(tokens[index + 2]);
+      if (specifier !== null) {
+        yield specifier;
+      }
+      continue;
+    }
+    if (statementScopes.at(-1) !== true) {
+      continue;
+    }
+    const ambient = ambientBlock(tokens, index);
+    if (ambient !== null) {
+      moduleBody = ambient.body;
+      if (ambient.specifier !== null) {
+        yield ambient.specifier;
+      }
+    }
+    const specifier = moduleClause(tokens, index);
+    if (specifier !== null) {
+      yield specifier;
+    }
   }
 }
 
 /** @param {string} text @returns {Generator<{ specifier: string, reference: boolean }>} */
 function* declarationSpecifiers(text) {
   /** @type {string[]} */
-  const recent = [];
+  const tokens = [];
   for (const token of declarationTokens(text)) {
     if (token.startsWith("//") || token.startsWith("/*") || token.startsWith("#!")) {
       // Triple-slash references are only directives before the first code token.
-      const specifier = recent.length === 0 ? referencePath(token) : null;
+      const specifier = tokens.length === 0 ? referencePath(token) : null;
       if (specifier !== null) {
         yield { specifier, reference: true };
       }
-      continue;
+    } else {
+      tokens.push(token);
     }
-    if (/^["']/.test(token) && expectsModuleSpecifier(recent)) {
-      yield { specifier: decodeSpecifier(token), reference: false };
-    }
-    recent.push(token);
-    if (recent.length > 6) {
-      recent.shift();
-    }
+  }
+  for (const specifier of moduleSpecifiers(tokens)) {
+    yield { specifier: decodeSpecifier(specifier), reference: false };
   }
 }
 

@@ -306,6 +306,23 @@ await test("pack-fork packs only the pinned source and native production lock fr
     );
   });
 
+  await t.test("allows newline-separated properties named from, module, and import", () => {
+    const properties = [
+      '  template: `prefix-${"label"}`',
+      "  from",
+      '  "../../example/from": string',
+      "  module",
+      '  "../../example/module": string',
+      "  import",
+      '  "../../example/import": string',
+    ].join("\n");
+    withDeclaration(
+      "dist/keyword-properties.d.ts",
+      `export interface Options {\n${properties}\n}\nexport type Settings = {\n${properties}\n};`,
+      () => exec(process.execPath, [cli, "fork", "keyword-properties", ref]),
+    );
+  });
+
   for (const [index, { kind, file, declaration, specifier }] of [
     {
       kind: "an import type with comment trivia",
@@ -317,8 +334,20 @@ await test("pack-fork packs only the pinned source and native production lock fr
     {
       kind: "a re-export",
       file: "dist/nested/[id].d.ts",
-      declaration: "export type { Telemetry } from '../../../telemetry/dist/types.js';",
+      declaration: "export type { Telemetry }\nfrom\n'../../../telemetry/dist/types.js';",
       specifier: "../../../telemetry/dist/types.js",
+    },
+    {
+      kind: "a side-effect import",
+      file: "dist/side-effect.d.ts",
+      declaration: 'import\n"../../telemetry/dist/index.js";',
+      specifier: "../../telemetry/dist/index.js",
+    },
+    {
+      kind: "a source-phase import",
+      file: "dist/source.d.mts",
+      declaration: 'import source binary from "../../other/module.wasm";\nexport { binary };',
+      specifier: "../../other/module.wasm",
     },
     {
       kind: "an import assignment targeting a directory",
