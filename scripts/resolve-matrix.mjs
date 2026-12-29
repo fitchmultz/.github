@@ -1,7 +1,7 @@
 import fleet from "../fleet.json" with { type: "json" };
+import { minimatch } from "minimatch";
 import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
-import { posix } from "node:path";
 import {
   entryFromManifest,
   fleetLanes,
@@ -13,8 +13,8 @@ import {
 import { resolveHostTargets } from "./hosts.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
-/** @import { FleetEntry, FleetLane } from "./common.mjs" */
-/** @typedef {"auto" | "all" | "linux"} Platforms */
+/** @import { FleetEntry } from "./common.mjs" */
+/** @typedef {"auto" | "all" | "linux" | "fleet-pr"} Platforms */
 
 /** @param {readonly FleetEntry[]} inventory @param {string} requested @param {string} host */
 function selectEntries(inventory, requested, host) {
@@ -66,18 +66,17 @@ function matchesDarwinPath(file, patterns) {
   );
   return [filename, previous].some(
     (path) =>
-      typeof path === "string" && patterns.some((pattern) => posix.matchesGlob(path, pattern)),
+      typeof path === "string" &&
+      patterns.some((pattern) =>
+        minimatch(path, pattern, { dot: true, platform: "linux", nocomment: true, nonegate: true }),
+      ),
   );
 }
 
-/** @param {FleetEntry} entry @param {string} repository @param {string} ref @param {Platforms} platforms */
-async function includeDarwin(entry, repository, ref, platforms) {
-  if (platforms === "linux") {
-    return false;
-  }
+/** @param {FleetEntry} entry @param {string} repository @param {string} ref */
+async function includeDarwin(entry, repository, ref) {
   const { darwinPaths } = entry;
   if (
-    platforms === "all" ||
     process.env.EVENT !== "pull_request" ||
     process.env.FLEET_RUN === "true" ||
     darwinPaths === undefined
@@ -124,8 +123,47 @@ async function pullNeedsDarwin(path, ref, darwinPaths) {
   return true;
 }
 
-/** @param {FleetLane} lane */
-const isDarwinLane = (lane) => lane.os.startsWith("macos-");
+/** @param {string} os */
+const nonDarwin = (os) => !os.startsWith("macos-");
+
+/**
+ * @param {FleetEntry} entry
+ * @param {Parameters<typeof fleetLanes>[1]} host
+ * @param {Platforms} platforms
+ * @param {string} repository
+ * @param {string} ref
+ * @param {boolean} hasStatic
+ */
+async function platformLanes(entry, host, platforms, repository, ref, hasStatic) {
+  if (platforms === "fleet-pr") {
+    const extraPlatforms = (entry.extraPlatforms ?? []).filter(nonDarwin);
+    return fleetLanes({ ...entry, extraPlatforms }, host);
+  }
+  const lanes = fleetLanes(entry, host);
+  if (platforms === "all") {
+    return lanes;
+  }
+  const linux = lanes.filter(({ os }) => nonDarwin(os));
+  if (platforms === "linux") {
+    return linux;
+  }
+  if (linux.length === lanes.length || (linux.length === 0 && !hasStatic)) {
+    return lanes;
+  }
+  return (await includeDarwin(entry, repository, ref)) ? lanes : linux;
+}
+
+function selectedPlatforms() {
+  const platforms = process.env.PLATFORMS ?? "auto";
+  assert.ok(
+    platforms === "auto" ||
+      platforms === "all" ||
+      platforms === "linux" ||
+      platforms === "fleet-pr",
+    "Platforms must be auto, all, linux or fleet-pr",
+  );
+  return platforms;
+}
 
 /** @param {readonly FleetEntry[]} [inventory] */
 export async function resolveMatrix(inventory = fleet) {
@@ -136,11 +174,7 @@ export async function resolveMatrix(inventory = fleet) {
     host === "both" || host === "official" || host === "fork",
     "Host must be both, official or fork",
   );
-  const platforms = process.env.PLATFORMS ?? "auto";
-  assert.ok(
-    platforms === "auto" || platforms === "all" || platforms === "linux",
-    "Platforms must be auto, all or linux",
-  );
+  const platforms = selectedPlatforms();
   const selected = selectEntries(inventory, requested, host);
   assert.ok(selected.length > 0, `No applicable fleet repository: ${requested} (host: ${host})`);
   const { officialVersion, forkRef } = docsOnly
@@ -174,10 +208,9 @@ export async function resolveMatrix(inventory = fleet) {
         `${repository} needs check:static and check:runtime for docs-only qualification`,
       );
       const source = { repository, repo: entry.repo, ref };
-      let lanes = docsOnly ? [] : fleetLanes(entry, host);
-      if (lanes.some(isDarwinLane) && !(await includeDarwin(entry, repository, ref, platforms))) {
-        lanes = lanes.filter((lane) => !isDarwinLane(lane));
-      }
+      const lanes = docsOnly
+        ? []
+        : await platformLanes(entry, host, platforms, repository, ref, hasStatic);
       return {
         tree: readRecord(readRecord(commit.commit).tree).sha,
         staticJob: hasStatic
@@ -199,6 +232,10 @@ export async function resolveMatrix(inventory = fleet) {
   );
   const include = targets.flatMap((target) => target.lanes);
   const staticJobs = targets.map((target) => target.staticJob).filter(Boolean);
+  assert.ok(
+    include.length > 0 || staticJobs.length > 0,
+    `No qualification jobs for ${requested} with platforms: ${platforms}`,
+  );
   const outputs = {
     matrix: JSON.stringify({ include }),
     "static-matrix": JSON.stringify({ include: staticJobs }),

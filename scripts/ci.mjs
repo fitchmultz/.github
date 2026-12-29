@@ -9,7 +9,7 @@ const help = `Usage:
 
 scope compares immutable Git commits (the merge base for a PR), prints JSON,
 and writes fleet-required=true|false, fleet-repository=all|<repos>|"", and
-fleet-platforms=all|linux to GITHUB_OUTPUT when set.
+fleet-platforms=all|fleet-pr|linux to GITHUB_OUTPUT when set.
 Manual dispatch always requires the full fleet and needs no base/head.
 check requires SCOPE, HOSTS, TESTS and CONFIGURATION=success, plus an explicit
 FLEET_REQUIRED=true|false and FLEET=success (or skipped only when not required, or intentionally
@@ -28,11 +28,15 @@ const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
 const smokeRepo = "pi-fitch-kit";
 const sharedDarwinPaths = new Set([
+  "package.json",
+  "package-lock.json",
   "scripts/qualify.mjs",
   "scripts/pack-fork.mjs",
   "scripts/hosts.mjs",
   "scripts/select-development-host.mjs",
   "scripts/cli-probe.mjs",
+  "scripts/observer/observe.ts",
+  "scripts/observer/probe-model.mjs",
   "scripts/resolve-matrix.mjs",
   "scripts/resolve-hosts.mjs",
   "scripts/common.mjs",
@@ -40,6 +44,12 @@ const sharedDarwinPaths = new Set([
   "scripts/npm-package.mjs",
   ".github/workflows/pi-compatibility.yml",
   ".github/workflows/resolve-hosts.yml",
+]);
+const linuxOnlyFleetPaths = new Set([
+  ".github/actions/setup-linux-dns/action.yml",
+  "scripts/apt-install.sh",
+  "scripts/install-baseline-tools.sh",
+  "scripts/setup-linux-dns.sh",
 ]);
 const nonFleetExact = new Set([
   "AGENTS.md",
@@ -79,6 +89,11 @@ const nonFleetPath = (path) =>
   path.startsWith("test/");
 /** @param {string} path */
 const ciWiringPath = (path) => path === ".github/workflows/ci.yml" || path === "scripts/ci.mjs";
+/** @param {string} path */
+const fullFleetPath = (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json";
+/** @param {string} path */
+const darwinFleetPath = (path) =>
+  sharedDarwinPaths.has(path) || (fullFleetPath(path) && !linuxOnlyFleetPaths.has(path));
 
 /** @param {Record<string,unknown>&{repo:string}} entry */
 function compatibilityEntry({
@@ -187,11 +202,13 @@ function scope(values) {
     .split("\0")
     .filter(Boolean);
   const fleetDiff = files.includes("fleet.json") ? diffFleet(before, head) : [];
-  const fleetPlatforms =
-    files.some((path) => sharedDarwinPaths.has(path)) ||
-    (fleetDiff !== "all" && fleetDiff.some(hasDarwinLanes))
-      ? "all"
-      : "linux";
+  const wantsDarwin =
+    files.length === 0 ||
+    fleetDiff === "all" ||
+    fleetDiff.some(hasDarwinLanes) ||
+    files.some(darwinFleetPath);
+  const macPlatforms = values.event === "pull_request" ? "fleet-pr" : "all";
+  const fleetPlatforms = wantsDarwin ? macPlatforms : "linux";
   return { ...changedScope(files, fleetDiff, head), fleetPlatforms };
 }
 /** @param {string} name @param {string|undefined} value */
@@ -212,9 +229,7 @@ function changedScope(files, fleetDiff, head) {
       files,
     };
   }
-  const fullFleetPaths = files.filter(
-    (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json",
-  );
+  const fullFleetPaths = files.filter(fullFleetPath);
   if (fullFleetPaths.length > 0) {
     const paths = fullFleetPaths.map((path) => JSON.stringify(path)).join(", ");
     return {
@@ -337,7 +352,12 @@ function reportScope(plan) {
     );
   }
   console.log(JSON.stringify(plan, null, 2));
-  const runnerScope = plan.fleetPlatforms === "all" ? "all configured platforms" : "Linux only";
+  let runnerScope = "Linux only";
+  if (plan.fleetPlatforms === "fleet-pr") {
+    runnerScope = "Linux and primary macOS lanes";
+  } else if (plan.fleetPlatforms === "all") {
+    runnerScope = "all configured platforms";
+  }
   return `Fleet required: **${plan.fleetRequired}**${plan.fleetRepository !== "" ? ` (\`${plan.fleetRepository}\`; ${runnerScope})` : ""}. ${plan.reason}`;
 }
 function main() {

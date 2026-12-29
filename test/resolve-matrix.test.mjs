@@ -186,7 +186,7 @@ await test("default and explicit both preserve all fleet repositories and requir
     include: [],
   });
   assert.ok(result.lanes.every((lane) => lane.hasStatic === false));
-  assert.equal(result.lanes.length, 24);
+  assert.equal(result.lanes.length, 28);
   assert.deepEqual(
     [...new Set(result.lanes.map((lane) => lane.repo))],
     fleet.map((entry) => entry.repo),
@@ -209,8 +209,8 @@ await test("default and explicit both preserve all fleet repositories and requir
   assert.deepEqual(platformLabels(fork, "pi-cursor-sdk"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-agent-browser-native"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-posthorse"), ["ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "pi-subagents"), ["ubuntu-latest/26"]);
-  assert.deepEqual(platformLabels(fork, "pi-apply-edits"), ["ubuntu-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-subagents"), ["ubuntu-latest/26", "macos-latest/26"]);
+  assert.deepEqual(platformLabels(fork, "pi-apply-edits"), ["ubuntu-latest/26", "macos-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-oracle"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-zai-mcp"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "macuse"), ["macos-latest/26"]);
@@ -246,7 +246,7 @@ await test("fork reverse dependencies preserve all required fork lanes without a
     both.lanes.filter((lane) => lane.host === "fork"),
   );
   assert.equal(fork.outputs.forkRef, forkSha);
-  assert.equal(fork.lanes.length, 12);
+  assert.equal(fork.lanes.length, 14);
   assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 12);
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-posthorse"));
   assert.ok(fork.lanes.some((lane) => lane.repo === "pi-agent-skills"));
@@ -294,7 +294,7 @@ await test("resolved identities stay frozen across later jobs instead of resolvi
     SOURCE_REF: "main",
   });
   passed(result);
-  assert.equal(result.lanes.length, 24);
+  assert.equal(result.lanes.length, 28);
   assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 12);
   assert.ok(
     result.lanes
@@ -352,7 +352,7 @@ await test("static gates run once per frozen source only for complete split cont
     { repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "ubuntu-latest" },
   ]);
   assert.deepEqual(platformLabels(result.lanes, "macuse"), ["macos-latest/26", "macos-latest/26"]);
-  assert.equal(result.lanes.filter((lane) => lane.hasStatic === true).length, 4);
+  assert.equal(result.lanes.filter((lane) => lane.hasStatic === true).length, 6);
   assert.ok(result.lanes.every((lane) => lane.hasStatic === (lane.repo !== "pi-fitch-kit")));
 });
 
@@ -384,7 +384,7 @@ await test("official-only selection preserves every official lane without resolv
     official.lanes,
     both.lanes.filter((lane) => lane.host === "official"),
   );
-  assert.equal(official.lanes.length, 12);
+  assert.equal(official.lanes.length, 14);
   assert.equal(official.outputs.forkRef, "");
   assert.equal(official.requests.includes(mainUrl), false);
 });
@@ -456,10 +456,54 @@ await test("platform overrides filter runtime lanes only, without fetching PR fi
   );
 });
 
+await test("automation PRs keep primary macOS lanes without dropping extras from full fleet runs", async (t) => {
+  const scoped = await resolveFixture(t, {
+    PLATFORMS: "fleet-pr",
+    EVENT: "pull_request",
+    FLEET_RUN: "true",
+  });
+  const all = await resolveFixture(t, {
+    PLATFORMS: "all",
+    EVENT: "workflow_dispatch",
+    FLEET_RUN: "true",
+  });
+  passed(scoped);
+  passed(all);
+  assert.equal(scoped.lanes.length, 24);
+  assert.equal(all.lanes.length, 28);
+  assert.deepEqual(platformLabels(scoped.lanes, "macuse"), ["macos-latest/26", "macos-latest/26"]);
+  for (const repo of ["pi-subagents", "pi-apply-edits"]) {
+    assert.deepEqual(platformLabels(scoped.lanes, repo), linuxLanes);
+    assert.deepEqual(platformLabels(all.lanes, repo), allLanes);
+  }
+});
+
+await test("an unsplit macOS-only package cannot qualify with an empty runtime matrix", async (t) => {
+  const inventory = [{ repo: "pi-fitch-kit", os: "macos-latest", darwinPaths: ["native/**"] }];
+  const options = {
+    inventory,
+    /** @param {URL} url */
+    pullRequest: (url) =>
+      url.href === filesUrl(1)
+        ? Response.json([{ filename: "docs/README.md" }])
+        : Response.json({ changed_files: 1, merge_commit_sha: sourceSha }),
+  };
+  const auto = await resolveFixture(t, prEnvironment, options);
+  passed(auto);
+  assert.deepEqual(platformLabels(auto.lanes, "pi-fitch-kit"), [
+    "macos-latest/26",
+    "macos-latest/26",
+  ]);
+
+  const linux = await resolveFixture(t, { ...prEnvironment, PLATFORMS: "linux" }, options);
+  assert.match(linux.error?.message ?? "", /No qualification jobs .* with platforms: linux/);
+  assert.deepEqual(linux.outputs, {});
+});
+
 await test("invalid platform selectors fail before resolving hosts or emitting outputs", async (t) => {
   for (const PLATFORMS of ["", "Linux", "macos", "all ", "none"]) {
     const result = await resolveFixture(t, { PLATFORMS });
-    assert.match(result.error?.message ?? "", /Platforms must be auto, all or linux/);
+    assert.match(result.error?.message ?? "", /Platforms must be auto, all, linux or fleet-pr/);
     assert.deepEqual(result.outputs, {});
     assert.deepEqual(result.requests, []);
   }
@@ -539,6 +583,32 @@ await test("auto skips macOS only with a complete non-matching PR file list for 
     result.requests.filter((url) => url.includes("/pulls/")),
     [filesUrl(1), filesUrl(2), pullUrl],
   );
+});
+
+await test("auto matches wildcard Darwin paths through hidden files and directories", async (t) => {
+  /** @type {[string, string][]} */
+  const cases = [
+    ["native/**/*.swift", "native/.hidden/a.swift"],
+    ["native/*.swift", "native/.helper.swift"],
+    ["**", ".github/workflows/a.yml"],
+  ];
+  for (const [pattern, filename] of cases) {
+    const result = await resolveFixture(t, prEnvironment, {
+      inventory: [
+        { repo: "pi-fitch-kit", extraPlatforms: ["macos-latest"], darwinPaths: [pattern] },
+      ],
+      pullRequest: (url) =>
+        url.href === filesUrl(1)
+          ? Response.json([{ filename }])
+          : Response.json({ changed_files: 1, merge_commit_sha: sourceSha }),
+    });
+    passed(result);
+    assert.deepEqual(
+      platformLabels(result.lanes, "pi-fitch-kit"),
+      allLanes,
+      `${pattern}: ${filename}`,
+    );
+  }
 });
 
 await test("auto keeps macOS when PR file evidence is unavailable, truncated, or stale", async (t) => {

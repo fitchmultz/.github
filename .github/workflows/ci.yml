@@ -68,6 +68,7 @@ jobs:
           PM="$(node -p 'require("./package.json").packageManager')"
           # Install with the target npm itself: an older npm cannot replace itself across majors in place.
           npm exec --yes --package="$PM" -- npm install --global "$PM"
+      - run: npm ci --omit=dev --ignore-scripts --no-audit
       - run: npm test
       - name: Install this run's latest official host in an empty profile
         if: needs.hosts.result == 'success'

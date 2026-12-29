@@ -18,6 +18,9 @@
     "format:check": "node scripts/check-quality.mjs format:check",
     "qualify": "node scripts/qualify.mjs"
   },
+  "dependencies": {
+    "minimatch": "11.0.10"
+  },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.12.0",
     "@oxlint/plugins": "1.99.0",

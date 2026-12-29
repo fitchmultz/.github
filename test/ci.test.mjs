@@ -120,34 +120,63 @@ await test("private fork lanes checkout the resolved fork and run the shared off
   );
   assert.match(
     lane,
-    /if: \*private-local-fork\n        working-directory: fork\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: ''\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n        run: \*build-fork\n/,
+    /if: \*private-local-fork\n        working-directory: fork\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: \$\{\{ inputs\.fork-source-artifact \}\}\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n        run: \*build-fork\n/,
   );
 
   const script = pack.match(/run: &build-fork \|\n((?: {10}.*\n)+)/)?.[1];
   assert.ok(script !== undefined);
   const ref = "d".repeat(40);
-  const output = execFileSync(
-    "bash",
-    [
-      "-e",
-      "-c",
-      `npm() { printf 'npm %s\\n' "$*"; }
+  const build = `npm() { printf 'npm %s\\n' "$*"; }
 node() { printf 'node %s\\n' "$*"; }
 git() { printf 'git %s\\n' "$*"; }
-${script}`,
-    ],
-    {
+${script}`;
+  for (const SOURCE_ARTIFACT of ["", "native-source"]) {
+    const output = execFileSync("bash", ["-e", "-c", build], {
       encoding: "utf8",
-      env: { ...process.env, SOURCE_ARTIFACT: "", RUNNER_TEMP: "/runner", FORK_REF: ref },
-    },
+      env: { ...process.env, SOURCE_ARTIFACT, RUNNER_TEMP: "/runner", FORK_REF: ref },
+    });
+    assert.deepEqual(output.trimEnd().split("\n"), [
+      "npm ci --ignore-scripts --no-audit",
+      ...(SOURCE_ARTIFACT === ""
+        ? ["npm --prefix packages/ai run hydrate-model-data -- --from-snapshot"]
+        : []),
+      "npm run build:offline",
+      `node ../automation/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
+      "git diff --exit-code",
+    ]);
+  }
+});
+
+await test("private fork lanes verify and restore native source before building", (t) => {
+  const pack = compatibilityJob("fork-package");
+  const lane = compatibilityJob("qualify-official");
+  assert.match(
+    pack,
+    /with: &fork-source-artifact\n          name: \$\{\{ inputs\.fork-source-artifact \}\}\n          path: fork\/\.artifacts/,
   );
-  assert.deepEqual(output.trimEnd().split("\n"), [
-    "npm ci --ignore-scripts --no-audit",
-    "npm --prefix packages/ai run hydrate-model-data -- --from-snapshot",
-    "npm run build:offline",
-    `node ../automation/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
-    "git diff --exit-code",
-  ]);
+  assert.match(
+    lane,
+    /uses: actions\/download-artifact@[a-f0-9]{40}[^\n]*\n        if: &private-fork-source matrix.host == 'fork' && inputs.fork-artifact == '' && toJSON\(github.event.repository.private\) == 'true' && inputs.fork-source-artifact != ''\n        with: \*fork-source-artifact/,
+  );
+  assert.match(
+    lane,
+    /if: \*private-fork-source\n        working-directory: fork\n        run: \*restore-fork-source\n      - name: Build the pinned fork locally/,
+  );
+  const restore = pack.match(/run: &restore-fork-source \|\n((?: {10}.*\n)+)/)?.[1];
+  assert.ok(restore !== undefined);
+  const f = fixture(t);
+  const source = "native model data\n";
+  f.write("snapshot/models.json", source);
+  f.write(".artifacts/source.commit", `${"f".repeat(40)}\n`);
+  execFileSync("tar", ["-czf", ".artifacts/source.tar.gz", "snapshot/models.json"], {
+    cwd: f.root,
+  });
+  const output = join(f.root, "models.json");
+  assert.equal(spawnSync("bash", ["-e", "-c", restore], { cwd: f.root }).status, 1);
+  assert.equal(existsSync(output), false);
+  f.write(".artifacts/source.commit", `${f.base}\n`);
+  assert.equal(spawnSync("bash", ["-e", "-c", restore], { cwd: f.root }).status, 0);
+  assert.equal(readFileSync(output, "utf8"), source);
 });
 
 await test("ordinary private compatibility runs cannot upload to GitHub artifact storage", () => {
@@ -393,22 +422,23 @@ await test("non-compatibility changes intentionally skip the fleet through the r
   planned(f.invoke(["scope", "--event", "workflow_dispatch"]), true, "all", "all");
 });
 
-await test("compatibility harness scripts, workflows, manifests and unknown paths require the full fleet", async (t) => {
+await test("shared and unknown changes run primary macOS lanes unless the paths are Linux-only", async (t) => {
   const linuxPaths = [
+    "scripts/apt-install.sh",
+    "scripts/setup-linux-dns.sh",
+    "scripts/install-baseline-tools.sh",
+    ".github/actions/setup-linux-dns/action.yml",
+  ];
+  const macPaths = [
     "package.json",
     "package-lock.json",
     "scripts/observer/observe.ts",
     "scripts/observer/probe-model.mjs",
     "scripts/official-release.mjs",
-    "scripts/setup-linux-dns.sh",
-    "scripts/install-baseline-tools.sh",
-    ".github/actions/setup-linux-dns/action.yml",
     "scripts/future.mjs",
     ".github/workflows/future.yml",
     "future.config",
     "unknown\nREADME.md",
-  ];
-  const macPaths = [
     "scripts/qualify.mjs",
     "scripts/cli-probe.mjs",
     "scripts/npm-package.mjs",
@@ -432,7 +462,7 @@ await test("compatibility harness scripts, workflows, manifests and unknown path
           f.scope(f.commit()),
           true,
           "all",
-          macPaths.includes(path) ? "all" : "linux",
+          macPaths.includes(path) ? "fleet-pr" : "linux",
         ).reason.includes(JSON.stringify(path)),
         "The reason must name the path that required the fleet",
       );
@@ -470,7 +500,7 @@ await test("fleet.json changes target only entries whose compatibility configura
     oneRepo.baseFleet[0],
     { ...oneRepo.baseFleet[1], extraPlatforms: ["macos-latest"] },
   ]);
-  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp", "all");
+  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp", "fleet-pr");
 
   const mac = fixture(t);
   const macEntry = { repo: "macuse", kind: "extension", os: "macos-latest" };
@@ -478,9 +508,9 @@ await test("fleet.json changes target only entries whose compatibility configura
   const withMac = mac.commit();
   const darwinScope = { ...macEntry, darwinPaths: ["native/**"] };
   mac.write("fleet.json", [...mac.baseFleet, darwinScope]);
-  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "fitchmultz/macuse", "all");
+  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "fitchmultz/macuse", "fleet-pr");
   mac.write("scripts/setup-linux-dns.sh", "linux-only change\n");
-  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "all", "all");
+  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "all", "fleet-pr");
 
   const staticOnly = fixture(t);
   staticOnly.write("fleet.json", [
@@ -499,7 +529,9 @@ await test("fleet.json changes target only entries whose compatibility configura
 
   const malformed = fixture(t);
   malformed.write("fleet.json", "{not-json\n");
-  planned(malformed.scope(malformed.commit()), true, "all");
+  const malformedCommit = malformed.commit();
+  planned(malformed.scope(malformedCommit), true, "all", "fleet-pr");
+  planned(malformed.scope(malformedCommit, "push"), true, "all", "all");
 });
 
 await test("deletions and runtime renames into documentation or tests cannot hide a compatibility change", async (t) => {
@@ -512,7 +544,7 @@ await test("deletions and runtime renames into documentation or tests cannot hid
       } else {
         rmSync(join(f.root, "scripts/qualify.mjs"));
       }
-      const plan = planned(f.scope(f.commit()), true, "all", "all");
+      const plan = planned(f.scope(f.commit()), true, "all", "fleet-pr");
       assert.ok(plan.files.includes("scripts/qualify.mjs"));
     });
   }
@@ -534,7 +566,8 @@ await test("PR merge-base scope excludes base-only changes while a multi-commit 
 
 await test("invalid events and unavailable or noncommit refs never emit a fast-path decision", (t) => {
   const f = fixture(t);
-  planned(f.scope(f.base), true, "all");
+  planned(f.scope(f.base), true, "all", "fleet-pr");
+  planned(f.scope(f.base, "push"), true, "all", "all");
   const blob = f.git("rev-parse", "HEAD:package.json");
   for (const args of [
     ["scope", "--event", "schedule"],
