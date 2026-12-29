@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   codingAgent,
@@ -12,6 +22,9 @@ import {
   sha256,
   writeJson,
 } from "./common.mjs";
+
+/** @import { Node } from "typescript/ast" */
+/** @typedef {{ specifier: string, reference: boolean }} DeclarationSpecifier */
 
 const usage = `Usage: node scripts/pack-fork.mjs SOURCE OUTPUT EXPECTED_SHA
 Pack a built fork's public workspaces and write OUTPUT/receipt.json.
@@ -67,6 +80,107 @@ const packages = records(artifactSet.packages).map((pkg) => ({
   tarballPath: string(pkg.tarballPath),
   integrity: string(pkg.integrity),
 }));
+async function loadTypeScript() {
+  // Resolve the compiler's public exports from the built fork's installed package.
+  const compilerURL = pathToFileURL(
+    realpathSync.native(join(source, "node_modules/typescript/package.json")),
+  ).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const fromCompiler =
+        context.parentURL === import.meta.url && specifier.startsWith("typescript/");
+      return nextResolve(
+        specifier,
+        fromCompiler ? { ...context, parentURL: compilerURL } : context,
+      );
+    },
+  });
+  try {
+    return {
+      API: (await import("typescript/sync")).API,
+      SyntaxKind: (await import("typescript/ast")).SyntaxKind,
+      is: await import("typescript/ast/is"),
+    };
+  } finally {
+    hooks.deregister();
+  }
+}
+
+async function checkDeclarations() {
+  const { API, SyntaxKind, is } = await loadTypeScript();
+  using compiler = new API();
+
+  /** @param {string} file @returns {DeclarationSpecifier[]} */
+  function scan(file) {
+    using declaration = compiler.createSourceFile(file, readFileSync(file, "utf8"));
+    const { sourceFile } = declaration;
+    const specifiers = sourceFile.referencedFiles.map(({ fileName }) => ({
+      specifier: fileName,
+      reference: true,
+    }));
+
+    /** @param {Node} node */
+    function visit(node) {
+      /** @type {Node | undefined} */
+      let specifier;
+      if (is.isImportDeclaration(node) || is.isExportDeclaration(node)) {
+        specifier = node.moduleSpecifier;
+      } else if (
+        is.isImportEqualsDeclaration(node) &&
+        is.isExternalModuleReference(node.moduleReference)
+      ) {
+        specifier = node.moduleReference.expression;
+      } else if (is.isModuleDeclaration(node)) {
+        specifier = node.name;
+      } else if (is.isImportTypeNode(node) && is.isLiteralTypeNode(node.argument)) {
+        specifier = node.argument.literal;
+      } else if (is.isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) {
+        specifier = node.arguments[0];
+      }
+      if (specifier !== undefined && is.isStringLiteralLikeNode(specifier)) {
+        specifiers.push({ specifier: specifier.text, reference: false });
+      }
+      node.forEachChild(visit);
+    }
+    visit(sourceFile);
+    return specifiers;
+  }
+
+  for (const { name, tarballPath } of packages) {
+    checkDeclarationTarball(name, tarballPath, scan);
+  }
+}
+
+/** @param {string} name @param {string} tarballPath @param {(file: string) => DeclarationSpecifier[]} scan */
+function checkDeclarationTarball(name, tarballPath, scan) {
+  using extracted = mkdtempDisposableSync(join(tmpdir(), "pi-fork-declarations-"));
+  run("tar", ["-xf", tarballPath, "-C", extracted.path], { quiet: true });
+  const packageRoot = join(extracted.path, "package");
+  for (const entry of readdirSync(packageRoot, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.d\.[cm]?ts$/.test(entry.name)) {
+      continue;
+    }
+    const file = join(entry.parentPath, entry.name);
+    const packageFile = posix.relative(packageRoot, file);
+    for (const { specifier, reference } of scan(file)) {
+      const path = specifier.replaceAll("\\", "/");
+      if (reference ? posix.isAbsolute(path) : !/^\.\.?(?:\/|$)/.test(path)) {
+        continue;
+      }
+      const target = posix.join(posix.dirname(packageFile), path);
+      assert.ok(
+        target !== ".." && !target.startsWith("../"),
+        `Declaration specifier escapes package in ${name}/${packageFile}: ${specifier}. Rebuild the fork outside .git* directories.`,
+      );
+    }
+  }
+}
+try {
+  await checkDeclarations();
+} catch (error) {
+  rmSync(output, { recursive: true, force: true });
+  throw error;
+}
 mkdirSync(join(output, "install-lock"));
 for (const file of ["package.json", "package-lock.json"]) {
   copyFileSync(join(source, installSource, file), join(output, "install-lock", file));

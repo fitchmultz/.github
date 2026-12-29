@@ -6,18 +6,24 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 const cli = fileURLToPath(new URL("../scripts/ci.mjs", import.meta.url));
 const compatibility = readFileSync(
   new URL("../.github/workflows/pi-compatibility.yml", import.meta.url),
+  "utf8",
+);
+const releasePreparation = readFileSync(
+  new URL("../.github/workflows/npm-release-prepare.yml", import.meta.url),
   "utf8",
 );
 /** @param {string} name */
@@ -79,19 +85,115 @@ await test("fork-package cache keys hash every pack-fork script input instead of
     match[1] === undefined ? [] : [match[1]],
   );
   assert.ok(imports.includes("./common.mjs"));
-  for (const workflow of ["pi-compatibility.yml", "npm-release-prepare.yml"]) {
-    const text = readFileSync(new URL(`../.github/workflows/${workflow}`, import.meta.url), "utf8");
-    const key = text.match(/^\s+key: (pi-fork-[^\n]+)$/m)?.[1];
+  const scripts = [
+    "checkout-fork-temp.sh",
+    "pack-fork.mjs",
+    ...imports.map((path) => path.slice(2)),
+  ];
+  for (const workflow of [compatibility, releasePreparation]) {
+    const key = workflow.match(/^\s+key: (pi-fork-v2-[^\n]+)$/m)?.[1];
     assert.ok(key !== undefined && key !== "");
     assert.doesNotMatch(key, /automation-ref|workflow_sha/);
-    for (const input of [
-      "automation/package.json",
-      "automation/scripts/pack-fork.mjs",
-      ...imports.map((path) => `automation/scripts/${path.slice(2)}`),
-    ]) {
-      assert.ok(key.includes(input), `${workflow} cache key must hash ${input}`);
+    assert.ok(key.includes("automation/package.json"));
+    assert.ok(key.includes(".pi-fork-cache-inputs/**"));
+    assert.match(
+      workflow,
+      /id: package-cache\n        env:\n          SCRIPTS_ROOT: \*workflow-scripts-root/,
+    );
+    for (const file of scripts) {
+      assert.ok(workflow.includes(`            /scripts/${file}\n`));
+      assert.ok(
+        key.includes(`format('{0}/scripts/${file}', env.SCRIPTS_ROOT)`),
+        `Fork cache key must hash ${file} from the same checkout as the build`,
+      );
     }
   }
+});
+
+await test("fork checkout uses runner temp even from a .github workspace, and checks the resolved temp path", async (t) => {
+  const pack = compatibilityJob("fork-package");
+  const invocation = 'bash "$SCRIPTS_ROOT/scripts/checkout-fork-temp.sh"';
+  assert.ok(pack.includes(`run: &checkout-fork ${invocation} checkout "$FORK_REF"`));
+  assert.ok(releasePreparation.includes(`run: ${invocation} checkout "$FORK_REF"`));
+  for (const workflow of [pack, releasePreparation]) {
+    assert.ok(workflow.includes(`run: ${invocation} stage-cache-inputs`));
+    assert.match(
+      workflow,
+      /SCRIPTS_ROOT: \*workflow-scripts-root\n        run: (?:&build-fork )?\|\n(?: {10}.*\n)* {10}node "\$GITHUB_WORKSPACE\/\$SCRIPTS_ROOT\/scripts\/pack-fork\.mjs"/,
+    );
+  }
+  const helper = fileURLToPath(new URL("../scripts/checkout-fork-temp.sh", import.meta.url));
+  const f = fixture(t);
+  f.write("packages/ai/catalog/sources.snapshot.json.br", "catalog");
+  const ref = f.commit();
+  f.git("branch", "pinned", ref);
+  f.write("README.md", "newer commit");
+  f.commit();
+  const workspace = join(f.root, ".github/.github");
+  const cleanTemp = join(f.root, "runner-temp");
+  const brokenTemp = join(workspace, "runner-temp");
+  const mixedCaseTemp = join(f.root, "mixed-case/.GitHub/runner-temp");
+  const alias = join(f.root, "temp-link");
+  mkdirSync(cleanTemp);
+  mkdirSync(brokenTemp, { recursive: true });
+  mkdirSync(mixedCaseTemp, { recursive: true });
+  symlinkSync(mixedCaseTemp, alias);
+  /** @param {string} runnerTemp */
+  const runCheckout = (runnerTemp) =>
+    spawnSync("bash", [helper, "checkout", ref], {
+      cwd: workspace,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: workspace,
+        RUNNER_TEMP: runnerTemp,
+        GIT_CONFIG_GLOBAL: devNull,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: `url.${pathToFileURL(f.root).href}.insteadOf`,
+        GIT_CONFIG_VALUE_0: "https://github.com/fitchmultz/pi.git",
+      },
+    });
+  const clean = runCheckout(cleanTemp);
+  assert.equal(clean.status, 0, clean.stderr);
+  const checkoutDir = join(cleanTemp, "pi-fork-build");
+  assert.equal(f.git("-C", checkoutDir, "rev-parse", "HEAD"), ref);
+  assert.equal(existsSync(join(workspace, "fork")), false);
+  await t.test("rejects .git ancestors regardless of case or symlink spelling", () => {
+    for (const path of [brokenTemp, mixedCaseTemp, alias]) {
+      const rejected = runCheckout(path);
+      assert.equal(rejected.status, 1, path);
+      assert.match(rejected.stderr, /has a \.git\* ancestor/);
+      assert.equal(existsSync(join(path, "pi-fork-build")), false);
+    }
+  });
+
+  f.write("runner-temp/pi-fork-build/packages/ai/src/providers/data/models.json", {});
+  f.write("runner-temp/pi-fork-build/packages/ai/src/providers/data/.manifest.json", {});
+  const stage = () =>
+    execFileSync("bash", [helper, "stage-cache-inputs"], {
+      cwd: workspace,
+      env: { ...process.env, GITHUB_WORKSPACE: workspace, RUNNER_TEMP: cleanTemp },
+    });
+  stage();
+  const staged = join(workspace, ".pi-fork-cache-inputs");
+  assert.deepEqual(
+    readFileSync(join(staged, "package-lock.json")),
+    readFileSync(join(checkoutDir, "package-lock.json")),
+  );
+  assert.equal(readFileSync(join(staged, "sources.snapshot.json.br"), "utf8"), "catalog");
+  assert.deepEqual(readdirSync(join(staged, "model-data")), ["models.json"]);
+
+  await t.test("discards cache inputs left by an earlier checkout", () => {
+    rmSync(join(checkoutDir, "packages/ai/src/providers/data/models.json"));
+    stage();
+    assert.deepEqual(readdirSync(join(staged, "model-data")), []);
+  });
+  await t.test("allows a pinned checkout without a catalog snapshot", () => {
+    rmSync(join(checkoutDir, "packages/ai/catalog/sources.snapshot.json.br"));
+    stage();
+    assert.deepEqual(readdirSync(staged).sort(), ["model-data", "package-lock.json"]);
+  });
 });
 
 await test("private fork lanes checkout the resolved fork and run the shared offline build instead of downloading it", () => {
@@ -116,11 +218,11 @@ await test("private fork lanes checkout the resolved fork and run the shared off
   );
   assert.match(
     lane,
-    /- name: Check out the pinned fork for local qualification\n[^\n]*\n        uses: actions\/checkout@[a-f0-9]{40}[^\n]*\n        with:\n          repository: fitchmultz\/pi\n          ref: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          path: fork\n/,
+    /- name: Check out the pinned fork in runner temp for local qualification\n[^\n]*\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SCRIPTS_ROOT: \*workflow-scripts-root\n        run: \*checkout-fork\n/,
   );
   assert.match(
     lane,
-    /if: \*private-local-fork\n        working-directory: fork\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: \$\{\{ inputs\.fork-source-artifact \}\}\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n        run: \*build-fork\n/,
+    /if: \*private-local-fork\n        working-directory: \*fork-build-dir\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: \$\{\{ inputs\.fork-source-artifact \}\}\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n          SCRIPTS_ROOT: \*workflow-scripts-root\n        run: \*build-fork\n/,
   );
 
   const script = pack.match(/run: &build-fork \|\n((?: {10}.*\n)+)/)?.[1];
@@ -130,10 +232,20 @@ await test("private fork lanes checkout the resolved fork and run the shared off
 node() { printf 'node %s\\n' "$*"; }
 git() { printf 'git %s\\n' "$*"; }
 ${script}`;
-  for (const SOURCE_ARTIFACT of ["", "native-source"]) {
+  for (const { SOURCE_ARTIFACT, SCRIPTS_ROOT } of [
+    { SOURCE_ARTIFACT: "", SCRIPTS_ROOT: "automation" },
+    { SOURCE_ARTIFACT: "native-source", SCRIPTS_ROOT: "workflow-source" },
+  ]) {
     const output = execFileSync("bash", ["-e", "-c", build], {
       encoding: "utf8",
-      env: { ...process.env, SOURCE_ARTIFACT, RUNNER_TEMP: "/runner", FORK_REF: ref },
+      env: {
+        ...process.env,
+        SOURCE_ARTIFACT,
+        RUNNER_TEMP: "/runner",
+        GITHUB_WORKSPACE: "/work/.github/.github",
+        FORK_REF: ref,
+        SCRIPTS_ROOT,
+      },
     });
     assert.deepEqual(output.trimEnd().split("\n"), [
       "npm ci --ignore-scripts --no-audit",
@@ -141,7 +253,7 @@ ${script}`;
         ? ["npm --prefix packages/ai run hydrate-model-data -- --from-snapshot"]
         : []),
       "npm run build:offline",
-      `node ../automation/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
+      `node /work/.github/.github/${SCRIPTS_ROOT}/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
       "git diff --exit-code",
     ]);
   }
@@ -152,7 +264,7 @@ await test("private fork lanes verify and restore native source before building"
   const lane = compatibilityJob("qualify-official");
   assert.match(
     pack,
-    /with: &fork-source-artifact\n          name: \$\{\{ inputs\.fork-source-artifact \}\}\n          path: fork\/\.artifacts/,
+    /with: &fork-source-artifact\n          name: \$\{\{ inputs\.fork-source-artifact \}\}\n          path: \$\{\{ runner\.temp \}\}\/pi-fork-build\/\.artifacts/,
   );
   assert.match(
     lane,
@@ -160,7 +272,7 @@ await test("private fork lanes verify and restore native source before building"
   );
   assert.match(
     lane,
-    /if: \*private-fork-source\n        working-directory: fork\n        run: \*restore-fork-source\n      - name: Build the pinned fork locally/,
+    /if: \*private-fork-source\n        working-directory: \*fork-build-dir\n        run: \*restore-fork-source\n      - name: Build the pinned fork locally/,
   );
   const restore = pack.match(/run: &restore-fork-source \|\n((?: {10}.*\n)+)/)?.[1];
   assert.ok(restore !== undefined);

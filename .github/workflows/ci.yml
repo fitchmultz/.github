@@ -127,9 +127,9 @@ jobs:
           version: '12.31.0'
       - name: Check shell scripts, composite actions, workflows and strict JS and TS quality
         run: node scripts/check-baseline.mjs
-      - name: Test the quality policy and lint plugin
+      - name: Test the quality policy and fork packing
         if: ${{ !cancelled() }}
-        run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs
+        run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs test/pack-fork.test.mjs
 
   fleet:
     needs: [scope, hosts]

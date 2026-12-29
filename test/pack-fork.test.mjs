@@ -9,10 +9,11 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
@@ -25,7 +26,11 @@ import {
 } from "../scripts/common.mjs";
 import { prepareHost } from "../scripts/hosts.mjs";
 
-await test("pack-fork packs only the pinned source and native production lock from a parent cwd", async (t) => {
+const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const hasTypeScript = existsSync(join(repoRoot, "node_modules/typescript/package.json"));
+const testOptions = { skip: !hasTypeScript && "Requires npm ci devDependencies" };
+
+await test("packs the pinned fork and install lock from a parent cwd", testOptions, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pack-fork-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "fork");
@@ -55,7 +60,7 @@ await test("pack-fork packs only the pinned source and native production lock fr
     type: "module",
     devDependencies: { yaml: "2.9.1" },
   });
-  writeFileSync(join(source, ".gitignore"), "node_modules/\n");
+  writeFileSync(join(source, ".gitignore"), "node_modules/\ndist/\ntypes.d.ts\n");
   writeJson(join(source, "package-lock.json"), { lockfileVersion: 3, packages: {} });
   const data = join(source, "packages/ai/src/providers/data");
   mkdirSync(data, { recursive: true });
@@ -70,10 +75,20 @@ await test("pack-fork packs only the pinned source and native production lock fr
   writeJson(join(publicDirectory, "package.json"), {
     name: codingAgent,
     version: "1.2.3",
-    files: ["payload.txt"],
+    files: ["payload.txt", "dist", "types.d.ts"],
     scripts: { prepack: 'node -e "process.exit(1)"' },
   });
   writeFileSync(join(publicDirectory, "payload.txt"), "built bytes from the pinned source\n");
+  const dist = join(publicDirectory, "dist");
+  mkdirSync(join(dist, "nested"), { recursive: true });
+  const cleanDeclaration =
+    'export type Telemetry = import("@earendil-works/pi-telemetry").Telemetry;';
+  writeFileSync(join(dist, "index.d.ts"), `${cleanDeclaration}\n`);
+  writeFileSync(join(dist, "internal.d.ts"), "export type Internal = string;\n");
+  writeFileSync(
+    join(dist, "nested/index.d.ts"),
+    'export type { Internal } from "../../dist/internal.js";\n',
+  );
   const installSource = join(source, "packages/coding-agent/install-lock");
   mkdirSync(installSource, { recursive: true });
   const installManifest = { private: true, dependencies: { [codingAgent]: "1.2.3" } };
@@ -161,6 +176,22 @@ await test("pack-fork packs only the pinned source and native production lock fr
   assert.equal(existsSync(join(root, "refused")), false);
   writeFileSync(sourceLock, sourceLockBytes);
 
+  await t.test("requires TypeScript to be installed in the fork itself", () => {
+    const missingCompiler = spawnSync(process.execPath, [cli, "fork", "no-compiler", ref], {
+      cwd: root,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(missingCompiler.status, 1);
+    assert.match(missingCompiler.stderr, /node_modules\/typescript\/package\.json/);
+    assert.equal(existsSync(join(root, "no-compiler")), false);
+  });
+  symlinkSync(
+    join(repoRoot, "node_modules/typescript"),
+    join(source, "node_modules/typescript"),
+    "dir",
+  );
+
   exec(process.execPath, [cli, "fork", "artifacts", ref]);
   const receipt = readObject(join(output, "receipt.json"));
   assert.equal(receipt.ref, ref);
@@ -213,6 +244,7 @@ await test("pack-fork packs only the pinned source and native production lock fr
     exec("tar", ["-xOf", tarball, "package/payload.txt"]),
     "built bytes from the pinned source",
   );
+  assert.equal(exec("tar", ["-xOf", tarball, "package/dist/index.d.ts"]), cleanDeclaration);
   const packedManifest = readRecord(
     JSON.parse(exec("tar", ["-xOf", tarball, "package/package.json"])),
   );
@@ -260,4 +292,147 @@ await test("pack-fork packs only the pinned source and native production lock fr
   assert.notEqual(unsafe.status, 0);
   assert.match(unsafe.stderr, /Repository-local output directory must be inside/);
   assert.equal(existsSync(join(source, "unsafe-output")), false);
+
+  /** @param {string} file @param {string} text @param {() => void} check */
+  function withDeclaration(file, text, check) {
+    const path = join(publicDirectory, file);
+    writeFileSync(path, `${text}\n`);
+    try {
+      check();
+    } finally {
+      rmSync(path);
+    }
+  }
+
+  await t.test("packs from a sparse workflow checkout using the fork's TypeScript", () => {
+    const workflowScripts = join(root, "workflow-source/scripts");
+    mkdirSync(workflowScripts, { recursive: true });
+    cpSync(cli, join(workflowScripts, "pack-fork.mjs"));
+    cpSync(new URL("../scripts/common.mjs", import.meta.url), join(workflowScripts, "common.mjs"));
+    exec(process.execPath, [join(workflowScripts, "pack-fork.mjs"), "fork", "sparse", ref]);
+    assert.ok(existsSync(join(root, "sparse/receipt.json")));
+  });
+
+  await t.test("accepts a packed declaration with a bracketed filename", () => {
+    withDeclaration("dist/[id].d.ts", "export type Id = string;", () => {
+      exec(process.execPath, [cli, "fork", "bracketed", ref]);
+      const [entry] = records(readObject(join(root, "bracketed", "receipt.json")).packages);
+      assert.ok(entry !== undefined && typeof entry.file === "string");
+      const archive = exec("tar", ["-tf", join(root, "bracketed", entry.file)]);
+      assert.ok(archive.split("\n").includes("package/dist/[id].d.ts"));
+    });
+  });
+  await t.test("ignores comments, quoted examples, and template text", () => {
+    withDeclaration(
+      "dist/examples.d.ts",
+      [
+        '// import("../../telemetry/dist/index.js")',
+        '/* export { Telemetry } from "../../telemetry/dist/index.js"; */',
+        "export type Example = 'from \"../../telemetry/dist/index.js\"';",
+        'export type Template = `import("../../telemetry/dist/index.js")`;',
+        '/// <reference path="../../telemetry/dist/index.d.ts" />',
+      ].join("\n"),
+      () => exec(process.execPath, [cli, "fork", "examples", ref]),
+    );
+  });
+
+  await t.test("allows newline-separated properties named from, module, and import", () => {
+    const properties = [
+      '  template: `prefix-${"label"}`',
+      "  from",
+      '  "../../example/from": string',
+      "  module",
+      '  "../../example/module": string',
+      "  import",
+      '  "../../example/import": string',
+    ].join("\n");
+    withDeclaration(
+      "dist/keyword-properties.d.ts",
+      `export interface Options {\n${properties}\n}\nexport type Settings = {\n${properties}\n};`,
+      () => exec(process.execPath, [cli, "fork", "keyword-properties", ref]),
+    );
+  });
+
+  for (const [index, { kind, file, declaration, specifier }] of [
+    {
+      kind: "an import type with comment trivia",
+      file: "dist/commented-import.d.ts",
+      declaration:
+        'export type Telemetry = import /* generated */ ("../../telemetry/dist/index.js").Telemetry;',
+      specifier: "../../telemetry/dist/index.js",
+    },
+    {
+      kind: "a re-export",
+      file: "dist/nested/[id].d.ts",
+      declaration: "export type { Telemetry }\nfrom\n'../../../telemetry/dist/types.js';",
+      specifier: "../../../telemetry/dist/types.js",
+    },
+    {
+      kind: "a side-effect import",
+      file: "dist/side-effect.d.ts",
+      declaration: 'import\n"../../telemetry/dist/index.js";',
+      specifier: "../../telemetry/dist/index.js",
+    },
+    {
+      kind: "a source-phase import",
+      file: "dist/source.d.mts",
+      declaration: 'import source binary from "../../other/module.wasm";\nexport { binary };',
+      specifier: "../../other/module.wasm",
+    },
+    {
+      kind: "an import assignment targeting a directory",
+      file: "types.d.ts",
+      declaration:
+        'import \\u0074elemetry = require("../telemetry/dist");\nexport { \\u0074elemetry };',
+      specifier: "../telemetry/dist",
+    },
+    {
+      kind: "a triple-slash file reference",
+      file: "dist/reference.d.ts",
+      declaration:
+        '#!/usr/bin/env node\n/// <reference path="../../telemetry/dist/index.d.ts" preserve="true" />',
+      specifier: "../../telemetry/dist/index.d.ts",
+    },
+    {
+      kind: "a module augmentation",
+      file: "dist/augmentation.d.ts",
+      declaration:
+        'export {};\ndeclare module "../../telemetry/dist" { interface Telemetry { extra: string } }',
+      specifier: "../../telemetry/dist",
+    },
+    {
+      kind: "an import type in a template interpolation with an escaped specifier",
+      file: "dist/template.d.mts",
+      declaration: 'export type Trace = `prefix-${import("\\x2e\\x2e/../telemetry/dist").Token}`;',
+      specifier: "../../telemetry/dist",
+    },
+    {
+      kind: "an import outside dist",
+      file: "dist/consumer.d.cts",
+      declaration: 'import type { Value } from "../../other/src/index.ts";\nexport { Value };',
+      specifier: "../../other/src/index.ts",
+    },
+    {
+      kind: "a target that normalizes to the parent directory",
+      file: "dist/parent.d.ts",
+      declaration: 'export type Parent = import("../..").Parent;',
+      specifier: "../..",
+    },
+  ].entries()) {
+    await t.test(`rejects ${kind} that escapes the packed package`, () => {
+      const corruptOutput = `corrupt-${index}`;
+      withDeclaration(file, declaration, () => {
+        const corrupt = spawnSync(process.execPath, [cli, "fork", corruptOutput, ref], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+        });
+        assert.notEqual(corrupt.status, 0);
+        assert.match(corrupt.stderr, /Declaration specifier escapes package/);
+        assert.ok(corrupt.stderr.includes(`${codingAgent}/${file}`));
+        assert.ok(corrupt.stderr.includes(specifier));
+        assert.equal(existsSync(join(root, corruptOutput)), false);
+      });
+    });
+  }
 });
