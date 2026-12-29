@@ -94,6 +94,12 @@ await test("prune-fork-host removes only its own fork-host artifact in parallel 
     "utf8",
   );
   assert.doesNotMatch(workflow, /^\s*actions:\s*write\b/m);
+  const forkPackage = workflow.split("\n  fork-package:\n")[1]?.split(/\n  \w[^ ]*:\n/)[0];
+  assert.ok(forkPackage !== undefined);
+  assert.match(
+    forkPackage,
+    /name:\s+fork-host-\$\{\{\s*needs\.resolve\.outputs\.fork-ref\s*\}\}[\s\S]+retention-days:\s+1\b/,
+  );
   const compatibility = workflow.split("\n  compatibility:\n")[1]?.split(/\n  \w[^ ]*:\n/)[0];
   assert.ok(compatibility !== undefined);
   assert.doesNotMatch(compatibility, /delete-artifact/);
