@@ -12,7 +12,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,7 +26,11 @@ import {
 } from "../scripts/common.mjs";
 import { prepareHost } from "../scripts/hosts.mjs";
 
-await test("pack-fork packs only the pinned source and native production lock from a parent cwd", async (t) => {
+const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const hasTypeScript = existsSync(join(repoRoot, "node_modules/typescript/package.json"));
+const testOptions = { skip: !hasTypeScript && "Requires npm ci devDependencies" };
+
+await test("packs the pinned fork and install lock from a parent cwd", testOptions, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pack-fork-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "fork");
@@ -173,6 +176,22 @@ await test("pack-fork packs only the pinned source and native production lock fr
   assert.equal(existsSync(join(root, "refused")), false);
   writeFileSync(sourceLock, sourceLockBytes);
 
+  await t.test("requires TypeScript to be installed in the fork itself", () => {
+    const missingCompiler = spawnSync(process.execPath, [cli, "fork", "no-compiler", ref], {
+      cwd: root,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(missingCompiler.status, 1);
+    assert.match(missingCompiler.stderr, /node_modules\/typescript\/package\.json/);
+    assert.equal(existsSync(join(root, "no-compiler")), false);
+  });
+  symlinkSync(
+    join(repoRoot, "node_modules/typescript"),
+    join(source, "node_modules/typescript"),
+    "dir",
+  );
+
   exec(process.execPath, [cli, "fork", "artifacts", ref]);
   const receipt = readObject(join(output, "receipt.json"));
   assert.equal(receipt.ref, ref);
@@ -290,15 +309,8 @@ await test("pack-fork packs only the pinned source and native production lock fr
     mkdirSync(workflowScripts, { recursive: true });
     cpSync(cli, join(workflowScripts, "pack-fork.mjs"));
     cpSync(new URL("../scripts/common.mjs", import.meta.url), join(workflowScripts, "common.mjs"));
-    const compiler = dirname(createRequire(import.meta.url).resolve("typescript/package.json"));
-    const forkCompiler = join(source, "node_modules/typescript");
-    symlinkSync(compiler, forkCompiler, "dir");
-    try {
-      exec(process.execPath, [join(workflowScripts, "pack-fork.mjs"), "fork", "sparse", ref]);
-      assert.ok(existsSync(join(root, "sparse/receipt.json")));
-    } finally {
-      rmSync(forkCompiler);
-    }
+    exec(process.execPath, [join(workflowScripts, "pack-fork.mjs"), "fork", "sparse", ref]);
+    assert.ok(existsSync(join(root, "sparse/receipt.json")));
   });
 
   await t.test("accepts a packed declaration with a bracketed filename", () => {

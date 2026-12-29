@@ -5,9 +5,10 @@ import {
   mkdtempDisposableSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
-import { createRequire, registerHooks } from "node:module";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -80,11 +81,9 @@ const packages = records(artifactSet.packages).map((pkg) => ({
   integrity: string(pkg.integrity),
 }));
 async function loadTypeScript() {
-  // Workflow runner scripts may be sparse-checked out without automation dependencies.
+  // Resolve the compiler's public exports from the built fork's installed package.
   const compilerURL = pathToFileURL(
-    createRequire(import.meta.url).resolve("typescript/sync", {
-      paths: [source, import.meta.dirname],
-    }),
+    realpathSync.native(join(source, "node_modules/typescript/package.json")),
   ).href;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
