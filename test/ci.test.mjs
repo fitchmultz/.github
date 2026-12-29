@@ -16,13 +16,19 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const cli = fileURLToPath(new URL("../scripts/ci.mjs", import.meta.url));
-await test("static selects only a different, exact npm pin before installing and checking the extension", (t) => {
-  const workflow = readFileSync(
-    new URL("../.github/workflows/pi-compatibility.yml", import.meta.url),
-    "utf8",
-  );
-  const job = workflow.split("\n  static:\n")[1]?.split(/\n  \w[^ ]*:\n/)[0];
+const compatibility = readFileSync(
+  new URL("../.github/workflows/pi-compatibility.yml", import.meta.url),
+  "utf8",
+);
+/** @param {string} name */
+function compatibilityJob(name) {
+  const job = compatibility.split(`\n  ${name}:\n`)[1]?.split(/\n  \w[^ ]*:\n/)[0];
   assert.ok(job !== undefined);
+  return job;
+}
+
+await test("static selects only a different, exact npm pin before installing and checking the extension", (t) => {
+  const job = compatibilityJob("static");
   const selection = job.match(
     /- name: Select the extension's npm version\n        run: \|\n((?:          .*\n)+)/,
   );
@@ -85,6 +91,131 @@ await test("fork-package cache keys hash every pack-fork script input instead of
     ]) {
       assert.ok(key.includes(input), `${workflow} cache key must hash ${input}`);
     }
+  }
+});
+
+await test("private fork lanes checkout the resolved fork and run the shared offline build instead of downloading it", () => {
+  const pack = compatibilityJob("fork-package");
+  const lane = compatibilityJob("qualify-official");
+  const fork = compatibilityJob("qualify-fork");
+  assert.match(fork, /steps: \*lane-steps/);
+  assert.ok(
+    fork.includes(
+      "((inputs.fork-artifact != '' || github.event.repository.private == true) && needs.fork-package.result == 'skipped')",
+    ),
+  );
+  assert.ok(
+    lane.includes(
+      "if: matrix.host == 'fork' && (inputs.fork-artifact != '' || toJSON(github.event.repository.private) == 'false')",
+    ),
+  );
+  assert.ok(
+    lane.includes(
+      "if: &private-local-fork matrix.host == 'fork' && inputs.fork-artifact == '' && toJSON(github.event.repository.private) == 'true'",
+    ),
+  );
+  assert.match(
+    lane,
+    /- name: Check out the pinned fork for local qualification\n[^\n]*\n        uses: actions\/checkout@[a-f0-9]{40}[^\n]*\n        with:\n          repository: fitchmultz\/pi\n          ref: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          path: fork\n/,
+  );
+  assert.match(
+    lane,
+    /if: \*private-local-fork\n        working-directory: fork\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: ''\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n        run: \*build-fork\n/,
+  );
+
+  const script = pack.match(/run: &build-fork \|\n((?: {10}.*\n)+)/)?.[1];
+  assert.ok(script !== undefined);
+  const ref = "d".repeat(40);
+  const output = execFileSync(
+    "bash",
+    [
+      "-e",
+      "-c",
+      `npm() { printf 'npm %s\\n' "$*"; }
+node() { printf 'node %s\\n' "$*"; }
+git() { printf 'git %s\\n' "$*"; }
+${script}`,
+    ],
+    {
+      encoding: "utf8",
+      env: { ...process.env, SOURCE_ARTIFACT: "", RUNNER_TEMP: "/runner", FORK_REF: ref },
+    },
+  );
+  assert.deepEqual(output.trimEnd().split("\n"), [
+    "npm ci --ignore-scripts --no-audit",
+    "npm --prefix packages/ai run hydrate-model-data -- --from-snapshot",
+    "npm run build:offline",
+    `node ../automation/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
+    "git diff --exit-code",
+  ]);
+});
+
+await test("ordinary private compatibility runs cannot upload to GitHub artifact storage", () => {
+  const publicOnly = "toJSON(github.event.repository.private) == 'false'";
+  const pack = compatibilityJob("fork-package");
+  const aggregate = compatibilityJob("compatibility");
+  const packCondition = pack.split("runs-on:")[0]?.replaceAll(/\s+/g, " ");
+  assert.equal(packCondition?.includes(`&& ${publicOnly} }}`), true);
+  assert.ok(pack.includes(`if: ${publicOnly}\n        with:\n          name: fork-host-`));
+  assert.ok(
+    compatibilityJob("qualify-official").includes(
+      `if: always() && (inputs.check-published || ${publicOnly})\n        with:\n          name: qualification-`,
+    ),
+  );
+  assert.match(
+    compatibilityJob("static"),
+    /uses: actions\/upload-artifact@[a-f0-9]{40}[^\n]*\n        if: \$\{\{ !cancelled\(\) && inputs\.check-published \}\}/,
+  );
+  assert.ok(
+    aggregate
+      .replaceAll(/\s+/g, " ")
+      .includes(
+        `github.event_name == 'pull_request' && inputs.repository == '' && ${publicOnly} &&`,
+      ),
+  );
+  assert.ok(
+    aggregate.includes(
+      `if: \${{ !cancelled() && steps.receipt.outcome == 'success' && ${publicOnly} }}\n        with:\n          name: qualification-receipt`,
+    ),
+  );
+});
+
+await test("the actual compatibility gate requires every fork lane even when fork-package is skipped", () => {
+  const job = compatibilityJob("compatibility");
+  assert.ok(
+    job.includes("PRIVATE: ${{ github.event.repository.private == true && 'true' || 'false' }}"),
+  );
+  const script = job.match(/\n        run: \|\n((?: {10}.*\n)+)/)?.[1];
+  assert.ok(script !== undefined);
+  const run = {
+    RESOLVE: "success",
+    STATIC: "skipped",
+    STATIC_REQUIRED: "false",
+    OFFICIAL: "success",
+    OFFICIAL_REQUIRED: "true",
+    FORK_REQUIRED: "true",
+    QUALIFY_FORK: "success",
+    FORK: "skipped",
+    FORK_ARTIFACT: "",
+    PRIVATE: "true",
+  };
+  /** @type {[NodeJS.ProcessEnv, number][]} */
+  const cases = [
+    [{}, 0],
+    [{ QUALIFY_FORK: "failure" }, 1],
+    [{ QUALIFY_FORK: "skipped" }, 1],
+    [{ FORK: "success" }, 1],
+    [{ PRIVATE: "false" }, 1],
+    [{ PRIVATE: "false", FORK: "success" }, 0],
+    [{ PRIVATE: "false", FORK_ARTIFACT: "supplied-fork" }, 0],
+    [{ FORK_REQUIRED: "false", QUALIFY_FORK: "skipped" }, 0],
+  ];
+  for (const [overrides, expected] of cases) {
+    /** @type {number|null} */
+    const status = spawnSync("bash", ["-e", "-c", script], {
+      env: { ...process.env, ...run, ...overrides },
+    }).status;
+    assert.equal(status, expected, JSON.stringify(overrides));
   }
 });
 
@@ -208,13 +339,17 @@ function fixture(t) {
 }
 
 /** @param {ReturnType<ReturnType<typeof fixture>["invoke"]>} result @param {boolean} required */
-function planned(result, required, repository = required ? "all" : "") {
+function planned(result, required, repository = required ? "all" : "", platforms = "linux") {
   assert.equal(result.status, 0, result.stderr);
   const plan = readRecord(JSON.parse(result.stdout));
   const reason = string(plan.reason);
   assert.equal(plan.fleetRequired, required);
   assert.equal(plan.fleetRepository, repository);
-  assert.equal(result.output, `fleet-required=${required}\nfleet-repository=${repository}\n`);
+  assert.equal(plan.fleetPlatforms, platforms);
+  assert.equal(
+    result.output,
+    `fleet-required=${required}\nfleet-repository=${repository}\nfleet-platforms=${platforms}\n`,
+  );
   assert.match(result.summary, new RegExp(`Fleet required: \\*\\*${required}\\*\\*`));
   assert.ok(
     result.summary.includes(reason),
@@ -255,42 +390,50 @@ await test("non-compatibility changes intentionally skip the fleet through the r
     assert.deepEqual(planned(f.scope(head, event), false).files.sort(), files.sort());
   }
   // A manual run must never inherit the fast path, even without comparison refs.
-  planned(f.invoke(["scope", "--event", "workflow_dispatch"]), true, "all");
+  planned(f.invoke(["scope", "--event", "workflow_dispatch"]), true, "all", "all");
 });
 
 await test("compatibility harness scripts, workflows, manifests and unknown paths require the full fleet", async (t) => {
-  for (const path of [
+  const linuxPaths = [
     "package.json",
     "package-lock.json",
-    "scripts/qualify.mjs",
-    "scripts/cli-probe.mjs",
     "scripts/observer/observe.ts",
     "scripts/observer/probe-model.mjs",
+    "scripts/official-release.mjs",
+    "scripts/setup-linux-dns.sh",
+    "scripts/install-baseline-tools.sh",
+    ".github/actions/setup-linux-dns/action.yml",
+    "scripts/future.mjs",
+    ".github/workflows/future.yml",
+    "future.config",
+    "unknown\nREADME.md",
+  ];
+  const macPaths = [
+    "scripts/qualify.mjs",
+    "scripts/cli-probe.mjs",
     "scripts/npm-package.mjs",
     "scripts/release-fetch.mjs",
     "scripts/hosts.mjs",
-    "scripts/official-release.mjs",
     "scripts/pack-fork.mjs",
     "scripts/resolve-hosts.mjs",
     "scripts/resolve-matrix.mjs",
     "scripts/select-development-host.mjs",
     "scripts/common.mjs",
-    "scripts/setup-linux-dns.sh",
-    "scripts/install-baseline-tools.sh",
-    ".github/actions/setup-linux-dns/action.yml",
     ".github/workflows/pi-compatibility.yml",
     ".github/workflows/resolve-hosts.yml",
-    "scripts/future.mjs",
-    ".github/workflows/future.yml",
-    "future.config",
-    "unknown\nREADME.md",
-  ]) {
+  ];
+  for (const path of [...linuxPaths, ...macPaths]) {
     await t.test(path, (subtest) => {
       const f = fixture(subtest);
       f.write("README.md", "docs also changed\n");
       f.write(path, "runtime change\n");
       assert.ok(
-        planned(f.scope(f.commit()), true, "all").reason.includes(JSON.stringify(path)),
+        planned(
+          f.scope(f.commit()),
+          true,
+          "all",
+          macPaths.includes(path) ? "all" : "linux",
+        ).reason.includes(JSON.stringify(path)),
         "The reason must name the path that required the fleet",
       );
     });
@@ -327,7 +470,17 @@ await test("fleet.json changes target only entries whose compatibility configura
     oneRepo.baseFleet[0],
     { ...oneRepo.baseFleet[1], extraPlatforms: ["macos-latest"] },
   ]);
-  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp");
+  planned(oneRepo.scope(oneRepo.commit()), true, "fitchmultz/pi-zai-mcp", "all");
+
+  const mac = fixture(t);
+  const macEntry = { repo: "macuse", kind: "extension", os: "macos-latest" };
+  mac.write("fleet.json", [...mac.baseFleet, macEntry]);
+  const withMac = mac.commit();
+  const darwinScope = { ...macEntry, darwinPaths: ["native/**"] };
+  mac.write("fleet.json", [...mac.baseFleet, darwinScope]);
+  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "fitchmultz/macuse", "all");
+  mac.write("scripts/setup-linux-dns.sh", "linux-only change\n");
+  planned(mac.scope(mac.commit(), "pull_request", withMac), true, "all", "all");
 
   const staticOnly = fixture(t);
   staticOnly.write("fleet.json", [
@@ -359,7 +512,7 @@ await test("deletions and runtime renames into documentation or tests cannot hid
       } else {
         rmSync(join(f.root, "scripts/qualify.mjs"));
       }
-      const plan = planned(f.scope(f.commit()), true, "all");
+      const plan = planned(f.scope(f.commit()), true, "all", "all");
       assert.ok(plan.files.includes("scripts/qualify.mjs"));
     });
   }
@@ -376,7 +529,7 @@ await test("PR merge-base scope excludes base-only changes while a multi-commit 
   f.write("scripts/qualify.mjs", "pushed runtime\n");
   f.commit();
   f.write("docs/guide.md", "last push commit is docs\n");
-  planned(f.scope(f.commit(), "push"), true, "all");
+  planned(f.scope(f.commit(), "push"), true, "all", "all");
 });
 
 await test("invalid events and unavailable or noncommit refs never emit a fast-path decision", (t) => {

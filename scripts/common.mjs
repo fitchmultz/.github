@@ -26,6 +26,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
  * @property {string} [staticOs]
  * @property {readonly string[]} [nodes]
  * @property {readonly string[]} [extraPlatforms]
+ * @property {readonly string[]} [darwinPaths]
  * @property {Record<string,number>} [contractTimeoutMs]
  * @property {boolean} [releaseQualification]
  */

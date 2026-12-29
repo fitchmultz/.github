@@ -356,8 +356,18 @@ await test(
       ),
     );
     const compatibility = jobs("pi-compatibility");
-    for (const [id, job] of Object.entries(compatibility)) {
-      assert.ok(normalize(readRecord(job).if).includes(admission), id);
+    for (const [id, value] of Object.entries(compatibility)) {
+      const job = readRecord(value);
+      const condition = normalize(job.if);
+      if (job["runs-on"] === "ubuntu-latest") {
+        assert.match(
+          condition,
+          /&& toJSON\(github\.event\.repository\.private\) == 'false' \}\}$/,
+          id,
+        );
+      } else {
+        assert.ok(condition.includes(admission), id);
+      }
     }
     for (const [name, job] of Object.entries({
       baseline,
