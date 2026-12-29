@@ -393,6 +393,48 @@ await test("releaseFetch retries per-attempt TimeoutError when attemptTimeoutMs 
   assert.equal(abortedAttempts, 1);
 });
 
+await test("releaseFetch retries when a 200 response stalls after flushing headers", async (t) => {
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  let attempts = 0;
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
+  const server = createServer((incoming, outgoing) => {
+    sockets.add(incoming.socket);
+    incoming.socket.once("close", () => sockets.delete(incoming.socket));
+    attempts++;
+    if (attempts === 1) {
+      outgoing.writeHead(200, { "Content-Type": "application/json" });
+      outgoing.flushHeaders();
+      outgoing.write('{"ok":');
+      return;
+    }
+    outgoing.writeHead(200, { "Content-Type": "application/json" });
+    outgoing.end(JSON.stringify({ ok: true, attempts }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  t.after(() => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    server.close();
+  });
+
+  const response = await releaseFetch("GitHub", `http://127.0.0.1:${address.port}/stalled-body`, {
+    attemptTimeoutMs: 100,
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true, attempts: 2 });
+  assert.equal(attempts, 2);
+  assert.deepEqual(delays, [500]);
+});
+
 await test("releaseFetch rejects with the caller timeout reason when aborted during backoff", async (t) => {
   let requests = 0;
   const server = createServer((_incoming, outgoing) => {

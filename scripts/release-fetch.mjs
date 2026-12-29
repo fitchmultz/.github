@@ -170,6 +170,16 @@ async function retryTransportFailure(request, attempt) {
   return await wait(claimBudget(request, exponentialDelay(attempt)), request.signal);
 }
 
+/** @param {Response} response */
+async function bufferResponse(response) {
+  const body = await response.arrayBuffer();
+  return new Response(body.byteLength === 0 ? null : body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 /**
  * @param {ReleaseRequest} request
  * @param {string | URL} input
@@ -181,7 +191,8 @@ async function fetchAttempt(request, input, options, attempt) {
   const signal = attemptSignal(request);
   const attemptOptions = signal === undefined ? options : { ...options, signal };
   try {
-    return await fetch(input, attemptOptions);
+    const response = await fetch(input, attemptOptions);
+    return response.ok && request.retryable ? await bufferResponse(response) : response;
   } catch (cause) {
     if (await retryTransportFailure(request, attempt)) {
       return;

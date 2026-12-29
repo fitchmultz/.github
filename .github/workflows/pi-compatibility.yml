@@ -490,7 +490,7 @@ jobs:
         run: |
           # Distro tmux <3.7 can drop or stall pane_dead_status on exit.
           bin_dir="$RUNNER_TEMP/tmux-3.8-bin"
-          if [[ "$TMUX_CACHE_HIT" != true || ! -x "$bin_dir/tmux" ]]; then
+          if [[ "$TMUX_CACHE_HIT" != true || ! -x "$bin_dir/tmux" ]] || ! "$bin_dir/tmux" -V >/dev/null 2>&1; then
             bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" bison pkg-config libevent-dev libncurses-dev
             mkdir -p "$bin_dir"
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/tmux-3.8.tar.gz" \
@@ -499,8 +499,6 @@ jobs:
             tar -xzf "$RUNNER_TEMP/tmux-3.8.tar.gz" -C "$RUNNER_TEMP"
             (cd "$RUNNER_TEMP/tmux-3.8" && ./configure --prefix=/usr/local && make -j"$(nproc)")
             install -m 755 "$RUNNER_TEMP/tmux-3.8/tmux" "$bin_dir/tmux"
-          elif ! "$bin_dir/tmux" -V >/dev/null 2>&1; then
-            bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" tmux
           fi
           echo "$bin_dir" >> "$GITHUB_PATH"
           "$bin_dir/tmux" -V
