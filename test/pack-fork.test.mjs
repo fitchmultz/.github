@@ -9,10 +9,12 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
@@ -282,6 +284,22 @@ await test("pack-fork packs only the pinned source and native production lock fr
       rmSync(path);
     }
   }
+
+  await t.test("packs from a sparse workflow checkout using the fork's TypeScript", () => {
+    const workflowScripts = join(root, "workflow-source/scripts");
+    mkdirSync(workflowScripts, { recursive: true });
+    cpSync(cli, join(workflowScripts, "pack-fork.mjs"));
+    cpSync(new URL("../scripts/common.mjs", import.meta.url), join(workflowScripts, "common.mjs"));
+    const compiler = dirname(createRequire(import.meta.url).resolve("typescript/package.json"));
+    const forkCompiler = join(source, "node_modules/typescript");
+    symlinkSync(compiler, forkCompiler, "dir");
+    try {
+      exec(process.execPath, [join(workflowScripts, "pack-fork.mjs"), "fork", "sparse", ref]);
+      assert.ok(existsSync(join(root, "sparse/receipt.json")));
+    } finally {
+      rmSync(forkCompiler);
+    }
+  });
 
   await t.test("accepts a packed declaration with a bracketed filename", () => {
     withDeclaration("dist/[id].d.ts", "export type Id = string;", () => {

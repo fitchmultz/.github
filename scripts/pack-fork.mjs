@@ -7,6 +7,7 @@ import {
   readdirSync,
   rmSync,
 } from "node:fs";
+import { createRequire, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,6 +21,9 @@ import {
   sha256,
   writeJson,
 } from "./common.mjs";
+
+/** @import { Node } from "typescript/ast" */
+/** @typedef {{ specifier: string, reference: boolean }} DeclarationSpecifier */
 
 const usage = `Usage: node scripts/pack-fork.mjs SOURCE OUTPUT EXPECTED_SHA
 Pack a built fork's public workspaces and write OUTPUT/receipt.json.
@@ -75,235 +79,81 @@ const packages = records(artifactSet.packages).map((pkg) => ({
   tarballPath: string(pkg.tarballPath),
   integrity: string(pkg.integrity),
 }));
-const stringEscapes = new Map([
-  ["0", "\0"],
-  ["b", "\b"],
-  ["f", "\f"],
-  ["n", "\n"],
-  ["r", "\r"],
-  ["t", "\t"],
-  ["v", "\v"],
-  ["\n", ""],
-  ["\r", ""],
-  ["\r\n", ""],
-  ["\u2028", ""],
-  ["\u2029", ""],
-]);
-
-/** @param {string} literal */
-function decodeSpecifier(literal) {
-  return literal
-    .slice(1, -1)
-    .replace(/\\(?:u\{[\da-fA-F]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|\r\n|.)/gs, (match) => {
-      const escape = match.slice(1);
-      if (escape.startsWith("u{")) {
-        return String.fromCodePoint(Number.parseInt(escape.slice(2, -1), 16));
-      }
-      if (escape.length > 1 && (escape.startsWith("u") || escape.startsWith("x"))) {
-        return String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
-      }
-      return stringEscapes.get(escape) ?? escape;
-    });
-}
-
-/** @param {string} text */
-function* declarationTokens(text) {
-  const tokenPattern =
-    /^#![^\r\n\u2028\u2029]*|\s+|\/\*.*?\*\/|\/\/[^\r\n\u2028\u2029]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:[$\u200C\u200D\p{ID_Continue}]|\\u(?:[\da-fA-F]{4}|\{[\da-fA-F]+\}))+|./suy;
-  const templatePart = /(?:\\.|[^`$\\]|\$(?!\{))*(`|\$\{)/sy;
-  /** @type {number[]} */
-  const interpolationDepths = [];
-  let offset = 0;
-  while (offset < text.length) {
-    tokenPattern.lastIndex = offset;
-    const match = tokenPattern.exec(text);
-    assert.ok(match !== null);
-    const token = match[0];
-    offset = tokenPattern.lastIndex;
-    if (token.trim() !== "") {
-      yield token;
-    }
-
-    // Ignore raw template text but resume tokenization inside ${...} types.
-    const depth = interpolationDepths.at(-1);
-    if (token === "`" || (token === "}" && depth === 0)) {
-      if (token === "}") {
-        interpolationDepths.pop();
-      }
-      templatePart.lastIndex = offset;
-      const part = templatePart.exec(text);
-      assert.ok(part !== null, "Unterminated declaration template literal");
-      offset = templatePart.lastIndex;
-      if (part[1] === "${") {
-        interpolationDepths.push(0);
-        yield "${";
-      }
-    } else if (depth !== undefined && (token === "{" || token === "}")) {
-      interpolationDepths[interpolationDepths.length - 1] = depth + (token === "{" ? 1 : -1);
-    }
-  }
-}
-
-/** @param {string} comment */
-function referencePath(comment) {
-  const attributes = /^\/\/\/\s*<reference\s+(.*?)\/>\s*$/.exec(comment)?.[1];
-  if (attributes !== undefined) {
-    for (const [, name, doubleQuoted, singleQuoted] of attributes.matchAll(
-      /(?:^|\s)([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g,
-    )) {
-      if (name === "path") {
-        return doubleQuoted ?? singleQuoted ?? null;
-      }
-    }
-  }
-  return null;
-}
-
-/** @param {string | undefined} token */
-function stringLiteral(token) {
-  return token !== undefined && /^["']/.test(token) ? token : null;
-}
-
-/** @param {string | undefined} token */
-function identifier(token) {
-  return token !== undefined && /^(?:[$_\p{ID_Start}]|\\u)/u.test(token);
-}
-
-/** @param {readonly string[]} tokens @param {number} start */
-function afterNamedBindings(tokens, start) {
-  if (tokens[start] === "{") {
-    const end = tokens.indexOf("}", start + 1);
-    return end === -1 ? start : end + 1;
-  }
-  return tokens[start] === "*" ? start + (tokens[start + 1] === "as" ? 3 : 1) : start;
-}
-
-/** @param {readonly string[]} tokens @param {number} start */
-function fromClause(tokens, start) {
-  return tokens[start] === "from" ? stringLiteral(tokens[start + 1]) : null;
-}
-
-/** @param {readonly string[]} tokens @param {number} start */
-function importClause(tokens, start) {
-  if (!identifier(tokens[start])) {
-    return fromClause(tokens, afterNamedBindings(tokens, start));
-  }
-  const next = tokens[start + 1];
-  if (next === "=" && tokens[start + 2] === "require" && tokens[start + 3] === "(") {
-    return stringLiteral(tokens[start + 4]);
-  }
-  if (next === ",") {
-    return fromClause(tokens, afterNamedBindings(tokens, start + 2));
-  }
-  return fromClause(tokens, start + 1);
-}
-
-/** @param {readonly string[]} tokens @param {number} index */
-function moduleClause(tokens, index) {
-  const start = index + 1;
-  const next = tokens[start];
-  switch (tokens[index] ?? "") {
-    case "import":
-      return (
-        stringLiteral(next) ??
-        importClause(tokens, start) ??
-        (next === "type" || next === "defer" || next === "source"
-          ? importClause(tokens, start + 1)
-          : null)
+async function loadTypeScript() {
+  // Workflow runner scripts may be sparse-checked out without automation dependencies.
+  const compilerURL = pathToFileURL(
+    createRequire(import.meta.url).resolve("typescript/sync", {
+      paths: [source, import.meta.dirname],
+    }),
+  ).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const fromCompiler =
+        context.parentURL === import.meta.url && specifier.startsWith("typescript/");
+      return nextResolve(
+        specifier,
+        fromCompiler ? { ...context, parentURL: compilerURL } : context,
       );
-    case "export": {
-      const bindings = next === "type" ? start + 1 : start;
-      const end = afterNamedBindings(tokens, bindings);
-      return end !== bindings ? fromClause(tokens, end) : null;
-    }
-    default:
-      return null;
+    },
+  });
+  try {
+    return {
+      API: (await import("typescript/sync")).API,
+      SyntaxKind: (await import("typescript/ast")).SyntaxKind,
+      is: await import("typescript/ast/is"),
+    };
+  } finally {
+    hooks.deregister();
   }
 }
 
-/** @param {readonly string[]} tokens @param {number} index */
-function ambientBlock(tokens, index) {
-  const keyword = tokens[index];
-  if (keyword === "global" && tokens[index - 1] === "declare") {
-    return { body: index + 1, specifier: null };
-  }
-  if (keyword !== "module" && keyword !== "namespace") {
-    return null;
-  }
-  const name = tokens[index + 1];
-  const specifier = keyword === "module" ? stringLiteral(name) : null;
-  let body = index + 2;
-  if (specifier === null) {
-    if (!identifier(name)) {
-      return null;
-    }
-    while (tokens[body] === "." && identifier(tokens[body + 1])) {
-      body += 2;
-    }
-  }
-  return { body, specifier };
-}
+async function checkDeclarations() {
+  const { API, SyntaxKind, is } = await loadTypeScript();
+  using compiler = new API();
 
-/** @param {readonly string[]} tokens */
-function* moduleSpecifiers(tokens) {
-  // Only the file and ambient module blocks contain declaration statements.
-  const statementScopes = [true];
-  let moduleBody = -1;
-  for (const [index, token] of tokens.entries()) {
-    if (token === "{" || token === "${") {
-      statementScopes.push(index === moduleBody);
-      continue;
-    }
-    if (token === "}") {
-      statementScopes.pop();
-      continue;
-    }
-    if (token === "import" && tokens[index + 1] === "(" && tokens[index - 1] !== ".") {
-      const specifier = stringLiteral(tokens[index + 2]);
-      if (specifier !== null) {
-        yield specifier;
+  /** @param {string} file @returns {DeclarationSpecifier[]} */
+  function scan(file) {
+    using declaration = compiler.createSourceFile(file, readFileSync(file, "utf8"));
+    const { sourceFile } = declaration;
+    const specifiers = sourceFile.referencedFiles.map(({ fileName }) => ({
+      specifier: fileName,
+      reference: true,
+    }));
+
+    /** @param {Node} node */
+    function visit(node) {
+      /** @type {Node | undefined} */
+      let specifier;
+      if (is.isImportDeclaration(node) || is.isExportDeclaration(node)) {
+        specifier = node.moduleSpecifier;
+      } else if (
+        is.isImportEqualsDeclaration(node) &&
+        is.isExternalModuleReference(node.moduleReference)
+      ) {
+        specifier = node.moduleReference.expression;
+      } else if (is.isModuleDeclaration(node)) {
+        specifier = node.name;
+      } else if (is.isImportTypeNode(node) && is.isLiteralTypeNode(node.argument)) {
+        specifier = node.argument.literal;
+      } else if (is.isCallExpression(node) && node.expression.kind === SyntaxKind.ImportKeyword) {
+        specifier = node.arguments[0];
       }
-      continue;
-    }
-    if (statementScopes.at(-1) !== true) {
-      continue;
-    }
-    const ambient = ambientBlock(tokens, index);
-    if (ambient !== null) {
-      moduleBody = ambient.body;
-      if (ambient.specifier !== null) {
-        yield ambient.specifier;
+      if (specifier !== undefined && is.isStringLiteralLikeNode(specifier)) {
+        specifiers.push({ specifier: specifier.text, reference: false });
       }
+      node.forEachChild(visit);
     }
-    const specifier = moduleClause(tokens, index);
-    if (specifier !== null) {
-      yield specifier;
-    }
+    visit(sourceFile);
+    return specifiers;
+  }
+
+  for (const { name, tarballPath } of packages) {
+    checkDeclarationTarball(name, tarballPath, scan);
   }
 }
 
-/** @param {string} text @returns {Generator<{ specifier: string, reference: boolean }>} */
-function* declarationSpecifiers(text) {
-  /** @type {string[]} */
-  const tokens = [];
-  for (const token of declarationTokens(text)) {
-    if (token.startsWith("//") || token.startsWith("/*") || token.startsWith("#!")) {
-      // Triple-slash references are only directives before the first code token.
-      const specifier = tokens.length === 0 ? referencePath(token) : null;
-      if (specifier !== null) {
-        yield { specifier, reference: true };
-      }
-    } else {
-      tokens.push(token);
-    }
-  }
-  for (const specifier of moduleSpecifiers(tokens)) {
-    yield { specifier: decodeSpecifier(specifier), reference: false };
-  }
-}
-
-/** @param {string} name @param {string} tarballPath */
-function checkDeclarations(name, tarballPath) {
+/** @param {string} name @param {string} tarballPath @param {(file: string) => DeclarationSpecifier[]} scan */
+function checkDeclarationTarball(name, tarballPath, scan) {
   using extracted = mkdtempDisposableSync(join(tmpdir(), "pi-fork-declarations-"));
   run("tar", ["-xf", tarballPath, "-C", extracted.path], { quiet: true });
   const packageRoot = join(extracted.path, "package");
@@ -313,7 +163,7 @@ function checkDeclarations(name, tarballPath) {
     }
     const file = join(entry.parentPath, entry.name);
     const packageFile = posix.relative(packageRoot, file);
-    for (const { specifier, reference } of declarationSpecifiers(readFileSync(file, "utf8"))) {
+    for (const { specifier, reference } of scan(file)) {
       const path = specifier.replaceAll("\\", "/");
       if (reference ? posix.isAbsolute(path) : !/^\.\.?(?:\/|$)/.test(path)) {
         continue;
@@ -327,9 +177,7 @@ function checkDeclarations(name, tarballPath) {
   }
 }
 try {
-  for (const { name, tarballPath } of packages) {
-    checkDeclarations(name, tarballPath);
-  }
+  await checkDeclarations();
 } catch (error) {
   rmSync(output, { recursive: true, force: true });
   throw error;
