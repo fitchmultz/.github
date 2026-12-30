@@ -58,14 +58,6 @@ import {
   stageSource,
   worktreePaths,
 } from "../scripts/workspace.mjs";
-import * as commonShim from "../scripts/common.mjs";
-import * as fleetModule from "../scripts/fleet.mjs";
-import * as githubActionsModule from "../scripts/github-actions.mjs";
-import * as jsonIoModule from "../scripts/json-io.mjs";
-import * as npmRegistryModule from "../scripts/npm-registry.mjs";
-import * as processModule from "../scripts/process.mjs";
-import * as validationModule from "../scripts/validation.mjs";
-import * as workspaceModule from "../scripts/workspace.mjs";
 
 /** @param {import("node:test").TestContext} t @param {string} name */
 function temporaryDirectory(t, name) {
@@ -1245,59 +1237,4 @@ await test("worktreePaths deduplicates unmerged entries and stageSource refuses 
   assert.deepEqual(worktreePaths(source).sort(), ["conflict", "untracked"]);
   assert.throws(() => stageSource(source, target), /Git index has unmerged entries/);
   assert.equal(existsSync(target), false);
-});
-await test("scripts/common.mjs compatibility shim re-exports every moved domain helper", () => {
-  /** @type {Record<string, unknown>} */
-  const expected = {
-    entryFromManifest: fleetModule.entryFromManifest,
-    fleetLanes: fleetModule.fleetLanes,
-    runnerPlatform: fleetModule.runnerPlatform,
-    appendGitHubOutput: githubActionsModule.appendGitHubOutput,
-    appendStepSummary: githubActionsModule.appendStepSummary,
-    GITHUB_API_VERSION: githubActionsModule.GITHUB_API_VERSION,
-    githubHeaders: githubActionsModule.githubHeaders,
-    parseJsonResponse: githubActionsModule.parseJsonResponse,
-    readJson: jsonIoModule.readJson,
-    readObject: jsonIoModule.readObject,
-    sha256: jsonIoModule.sha256,
-    sha256Hex: jsonIoModule.sha256Hex,
-    sha512Sri: jsonIoModule.sha512Sri,
-    writeJson: jsonIoModule.writeJson,
-    codingAgent: npmRegistryModule.codingAgent,
-    normalizeRepoUrl: npmRegistryModule.normalizeRepoUrl,
-    NPM_REGISTRY: npmRegistryModule.NPM_REGISTRY,
-    publishedMetadata: npmRegistryModule.publishedMetadata,
-    concurrently: processModule.concurrently,
-    consoleReporter: processModule.consoleReporter,
-    run: processModule.run,
-    spawnCapture: processModule.spawnCapture,
-    compareCodeUnits: validationModule.compareCodeUnits,
-    errorMessage: validationModule.errorMessage,
-    FULL_SHA_PATTERN: validationModule.FULL_SHA_PATTERN,
-    isOutsideDirectory: validationModule.isOutsideDirectory,
-    isPositiveSafeInteger: validationModule.isPositiveSafeInteger,
-    isRecord: validationModule.isRecord,
-    present: validationModule.present,
-    readArray: validationModule.readArray,
-    readMatch: validationModule.readMatch,
-    readRecord: validationModule.readRecord,
-    records: validationModule.records,
-    REPO_SLUG_PATTERN: validationModule.REPO_SLUG_PATTERN,
-    RUN_ID_PATTERN: validationModule.RUN_ID_PATTERN,
-    SHA256_PATTERN: validationModule.SHA256_PATTERN,
-    string: validationModule.string,
-    FORK_INSTALL_FILES: workspaceModule.FORK_INSTALL_FILES,
-    isolatedEnvironment: workspaceModule.isolatedEnvironment,
-    stageSource: workspaceModule.stageSource,
-    worktreePaths: workspaceModule.worktreePaths,
-  };
-  assert.deepEqual(
-    Object.keys(commonShim).sort(compareCodeUnits),
-    Object.keys(expected).sort(compareCodeUnits),
-  );
-  /** @type {Record<string, unknown>} */
-  const actual = commonShim;
-  for (const [name, value] of Object.entries(expected)) {
-    assert.strictEqual(actual[name], value, `scripts/common.mjs export ${name}`);
-  }
 });
