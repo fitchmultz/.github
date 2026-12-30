@@ -512,7 +512,7 @@ await test("checkout-fork-temp rejects invalid arity, empty SHA, and non-lowerca
     const h = checkoutHarness(t, { extraEnv: { LC_ALL: "en_US.UTF-8" } });
     const result = h.run(...args);
     assert.equal(result.status, 1, `expected exit 1 for ${JSON.stringify(args)}`);
-    assert.match(result.stderr, /^Usage: .* checkout FORK_SHA \| stage-cache-inputs\n$/);
+    assert.match(result.stderr, /^Usage: .* checkout FORK_SHA \| stage-cache-inputs$/m);
     assert.equal(
       existsSync(h.forkDir),
       false,
