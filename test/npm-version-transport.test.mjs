@@ -875,6 +875,7 @@ await test("releaseFetch pins live HTTPS redirect connections to the addresses i
     outgoing.writeHead(200, "Pinned", {
       "Content-Encoding": "gzip",
       "X-Target": incoming.url ?? "",
+      "X-Target-User-Agent": incoming.headers["user-agent"] ?? "",
     });
     outgoing.end(
       gzipSync(
@@ -913,16 +914,20 @@ await test("releaseFetch pins live HTTPS redirect connections to the addresses i
     assert.equal(connections, 0);
   }
   answers = [{ address }];
-  const response = await releaseFetch("npm", start, { lookup, attemptTimeoutMs: 3_000 });
-  assert.equal(response.status, 200);
-  assert.equal(response.statusText, "Pinned");
-  assert.equal(response.headers.get("x-target"), "/archive");
-  assert.deepEqual(await response.json(), { servername: hostname, encoding: "identity" });
-  assert.equal(connections, 1);
-  assert.equal(lookup.mock.callCount(), 4);
+  for (const userAgent of [undefined, "release-transport-fixture"]) {
+    const headers = userAgent === undefined ? {} : new Headers({ "User-Agent": userAgent });
+    const response = await releaseFetch("npm", start, { lookup, headers, attemptTimeoutMs: 3_000 });
+    assert.equal(response.status, 200);
+    assert.equal(response.statusText, "Pinned");
+    assert.equal(response.headers.get("x-target"), "/archive");
+    assert.equal(response.headers.get("x-target-user-agent"), userAgent ?? "node");
+    assert.deepEqual(await response.json(), { servername: hostname, encoding: "identity" });
+  }
+  assert.equal(connections, 2);
+  assert.equal(lookup.mock.callCount(), 5);
   assert.deepEqual(
     lookups.map((options) => options?.all),
-    [true, true, true, true],
+    [true, true, true, true, true],
   );
 
   const caller = new AbortController();
@@ -937,7 +942,7 @@ await test("releaseFetch pins live HTTPS redirect connections to the addresses i
     },
   });
   await assert.rejects(canceled, { cause: reason });
-  assert.equal(connections, 1);
+  assert.equal(connections, 2);
 });
 
 await test("releaseFetch can abort while checking a public redirect's DNS records", async (t) => {

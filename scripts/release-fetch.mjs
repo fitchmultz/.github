@@ -202,6 +202,9 @@ function fetchPinnedRedirect(request, url, options) {
   if (!headers.has("accept-encoding")) {
     headers.set("accept-encoding", "identity");
   }
+  if (!headers.has("user-agent")) {
+    headers.set("user-agent", "node");
+  }
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
   const hostname = addressHostname(url);
   return new Promise((resolve, reject) => {
