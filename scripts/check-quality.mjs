@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseTree } from "jsonc-parser";
 import { parseSync } from "oxc-parser";
 import {
   concurrently,
@@ -33,7 +34,7 @@ import {
 import { tsCommentViolations } from "./oxlint-ts-comments.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
-/** @import { Expression, ObjectExpression } from "oxc-parser" */
+/** @import { Node, ParseError } from "jsonc-parser" */
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
@@ -547,87 +548,48 @@ async function effectiveProject(project, output) {
   return { project, roots, options, references, passed: shown.passed };
 }
 
-/** @param {ObjectExpression} node */
-function jsonObject(node) {
-  /** @type {Record<string, unknown>} */
-  const object = {};
-  for (const property of node.properties) {
-    if (
-      property.type !== "Property" ||
-      property.kind !== "init" ||
-      property.computed ||
-      property.shorthand ||
-      property.method ||
-      property.key.type !== "Literal" ||
-      typeof property.key.value !== "string"
-    ) {
-      throw new SyntaxError("Expected a JSON property");
-    }
-    jsonValue(property.key);
-    Object.defineProperty(object, property.key.value, {
-      value: jsonValue(property.value),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return object;
-}
-
-/** @param {Expression} node @returns {unknown} */
-function jsonValue(node) {
-  if (node.type === "ObjectExpression") {
-    return jsonObject(node);
-  }
-  if (node.type === "ArrayExpression") {
-    return node.elements.map((element) => {
-      if (element === null || element.type === "SpreadElement") {
-        throw new SyntaxError("Expected a JSON array element");
+/** @param {Node} node @returns {unknown} */
+function jsoncValue(node) {
+  if (node.type === "object") {
+    /** @type {Record<string, unknown>} */
+    const object = {};
+    for (const property of node.children ?? []) {
+      const [key, value] = property.children ?? [];
+      if (key?.type !== "string" || value === undefined) {
+        throw new SyntaxError("Expected a JSONC property");
       }
-      return jsonValue(element);
-    });
+      // Unlike parse(), defining an own property cannot invoke the __proto__ setter.
+      Object.defineProperty(object, string(key.value), {
+        value: jsoncValue(value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return object;
   }
-  if (
-    node.type === "Literal" &&
-    node.raw !== null &&
-    (node.value === null ||
-      typeof node.value === "string" ||
-      typeof node.value === "boolean" ||
-      (typeof node.value === "number" && Number.isFinite(node.value)))
-  ) {
-    // ESTree also accepts JavaScript spellings such as single quotes and hex numbers.
-    return JSON.parse(node.raw);
+  if (node.type === "array") {
+    return (node.children ?? []).map(jsoncValue);
   }
-  if (
-    node.type === "UnaryExpression" &&
-    node.operator === "-" &&
-    node.argument.type === "Literal" &&
-    typeof node.argument.value === "number"
-  ) {
-    jsonValue(node.argument);
-    return -node.argument.value;
+  /** @type {unknown} */
+  const value = node.value;
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new SyntaxError("Expected a finite JSONC number");
   }
-  throw new SyntaxError("Expected a JSON value");
+  return value;
 }
 
 /** @param {string} file @returns {Record<string, unknown> | undefined} */
 export function readRawTsconfig(file) {
   try {
     const raw = readFileSync(resolve(root, file), "utf8").replace(/^\uFEFF/, "");
-    const parsed = parseSync("tsconfig.js", `(${raw}\n)`, { sourceType: "module" });
-    const [statement] = parsed.program.body;
-    if (
-      parsed.errors.length > 0 ||
-      parsed.program.body.length !== 1 ||
-      statement?.type !== "ExpressionStatement"
-    ) {
+    /** @type {ParseError[]} */
+    const errors = [];
+    const tree = parseTree(raw, errors, { allowTrailingComma: true });
+    if (errors.length > 0 || tree?.type !== "object") {
       return;
     }
-    let { expression } = statement;
-    if (expression.type === "ParenthesizedExpression") {
-      expression = expression.expression;
-    }
-    return expression.type === "ObjectExpression" ? jsonObject(expression) : undefined;
+    return readRecord(jsoncValue(tree));
   } catch {
     return;
   }

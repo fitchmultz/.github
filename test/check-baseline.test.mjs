@@ -942,6 +942,63 @@ await test(
 );
 
 await test(
+  "home runner word expansion shares variable choices and bounds distinct combinations",
+  options,
+  (t) => {
+    const { cwd, track } = checkout(t);
+    track("AGENTS.md", link);
+    track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
+    /** @param {string} run @param {RegExp} [error] */
+    function check(run, error) {
+      track(
+        ".github/workflows/expansion.yml",
+        JSON.stringify({
+          on: "push",
+          jobs: {
+            expand: {
+              "runs-on": ["self-hosted", "Linux", "home-linux-isolated"],
+              steps: [{ run }],
+            },
+          },
+        }),
+      );
+      const result = spawnSync(process.execPath, ["--max-old-space-size=128", script], {
+        cwd,
+        env: hermeticEnv(),
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      const log = result.stdout + result.stderr;
+      assert.ifError(result.error);
+      assert.equal(result.status, error === undefined ? 0 : 1, log);
+      if (error !== undefined) {
+        assert.match(log, error);
+      }
+    }
+
+    const x86 = /expansion\.yml: expand step 1: home-linux-isolated can run on ARM64/;
+    const repeated = "$a-".repeat(30);
+    const arch = "if [ -f flag ]; then a=amd64; else a=arm64; fi";
+    check(`${arch}; curl "https://example.org/${repeated}"`, x86);
+    check(`${arch}; url="https://example.org/${repeated}"; curl "$url"`, x86);
+    check(`if [ -f flag ]; then a=x; else a=y; fi; echo "${"$a".repeat(30)}"`);
+    check(
+      'if [ -f flag ]; then a=""; else a=64; fi; curl "https://example.org/tool-${a:-amd}${a}"',
+    );
+    check('echo "$(curl https://example.org/tool-amd64)"', x86);
+
+    const names = Array.from({ length: 11 }, (_, i) => `a${i}`);
+    const alternatives = `if [ -f flag ]; then ${names.map((name) => `${name}=x`).join(" ")}; else ${names.map((name) => `${name}=y`).join(" ")}; fi`;
+    const word = names.map((name) => `$${name}`).join("");
+    const limit =
+      /expansion\.yml: expand step 1: shell word expansion exceeds 1024 branch combinations/;
+    check(`${alternatives}; echo "${word}"`);
+    check(`${alternatives}; curl "https://example.org/${word}"`, limit);
+    check(`${alternatives}; url="https://example.org/${word}"`, limit);
+  },
+);
+
+await test(
   "the actionlint queue exception covers only validated queue: max sections in npm-version.yml and pi-canary.yml",
   options,
   (t) => {

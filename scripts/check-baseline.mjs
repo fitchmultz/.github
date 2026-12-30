@@ -226,21 +226,28 @@ function* downloadTargets(cmd, args) {
 const onlyValue = (words) => (words.size === 1 ? words.values().next().value : undefined);
 
 const variable = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?::-([^}]*))?\})$/;
+// Limit allocations before expanding independent branch choices, which otherwise grow as 2^N.
+const MAX_WORD_COMBINATIONS = 1024;
+
+/** @param {string} token */
+function variableReference(token) {
+  const match = variable.exec(token);
+  const name = match?.[1] ?? match?.[2];
+  return name === undefined ? undefined : { name, fallback: match?.[3] };
+}
 
 /** @param {string} token @param {Values} values */
 function expandVariable(token, values) {
-  const match = variable.exec(token);
-  const name = match?.[1] ?? match?.[2];
-  const fallback = match?.[3];
-  const bound = name === undefined ? undefined : values.get(name);
+  const ref = variableReference(token);
+  const fallback = ref?.fallback;
+  const bound = ref === undefined ? undefined : values.get(ref.name);
   return fallback === undefined
     ? (bound ?? [token])
     : [...(bound ?? [""])].map((value) => (value === "" ? fallback : value));
 }
 
-/** @param {Word} word @param {Values} values */
-function expandWord(word, values) {
-  let expanded = new Set([""]);
+/** @param {Word} word @param {Values} values @param {string} loc */
+function expandWord(word, values, loc) {
   const parts = word.parts?.flatMap(
     /** @returns {readonly WordPart[]} */
     (part) => (part.type === "DoubleQuoted" || part.type === "LocaleString" ? part.parts : [part]),
@@ -248,13 +255,55 @@ function expandWord(word, values) {
   if (parts === undefined) {
     return new Set([word.value]);
   }
-  for (const part of parts) {
-    const suffixes =
-      part.type === "SimpleExpansion" || part.type === "ParameterExpansion"
-        ? expandVariable(part.text, values)
-        : ["value" in part ? part.value : part.text];
-    expanded = new Set(
-      [...expanded].flatMap((prefix) => [...suffixes].map((suffix) => prefix + suffix)),
+  /** @type {Values} */
+  const choices = new Map();
+  const segments = parts.map((part) => {
+    if (part.type !== "SimpleExpansion" && part.type !== "ParameterExpansion") {
+      return "value" in part ? part.value : part.text;
+    }
+    const ref = variableReference(part.text);
+    if (ref === undefined) {
+      return part.text;
+    }
+    const options = values.get(ref.name);
+    if (options === undefined) {
+      return ref.fallback ?? part.text;
+    }
+    choices.set(ref.name, options);
+    return ref;
+  });
+  let productSize = 1;
+  for (const options of choices.values()) {
+    productSize *= options.size;
+    if (productSize > MAX_WORD_COMBINATIONS) {
+      throw new Error(
+        `${loc}: shell word expansion exceeds ${MAX_WORD_COMBINATIONS} branch combinations`,
+      );
+    }
+  }
+
+  /** @type {Map<string, string[]>} */
+  const domains = new Map([...choices].map(([name, options]) => [name, [...options]]));
+  /** @type {Map<string, string>} */
+  const binding = new Map();
+  /** @type {Set<string>} */
+  const expanded = new Set();
+  for (let combination = 0; combination < productSize; combination += 1) {
+    let index = combination;
+    for (const [name, options] of domains) {
+      binding.set(name, options[index % options.length] ?? "");
+      index = Math.floor(index / options.length);
+    }
+    expanded.add(
+      segments
+        .map((segment) => {
+          if (typeof segment === "string") {
+            return segment;
+          }
+          const value = binding.get(segment.name) ?? "";
+          return value === "" ? (segment.fallback ?? value) : value;
+        })
+        .join(""),
     );
   }
   return expanded;
@@ -366,7 +415,7 @@ function stripWrapper(wrapper, args) {
 
 /** @param {string} name @param {Set<string>[]} args */
 function unwrapExecution(name, args) {
-  let command = path.basename(name);
+  let command = name;
   while (command === "sudo" || command === "env" || command === "command") {
     if (!stripWrapper(command, args)) {
       return;
@@ -415,7 +464,7 @@ function checkHomeCommands(script, env, loc) {
 
   /** @param {Case} node */
   function visitCase(node) {
-    const selector = onlyValue(expandWord(node.word, values));
+    const selector = onlyValue(expandWord(node.word, values, loc));
     const patterns = node.items.map((item) => item.pattern.map(caseGlobPattern));
     if (selector !== undefined && probe.test(selector)) {
       const arm = arm64For(selector);
@@ -458,9 +507,15 @@ function checkHomeCommands(script, env, loc) {
 
   /** @param {Command} node */
   function checkCommand(node) {
+    const name = path.basename(node.name?.value ?? "");
+    if (!["curl", "wget", "docker", "sudo", "env", "command"].includes(name)) {
+      return;
+    }
     const invocation = unwrapExecution(
-      node.name?.value ?? "",
-      node.args.map((arg) => (arg.type === "Word" ? expandWord(arg, values) : new Set([arg.text]))),
+      name,
+      node.args.map((arg) =>
+        arg.type === "Word" ? expandWord(arg, values, loc) : new Set([arg.text]),
+      ),
     );
     if (invocation === undefined) {
       return;
@@ -506,7 +561,7 @@ function checkHomeCommands(script, env, loc) {
         node.index === undefined &&
         node.value.type === "Word"
       ) {
-        values.set(node.name, expandWord(node.value, values));
+        values.set(node.name, expandWord(node.value, values, loc));
       }
       forEachChild(node, visit);
     }

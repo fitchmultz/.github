@@ -21,6 +21,7 @@ import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/comm
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const qualityScript = join(repoRoot, "scripts/check-quality.mjs");
 const hasToolchain =
+  existsSync(join(repoRoot, "node_modules/jsonc-parser/package.json")) &&
   existsSync(join(repoRoot, "node_modules/oxlint/bin/oxlint")) &&
   existsSync(join(repoRoot, "node_modules/oxfmt/bin/oxfmt")) &&
   existsSync(join(repoRoot, "node_modules/typescript/bin/tsc"));
@@ -50,6 +51,7 @@ await test(
       values: [-12.5, false, null],
     });
     for (const raw of [
+      "",
       "[]",
       '<!-- comment\n{"a":1}',
       '({"a":1})',
@@ -68,7 +70,10 @@ await test(
       '{ "a": /a/ }',
       '{ "a": 1n }',
       '{ "a": -Infinity }',
+      '{ "a": - 1 }',
+      '{ "a": -/*comment*/1 }',
       '{ "a": -1e999 }',
+      '{ "a": 1e999 }',
       '{ "a": 0x10 }',
       "{ 'a': 1 }",
       '{}); sideEffect(); ({ "a": 1 }',
