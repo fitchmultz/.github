@@ -538,7 +538,6 @@ const x86UrlPattern =
   /^https?:\/\/[^/\s"'?#]+[/?#][^\s"']*(?<![a-z0-9])(?:x86_64|x86-64|amd64|x64)(?![a-z0-9])/i;
 const localBuiltins = new Set(["local", "declare", "typeset"]);
 const persistentPrefixBuiltins = new Set(["export", "readonly"]);
-const isPositionalParam = (/** @type {string} */ key) => /^(?:[1-9]\d*|@|\*)$/.test(key);
 const validIdentifier = /^[A-Za-z_]\w*$/;
 
 /** @param {string} s */
@@ -631,7 +630,7 @@ function takePositionalBindings(values) {
   /** @type {Map<string, Set<string> | undefined>} */
   const saved = new Map();
   for (const [key, val] of values) {
-    if (isPositionalParam(key)) {
+    if (/^(?:[1-9]\d*|@|\*)$/.test(key)) {
       saved.set(key, val);
       values.delete(key);
     }
@@ -795,10 +794,8 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
 
   /** @param {Command} node */
   function visitLocalBuiltin(node) {
-    const isGlobal = node.args.some(
-      (a) => a.type === "Word" && /^-[A-Za-z]*g[A-Za-z]*$/.test(a.value),
-    );
-    const frame = isGlobal ? undefined : localFrames[localFrames.length - 1];
+    const g = node.args.some((a) => a.type === "Word" && /^-[A-Za-z]*g[A-Za-z]*$/.test(a.value));
+    const frame = g ? undefined : localFrames[localFrames.length - 1];
     for (const item of node.suffix) {
       if (item.type === "Assignment") {
         saveSlot(frame, item.name);
@@ -825,31 +822,34 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
     const rawArgs = node.args.map((a) =>
       a.type === "Word" ? ([...expandWord(a, values, false)][0] ?? a.value) : a.text,
     );
-    if (rawNames.length === 1 && rawNames[0] === "unset") {
-      handleUnset(rawArgs, values, functions);
-      return;
-    }
     const prefixes = node.prefix.filter((item) => item.type === "Assignment");
-    const scoped = cloneMap(values);
-    for (const a of prefixes) {
-      applyAssignmentTo(scoped, a);
-    }
-    for (const rawName of rawNames) {
-      if (rawName.includes("$")) {
-        const branches = [...functions.keys()].map((n) =>
-          isolated(() => callFunction(n, rawArgs, prefixes)),
-        );
-        if (branches.length > 0) {
-          ({ values, functions } = mergeStates([{ values, functions }, ...branches]));
-        }
+    /** @param {string} rawName */
+    const dispatchName = (rawName) => {
+      if (rawName === "unset") {
+        handleUnset(rawArgs, values, functions);
+        return;
+      }
+      const cmdScope = cloneMap(values);
+      for (const a of prefixes) {
+        applyAssignmentTo(cmdScope, a);
+      }
+      const callFn = (/** @type {string} */ n) =>
+        isolated(() => callFunction(n, rawArgs, prefixes));
+      const branches = rawName.includes("$") ? [...functions.keys()].map(callFn) : [];
+      if (branches.length > 0) {
+        ({ values, functions } = mergeStates([{ values, functions }, ...branches]));
       } else if (functions.has(rawName)) {
         callFunction(rawName, rawArgs, prefixes);
       }
-      const cmdScope = cloneMap(scoped);
       const unwrapped = unwrapExecution(path.basename(rawName), rawArgs, cmdScope);
       if (unwrapped !== undefined) {
         checkExternalCommand(unwrapped.command, unwrapped.args, cmdScope, prefixes.length > 0);
       }
+    };
+    if (rawNames.length === 1 && rawNames[0] !== undefined) {
+      dispatchName(rawNames[0]);
+    } else if (rawNames.length > 1) {
+      ({ values, functions } = mergeStates(rawNames.map((n) => isolated(() => dispatchName(n)))));
     }
   }
 
@@ -1067,10 +1067,9 @@ function validatedQueue(file) {
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkShell(files, report) {
   const scripts = files.filter(shellScript);
+  const actions = files.filter((p) => /(?:^|\/)action\.ya?ml$/.test(p));
   /** @type {((o: Reporter) => Promise<unknown>)[]} */
-  const tasks = files
-    .filter((p) => /(?:^|\/)action\.ya?ml$/.test(p))
-    .map((f) => (o) => checkComposite(f, o));
+  const tasks = actions.map((f) => (o) => checkComposite(f, o));
   if (scripts.length > 0) {
     tasks.push((o) => run(o, shellcheck, ["--", ...scripts]));
   }
@@ -1121,22 +1120,22 @@ async function main(args) {
       process.stdout.write(usage);
     } else {
       const first = args[0] ?? "";
-      const err = first.startsWith("-")
+      const isFlag = first.startsWith("-");
+      const detail = isFlag
         ? `Unknown option: ${first}`
         : `Unexpected arguments: ${args.join(" ")}`;
-      process.stderr.write(`${err}\n${usage}`);
+      process.stderr.write(`${detail}\n${usage}`);
       process.exitCode = 1;
     }
     return;
   }
   const scope = inventory(true);
+  const url = "https://fitchhub.com/standards/agent-baseline.md";
   const urlRe = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
   const okLink = ["AGENTS.md", "AGENTS.override.md"].some(
     (f) => scope.files.includes(f) && fs.existsSync(f) && urlRe.test(fs.readFileSync(f, "utf8")),
   );
-  const linkErr =
-    "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md";
-  assert.ok(okLink, linkErr);
+  assert.ok(okLink, `Link ${url} in AGENTS.md or AGENTS.override.md`);
   const quality = { passed: true };
   /** @type {((r: Reporter) => Promise<unknown>)[]} */
   const tasks = [
@@ -1148,9 +1147,9 @@ async function main(args) {
   ];
   const python = scope.files.filter((f) => /\.pyi?$/.test(f));
   if (python.length > 0) {
-    const ruffRun = (/** @type {readonly string[]} */ a) => (/** @type {Reporter} */ o) =>
+    const py = (/** @type {string[]} */ a) => (/** @type {Reporter} */ o) =>
       run(o, ruff, [...a, "--", ...python]);
-    tasks.push((r) => c.concurrently(r, [ruffRun(["check"]), ruffRun(["format", "--check"])]));
+    tasks.push((r) => c.concurrently(r, [py(["check"]), py(["format", "--check"])]));
   }
   try {
     await c.concurrently(c.consoleReporter, tasks);

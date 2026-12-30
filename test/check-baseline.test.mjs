@@ -1191,6 +1191,12 @@ await test(
       },
       {
         run: 'arch=amd64\nsetup() { arch=arm64; }\nif [[ -n "$TOKEN" ]]; then unset -f setup; fi\nsetup || :\ncurl -fsSL "https://example.org/tool-$arch"',
+      }, // P2 (PRRT_kwDOUjIs7s7KV5EY): expanded command names join from the same incoming state.
+      {
+        run: 'bad() { arch=amd64; }\ngood() { arch=arm64; }\nif [[ -n "$TOKEN" ]]; then fn=bad; else fn=good; fi\n"$fn"\ncurl -fsSL "https://example.org/tool-$arch"',
+      },
+      {
+        run: 'arch=amd64\ngood() { arch=arm64; }\nif [[ -n "$TOKEN" ]]; then fn=good; else fn=:; fi\n"$fn"\ncurl -fsSL "https://example.org/tool-$arch"',
       },
     ];
     for (const step of unsafeSteps) {
@@ -1273,6 +1279,16 @@ await test(
           "arch=amd64",
           'if [[ -n "$TOKEN" ]]; then setup() { arch=arm64; }; else setup() { arch=aarch64; }; fi',
           "setup",
+          'curl -fsSL "https://example.org/tool-$arch"',
+        ].join("\n"),
+      },
+      // P2 (PRRT_kwDOUjIs7s7KV5EY): all expanded command-name candidates stay ARM-safe.
+      {
+        run: [
+          "f1() { arch=arm64; }",
+          "f2() { arch=aarch64; }",
+          'if [[ -n "$TOKEN" ]]; then fn=f1; else fn=f2; fi',
+          '"$fn"',
           'curl -fsSL "https://example.org/tool-$arch"',
         ].join("\n"),
       },
