@@ -4,10 +4,16 @@ import {
   readRecord,
   readArray,
   records,
+  codingAgent,
+  isolatedEnvironment,
 } from "../../scripts/common.mjs";
+import { sourceMarker } from "../../scripts/npm-release-core.mjs";
+import { packPackage } from "../../scripts/npm-package.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,19 +21,31 @@ import { fileURLToPath } from "node:url";
 const script = fileURLToPath(new URL("../../scripts/npm-version.mjs", import.meta.url));
 const api = fileURLToPath(new URL("./npm-version-api.mjs", import.meta.url));
 const repository = "fitchmultz/pi-oracle";
-/** @param {string} sha */
-const marker = (sha) => `<!-- pi-npm-source: ${sha} -->`;
-
 const gitConfig = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
+function gitEnvironment() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, ...gitConfig };
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+  ]) {
+    delete env[key];
+  }
+  return env;
+}
 
 /** @param {string} executable @param {string[]} args @param {string} cwd */
 function command(executable, args, cwd) {
   const result = spawnSync(executable, args, {
     cwd,
     encoding: "utf8",
-    env: { ...process.env, ...gitConfig },
+    env: gitEnvironment(),
   });
-  assert.equal(result.status, 0, `${executable} ${args.join(" ")}: ${result.stderr}`);
+  success(result);
   return result.stdout.trim();
 }
 /** @param {string} cwd @param {...string} args */
@@ -105,9 +123,8 @@ function fixture(
     },
   });
   const env = {
-    ...process.env,
+    ...gitEnvironment(),
     NODE_OPTIONS: `--import=${api}`,
-    ...gitConfig,
     GITHUB_ACTIONS: "true",
     GITHUB_REF: "refs/heads/main",
     GITHUB_REPOSITORY: repo,
@@ -118,6 +135,7 @@ function fixture(
     FAKE_GITHUB_STATE: statePath,
     FAKE_GITHUB_REMOTE: remote,
     FAKE_GITHUB_LOG: log,
+    npm_config_cache: join(root, "npm-cache"),
   };
   const state = () => {
     const data = read(statePath);
@@ -139,11 +157,15 @@ function fixture(
   /** @param {string[]} args @param {string} [event] @param {NodeJS.ProcessEnv} [environment] */
   const invoke = (args, event = "push", environment = {}) => {
     writeFileSync(output, "");
-    return spawnSync(process.execPath, [script, ...args], {
+    const result = spawnSync(process.execPath, [script, ...args], {
       cwd: root,
       encoding: "utf8",
       env: { ...env, GITHUB_EVENT_NAME: event, ...environment },
     });
+    if (result.error) {
+      throw result.error;
+    }
+    return result;
   };
   /** @param {string} [event] @param {string[]} [extra] */
   const reconcile = (event, extra = []) =>
@@ -169,11 +191,14 @@ function fixture(
       const path = join(writer, "CHANGELOG.md");
       const current = readFileSync(path, "utf8");
       if (/^## Unreleased$/m.test(current)) {
-        writeFileSync(path, current.replace("## Unreleased\n", `## Unreleased\n\n${note}\n`));
+        writeFileSync(
+          path,
+          current.replace("## Unreleased\n", () => `## Unreleased\n\n${note}\n`),
+        );
       } else {
         writeFileSync(
           path,
-          current.replace("# Changes\n\n", `# Changes\n\n## Unreleased\n\n${note}\n\n`),
+          current.replace("# Changes\n\n", () => `# Changes\n\n## Unreleased\n\n${note}\n\n`),
         );
       }
     }
@@ -201,6 +226,9 @@ function fixture(
 
 /** @param {import("node:child_process").SpawnSyncReturns<string>} result */
 function success(result) {
+  if (result.error) {
+    throw result.error;
+  }
   assert.equal(result.status, 0, result.stderr);
 }
 
@@ -212,8 +240,9 @@ function recordFailedRelease(f, bump, version, source, event = "push") {
   {
     const s = f.state();
 
+    const id = 99 + s.runs.length;
     s.runs.unshift({
-      id: 99 + s.runs.length,
+      id,
       head_sha: bump,
       head_branch: "main",
       event,
@@ -221,12 +250,12 @@ function recordFailedRelease(f, bump, version, source, event = "push") {
       conclusion: "failure",
     });
 
-    s.artifacts.push({ name: `npm-candidate-${bump}`, expired: false });
+    s.artifacts.push({ run_id: id, name: `npm-candidate-${bump}`, expired: false });
     s.releases.push({
       id: 27 + s.releases.length,
       tag_name: `v${version}`,
       draft: true,
-      body: `<!-- pi-npm-release: ${bump} sha512-original -->\n${marker(source)}`,
+      body: `<!-- pi-npm-release: ${bump} sha512-original -->\n${sourceMarker(source)}`,
       assets: [{ id: 28 + s.releases.length, name: "original.tgz", digest: "sha256:original" }],
     });
     f.setState(s);
@@ -252,7 +281,7 @@ function completeRelease(f, bump, version, source, integrity = `sha512-${version
       {
         tag_name: `v${version}`,
         draft: false,
-        body: `<!-- pi-npm-release: ${bump} ${integrity} -->\n${marker(source)}`,
+        body: `<!-- pi-npm-release: ${bump} ${integrity} -->\n${sourceMarker(source)}`,
       },
     ];
     f.setState(s);
@@ -267,4 +296,132 @@ function failedRelease(f, args = [], event = "push") {
   return bump;
 }
 
-export { fixture, git, read, write, success, failedRelease, recordFailedRelease, completeRelease };
+/** @param {Buffer} bytes */
+const integrity = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+
+/** @param {import("node:test").TestContext} t @param {string} modules */
+function crossDeviceModules(t, modules) {
+  const rename = fs.renameSync;
+  const mock = t.mock.method(
+    fs,
+    "renameSync",
+    (
+      /** @type {import("node:fs").PathLike} */ from,
+      /** @type {import("node:fs").PathLike} */ to,
+    ) => {
+      if (from === modules) {
+        throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
+      }
+      rename(from, to);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return mock;
+}
+
+/** @param {string} root @param {string} directory */
+function packFixture(root, directory) {
+  const env = { ...isolatedEnvironment(root), npm_config_cache: join(root, "npm-cache") };
+  const { filename } = packPackage(directory, root, env);
+  return join(root, filename);
+}
+
+/** @param {string} root */
+function officialHostFixture(root) {
+  const version = "9.8.7";
+  const typebox = "typebox";
+  const manifest = {
+    name: `${codingAgent}-install`,
+    version,
+    dependencies: { [codingAgent]: version },
+  };
+  /** @type {Record<string,unknown>} */
+  const packages = { "": manifest };
+  /** @type {Record<string,string>} */
+  const responses = {};
+  for (const name of [codingAgent, typebox]) {
+    const directory = join(root, name.replace("/", "-"));
+    mkdirSync(join(directory, "dist"), { recursive: true });
+    const fields =
+      name === codingAgent
+        ? { bin: { pi: "dist/cli.js" }, dependencies: { typebox: version } }
+        : {};
+    write(join(directory, "package.json"), { name, version, ...fields });
+    writeFileSync(join(directory, "dist", "index.js"), "module.exports = true;\n");
+    writeFileSync(join(directory, "dist", "cli.js"), "#!/usr/bin/env node\n");
+    const packed = packFixture(root, directory);
+    success(
+      spawnSync("npm", ["cache", "add", packed], {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...isolatedEnvironment(root), npm_config_cache: join(root, "npm-cache") },
+      }),
+    );
+    const tarball = `https://registry.npmjs.org/${name}/fixture.tgz`;
+    const sri = integrity(readFileSync(packed));
+    packages[`node_modules/${name}`] = { version, resolved: tarball, integrity: sri, ...fields };
+    responses[`https://registry.npmjs.org/${encodeURIComponent(name)}/latest`] = JSON.stringify({
+      name,
+      version,
+      dist: { tarball, integrity: sri },
+      ...fields,
+    });
+  }
+  const tag = `v${version}`;
+  const sha = "a".repeat(40);
+  const release = `https://github.com/earendil-works/pi/releases/download/${tag}`;
+  const hostApi = "https://api.github.com/repos/earendil-works/pi";
+  const files = [
+    ["package.json", JSON.stringify(manifest)],
+    ["package-lock.json", JSON.stringify({ lockfileVersion: 3, packages })],
+  ];
+  /** @type {string[]} */
+  const sums = [];
+  const entries = files.map(([file, bytes]) => {
+    assert.ok(file !== undefined && bytes !== undefined);
+    const name = `pi-coding-agent-install-${file}`;
+    responses[
+      `https://raw.githubusercontent.com/earendil-works/pi/${sha}/packages/coding-agent/install-lock/${file}`
+    ] = bytes;
+    sums.push(`${createHash("sha256").update(bytes).digest("hex")}  ${name}`);
+    return [name, bytes];
+  });
+  entries.push(["SHA256SUMS", sums.join("\n")]);
+  const assets = entries.map(([name, bytes]) => {
+    assert.ok(name !== undefined && bytes !== undefined);
+    const url = `${release}/${name}`;
+    responses[url] = bytes;
+    return {
+      name,
+      browser_download_url: url,
+      digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+    };
+  });
+  responses[`${hostApi}/releases/tags/${tag}`] = JSON.stringify({
+    tag_name: tag,
+    draft: false,
+    prerelease: false,
+    assets,
+  });
+  responses[`${hostApi}/git/ref/tags/${tag}`] = JSON.stringify({ object: { type: "commit", sha } });
+  return responses;
+}
+
+export {
+  fixture,
+  git,
+  read,
+  write,
+  success,
+  failedRelease,
+  recordFailedRelease,
+  completeRelease,
+  crossDeviceModules,
+  integrity,
+  officialHostFixture,
+  packFixture,
+};

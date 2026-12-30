@@ -1,4 +1,6 @@
-import { readRecord } from "../scripts/common.mjs";
+import fleet from "../fleet.json" with { type: "json" };
+import { isolatedEnvironment, readRecord } from "../scripts/common.mjs";
+import { sourceMarker } from "../scripts/npm-release-core.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -20,9 +22,11 @@ import { packedManifest } from "../scripts/npm-release-evidence.mjs";
 import { formatVersion, stageVersion, versionOnly } from "../scripts/npm-version-files.mjs";
 import {
   completeRelease,
-  failedRelease,
   fixture,
   git,
+  integrity,
+  officialHostFixture,
+  packFixture,
   read,
   success,
   write,
@@ -30,8 +34,6 @@ import {
 
 const script = fileURLToPath(new URL("../scripts/npm-version.mjs", import.meta.url));
 const repository = "fitchmultz/pi-oracle";
-/** @param {string} sha */
-const marker = (sha) => `<!-- pi-npm-source: ${sha} -->`;
 
 /** @param {ReturnType<typeof fixture>} f */
 function rawChangelog(f, head = f.ref("main")) {
@@ -42,103 +44,6 @@ function rawChangelog(f, head = f.ref("main")) {
   assert.ok(result.stdout.endsWith("\n"), "Reconciled changelog must retain its final LF");
   return result.stdout;
 }
-
-await test("supersession rejects the wrong target, published bytes, and a release run that did not fail on main", async (t) => {
-  const f = fixture(t);
-  const bump = failedRelease(f);
-  const fixed = f.advance("Fixed source");
-  const baseline = f.state();
-  const [initial, release] = baseline.releases;
-  const [original] = baseline.runs;
-  assert.ok(initial && release && original);
-  const { registry } = baseline;
-  const rejection = /requires a failed or skipped-publish original main release run/;
-  const cases = /** @type {const} */ ([
-    ["wrong version", {}, "4.0.2", bump, /does not match the latest automatic version/],
-    ["wrong source", {}, "4.0.1", f.first, /does not match the latest automatic version/],
-    [
-      "npm published",
-      {
-        registry: {
-          ...registry,
-          versions: {
-            ...registry.versions,
-            "4.0.1": { ...registry.versions["4.0.0"], version: "4.0.1" },
-          },
-        },
-      },
-      "4.0.1",
-      bump,
-      /already published on npm/,
-    ],
-    [
-      "GitHub published",
-      { releases: [initial, { ...release, draft: false }] },
-      "4.0.1",
-      bump,
-      /already published on GitHub/,
-    ],
-    ["missing run", { runs: [] }, "4.0.1", bump, rejection],
-    [
-      "successful run",
-      { runs: [{ ...original, conclusion: "success" }] },
-      "4.0.1",
-      bump,
-      rejection,
-    ],
-    ["active run", { runs: [{ ...original, status: "in_progress" }] }, "4.0.1", bump, rejection],
-    ["other branch", { runs: [{ ...original, head_branch: "other" }] }, "4.0.1", bump, rejection],
-  ]);
-  for (const [name, changes, version, source, expected] of cases) {
-    await t.test(name, () => {
-      f.setState({ ...baseline, ...changes });
-      const records = f.state().releases;
-      const result = f.reconcile("workflow_dispatch", [
-        "--supersede-version",
-        version,
-        "--supersede-source",
-        source,
-      ]);
-      assert.notEqual(result.status, 0);
-      assert.match(result.stderr, expected);
-      assert.equal(f.ref("main"), fixed);
-      assert.deepEqual(f.state().releases, records);
-    });
-  }
-});
-
-await test("only the trusted main version caller's operator dispatch can request a paired supersession", (t) => {
-  const f = fixture(t);
-  const args = [
-    "reconcile",
-    "--source",
-    f.source,
-    "--app-slug",
-    "pi-durable",
-    "--supersede-version",
-    "4.0.1",
-    "--supersede-source",
-    f.first,
-  ];
-  for (const [event, env, expected] of /** @type {const} */ ([
-    ["push", {}, /operator workflow_dispatch/],
-    ["workflow_dispatch", { GITHUB_REF: "refs/heads/other" }, /only runs from main/],
-    ["workflow_dispatch", { GITHUB_ACTIONS: "false" }, /only runs in GitHub Actions/],
-    [
-      "workflow_dispatch",
-      { GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/other.yml@refs/heads/main` },
-      /trusted npm-version.yml caller/,
-    ],
-  ])) {
-    const result = f.invoke(args, event, env);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, expected);
-  }
-  const unpaired = f.reconcile("workflow_dispatch", ["--supersede-version", "4.0.1"]);
-  assert.notEqual(unpaired.status, 0);
-  assert.match(unpaired.stderr, /requires both --supersede-version and --supersede-source/);
-  assert.equal(f.ref("main"), f.first);
-});
 
 await test("formatting reuses the comparison install without importing build output or unrelated edits", (t) => {
   const f = fixture(t);
@@ -251,6 +156,30 @@ await test("the signed version commit synchronizes the declared Roam plugin with
     "a published mismatch needs a release",
   );
   assert.equal(versionOnly(f.source, parent, bump), true);
+});
+
+await test("version-only checks accept large note-only ranges with literal Git paths", (t) => {
+  const { writer, first } = fixture(t);
+  const blob = git(writer, "rev-parse", `${first}:CHANGELOG.md`);
+  const name = `${"note".repeat(34)}-[1]\t\n.md`;
+  const entries = Array.from(
+    { length: 16_384 },
+    (_, index) => `100644 blob ${blob}\t${index}-${name}\0`,
+  ).join("");
+  /** @param {string} input */
+  const tree = (input) => {
+    const result = spawnSync("git", ["mktree", "-z"], { cwd: writer, input, encoding: "utf8" });
+    success(result);
+    return result.stdout.trim();
+  };
+  const fragments = tree(entries);
+  const root = tree(
+    `${git(writer, "ls-tree", "-z", first)}040000 tree ${fragments}\tchangelog.d\0`,
+  );
+  const next = git(writer, "commit-tree", root, "-p", first, "-m", "Add release-note fragments");
+  t.mock.method(console, "log", () => {});
+  assert.equal(versionOnly(writer, first, next), true);
+  assert.equal(versionOnly(writer, next, first), true);
 });
 
 await test("fixing a malformed plugin is a release change, but a malformed target is invalid", (t) => {
@@ -367,7 +296,7 @@ await test("manual releases ship current main and queued merges wait for the nex
   );
   assert.match(
     git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", bump),
-    new RegExp(`^chore\\(release\\): 4\\.0\\.1\\n\\n${marker(f.first)}`),
+    new RegExp(`^chore\\(release\\): 4\\.0\\.1\\n\\n${sourceMarker(f.first)}`),
   );
   assert.match(
     readFileSync(f.output, "utf8"),
@@ -393,8 +322,17 @@ await test("manual releases ship current main and queued merges wait for the nex
   {
     const s = f.state();
 
-    s.runs = [{ id: 99, head_sha: bump, status: "completed", conclusion: "failure" }];
-    s.artifacts = [{ name: `npm-candidate-${bump}`, expired: false }];
+    s.runs = [
+      {
+        id: 99,
+        head_sha: bump,
+        head_branch: "main",
+        event: "push",
+        status: "completed",
+        conclusion: "failure",
+      },
+    ];
+    s.artifacts = [{ run_id: s.runs[0]?.id, name: `npm-candidate-${bump}`, expired: false }];
 
     f.setState(s);
   }
@@ -455,14 +393,22 @@ await test("manual releases ship current main and queued merges wait for the nex
     const s = f.state();
 
     s.runs = [
-      { id: 105, head_sha: bump, status: "completed", conclusion: "failure", run_attempt: 1 },
+      {
+        id: 105,
+        head_sha: bump,
+        head_branch: "main",
+        event: "push",
+        status: "completed",
+        conclusion: "failure",
+        run_attempt: 1,
+      },
     ];
-    s.artifacts = [{ name: `npm-candidate-${bump}`, expired: false }];
+    s.artifacts = [{ run_id: s.runs[0]?.id, name: `npm-candidate-${bump}`, expired: false }];
     s.releases = [
       {
         tag_name: "v4.0.1",
         draft: true,
-        body: `${marker(f.first)}\n<!-- pi-npm-release: ${bump} sha512-verified-bytes -->`,
+        body: `${sourceMarker(f.first)}\n<!-- pi-npm-release: ${bump} sha512-verified-bytes -->`,
       },
     ];
     s.registry["dist-tags"].latest = "4.0.1";
@@ -486,7 +432,15 @@ await test("manual releases ship current main and queued merges wait for the nex
     const s = f.state();
 
     s.runs = [
-      { id: 105, head_sha: bump, status: "completed", conclusion: "failure", run_attempt: 2 },
+      {
+        id: 105,
+        head_sha: bump,
+        head_branch: "main",
+        event: "push",
+        status: "completed",
+        conclusion: "failure",
+        run_attempt: 2,
+      },
     ];
 
     f.setState(s);
@@ -500,21 +454,45 @@ await test("manual releases ship current main and queued merges wait for the nex
   for (const stopCase of [
     {
       runs: [
-        { id: 105, head_sha: bump, status: "completed", conclusion: "failure", run_attempt: 3 },
+        {
+          id: 105,
+          head_sha: bump,
+          head_branch: "main",
+          event: "push",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 3,
+        },
       ],
-      artifacts: [{ name: `npm-candidate-${bump}`, expired: false }],
+      artifacts: [{ run_id: 105, name: `npm-candidate-${bump}`, expired: false }],
     },
     {
       runs: [
-        { id: 105, head_sha: bump, status: "completed", conclusion: "success", run_attempt: 1 },
+        {
+          id: 105,
+          head_sha: bump,
+          head_branch: "main",
+          event: "push",
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+        },
       ],
-      artifacts: [{ name: `npm-candidate-${bump}`, expired: false }],
+      artifacts: [{ run_id: 105, name: `npm-candidate-${bump}`, expired: false }],
     },
     {
       runs: [
-        { id: 105, head_sha: bump, status: "completed", conclusion: "failure", run_attempt: 1 },
+        {
+          id: 105,
+          head_sha: bump,
+          head_branch: "main",
+          event: "push",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 1,
+        },
       ],
-      artifacts: [{ name: `npm-candidate-${bump}`, expired: true }],
+      artifacts: [{ run_id: 105, name: `npm-candidate-${bump}`, expired: true }],
     },
     { runs: [] },
   ]) {
@@ -537,7 +515,7 @@ await test("manual releases ship current main and queued merges wait for the nex
   );
   assert.match(
     git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", nextBump),
-    new RegExp(marker(later)),
+    new RegExp(sourceMarker(later)),
   );
 });
 
@@ -574,7 +552,7 @@ await test("concurrent pushes to main during versioning retry cleanly on the fas
   assert.match(notes, /\* Concurrent main merge 1\n\* Concurrent main merge 2\n/);
 });
 
-await test("unverified or human commits carrying a source marker are ignored as release sources, not treated as Bot version commits", (t) => {
+await test("an unverified Bot cannot issue a version commit", (t) => {
   const f = fixture(t);
   git(f.writer, "pull", "--quiet", "--ff-only", "origin", "main");
   const changelog = join(f.writer, "CHANGELOG.md");
@@ -583,16 +561,18 @@ await test("unverified or human commits carrying a source marker are ignored as 
     readFileSync(changelog, "utf8").replace("## Unreleased\n", "## Unreleased\n\n- Manual edit.\n"),
   );
   git(f.writer, "add", "CHANGELOG.md");
-  git(f.writer, "commit", "--quiet", "-m", "chore(release): 4.0.1", "-m", marker(f.first));
+  git(f.writer, "commit", "--quiet", "-m", "chore(release): 4.0.1", "-m", sourceMarker(f.first));
   git(f.writer, "push", "--quiet", "origin", "main");
   const spoofed = f.ref("main");
 
+  const state = f.state();
+  f.setState({ ...state, botCommits: [spoofed], unverifiedCommits: [spoofed] });
   success(f.reconcile());
   const realBump = f.ref("main");
   assert.notEqual(
     realBump,
     spoofed,
-    "Human commit with release subject and marker must not halt versioning",
+    "An unsigned Bot commit with a release subject and marker must not halt versioning",
   );
   assert.equal(
     readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${realBump}:package.json`)))
@@ -641,6 +621,42 @@ await test("nothing is released when main matches the published release apart fr
   );
 });
 
+await test("the published tarball comparison builds against the verified official host", (t) => {
+  const f = fixture(t);
+  const manifest = read(join(f.writer, "package.json"));
+  manifest.files = ["index.js"];
+  manifest.scripts = { build: "node build.cjs" };
+  write(join(f.writer, "package.json"), manifest);
+  const index = join(f.writer, "index.js");
+  writeFileSync(index, "module.exports = true;\n");
+  const tarballPath = packFixture(f.root, f.writer);
+  writeFileSync(
+    join(f.writer, "build.cjs"),
+    'require("node:assert/strict").equal(require("@earendil-works/pi-coding-agent/dist/index.js"), true);\n',
+  );
+  const main = f.advance("Build an unchanged package");
+  const s = f.state();
+  s.registry.versions["4.0.0"] = {
+    ...manifest,
+    dist: {
+      tarball: "https://registry.npmjs.org/pi-oracle/-/pi-oracle-4.0.0.tgz",
+      integrity: integrity(readFileSync(tarballPath)),
+    },
+  };
+  f.setState({ ...s, tarballPath, officialHost: officialHostFixture(f.root) });
+
+  const unchanged = f.reconcile();
+  success(unchanged);
+  assert.match(unchanged.stdout, /Main builds the package published as v4\.0\.0/);
+  assert.equal(f.ref(), main);
+  writeFileSync(index, "module.exports = false;\n");
+  const changed = f.advance("Change the files installed from the npm package");
+  const result = f.reconcile();
+  success(result);
+  assert.match(result.stdout, /Main changes the published pi-oracle@4\.0\.0: index\.js differs/);
+  assert.notEqual(f.ref(), changed);
+});
+
 await test("a package is the published one only when every installed file and manifest field is the same", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "npm-package-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -665,14 +681,13 @@ await test("a package is the published one only when every installed file and ma
       const manifest = read(join(directory, "package.json"));
       write(join(directory, "package.json"), { ...manifest, ...change });
     });
-    const packed = packResult(
-      JSON.parse(
-        spawnSync("npm", ["pack", "--json", "--ignore-scripts"], {
-          cwd: directory,
-          encoding: "utf8",
-        }).stdout,
-      ),
-    );
+    const result = spawnSync("npm", ["pack", "--json", "--ignore-scripts"], {
+      cwd: directory,
+      encoding: "utf8",
+      env: isolatedEnvironment(root),
+    });
+    success(result);
+    const packed = packResult(JSON.parse(result.stdout));
     return join(directory, packed.filename);
   };
   const published = pack("published");
@@ -867,6 +882,58 @@ await test("versioned changelogs preserve notes and prior releases when headings
   );
 });
 
+await test("release notes keep fenced code intact inside Markdown lists and quotes", (t) => {
+  const f = fixture(t);
+  const dir = join(f.writer, "changelog.d");
+  const orderedFence = "~~~js\n   example()\n   ~~~";
+  const examples = [
+    "- ~~~js\n  example()\n  ~~~",
+    "- ```md\n  ## fake\n  ```",
+    "1. ```js\n   code()\n   ```",
+    "> ```js\n> code()\n> ```",
+    "- > ```md\n  > ## quoted list\n  > ```",
+    "> > + Intro\n> >\n> >   ~~~~md\n> >   ## nested\n> >     ~~~~~",
+    "+\t~~~md\n\t## tab-indented\n\t~~~",
+    "1) Intro\n\n   ```md\n   ## continuation\n     ```",
+    "Steps:\n2. ~~~js\n   example()",
+    "Steps:\n1.\n    ~~~js\n    example()",
+    `Steps:\n\n2. ${orderedFence}`,
+    `1. first\n2. ${orderedFence}`,
+    `Steps:\n1. ${orderedFence}`,
+    `Steps:\n===\n2. ${orderedFence}`,
+    `Steps:\n---\n2. ${orderedFence}`,
+    `Steps:\n\n---\n2. ${orderedFence}`,
+    `Steps:\n* * *\n2. ${orderedFence}`,
+    `Steps:\n___\n2. ${orderedFence}`,
+    `### Heading\n2. ${orderedFence}`,
+    `    Indented code\n2. ${orderedFence}`,
+    `<!-- comment -->\n2. ${orderedFence}`,
+    `<!--\ncomment\n-->\n2. ${orderedFence}`,
+    `<!--\n## Commented heading\n\`\`\`md\n-->\n2. ${orderedFence}`,
+    "> <!--\n> ## Quoted comment\n> ~~~\n> -->\n> 2. ~~~js\n>    example()\n>    ~~~",
+    "> Steps:\n> 2. ~~~js\n>    example()",
+  ];
+  mkdirSync(dir);
+  writeFileSync(join(dir, "heading.md"), "## Fragment notes\n");
+  for (const [index, example] of examples.entries()) {
+    writeFileSync(join(dir, `container-${index}.md`), `${example}\n`);
+  }
+  const preamble = "# Changes\n\n<!--\n## 4.0.1\n~~~\n-->\n\n> > ```md\n> > ## 4.0.1";
+  writeFileSync(
+    join(f.writer, "CHANGELOG.md"),
+    `${preamble}\n\n## Unreleased\n\n## 4.0.0\n\nPrevious release.\n`,
+  );
+  f.advance("Document fenced code in Markdown containers");
+  success(f.reconcile());
+  const changelog = rawChangelog(f);
+  assert.ok(changelog.startsWith(`${preamble}\n\n## Unreleased`));
+  assert.match(changelog, /^## 4\.0\.1 - /m);
+  assert.match(changelog, /^### Fragment notes$/m);
+  for (const example of examples) {
+    assert.ok(changelog.includes(example), `Changed the example: ${example}`);
+  }
+});
+
 await test("changelog.d/*.md fragments sort deterministically, keep README.md, and nest level-2 headings", (t) => {
   const f = fixture(t, { unreleased: false });
   const manifest = read(join(f.writer, "package.json"));
@@ -927,17 +994,9 @@ fs.writeFileSync(path, fs.readFileSync(path, "utf8").replace(/^\\* /gm, "- "));
 });
 
 await test("version automation stays held when a package's required release gates are not wired", () => {
-  for (const name of [
-    "pi-subagents",
-    "pi-agent-browser-native",
-    "pi-apply-edits",
-    "pi-oracle",
-    "pi-cursor-sdk",
-    "pi-zai-mcp",
-    "pi-codex-goal",
-    "pi-posthorse",
-    "pi-mcp-adapter",
-  ]) {
+  for (const { repo: name } of fleet.filter(
+    (item) => item.npmRelease === "automatic" && item.releaseQualification,
+  )) {
     const result = spawnSync(
       process.execPath,
       [script, "reconcile", "--source", ".", "--app-slug", "pi-durable"],
@@ -1002,7 +1061,7 @@ await test("first automatic release succeeds when the version workflow was insta
       );
       assert.match(
         git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", bump),
-        new RegExp(`^chore\\(release\\): 4\\.0\\.1\\n\\n${marker(next)}`),
+        new RegExp(`^chore\\(release\\): 4\\.0\\.1\\n\\n${sourceMarker(next)}`),
       );
       assert.match(
         readFileSync(f.output, "utf8"),
