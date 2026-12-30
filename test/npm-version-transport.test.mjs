@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
 import timers from "node:timers/promises";
+import { getCACertificates, setDefaultCACertificates, TLSSocket } from "node:tls";
 import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -804,6 +809,135 @@ await test("releaseFetch rejects a public redirect if any resolved address is lo
   await assert.rejects(releaseFetch("npm", start, { lookup }), /did not resolve to an address/);
   assert.equal(fetchCall.mock.callCount(), beforeEmpty + 1);
   assert.equal(lookup.mock.callCount(), 9);
+});
+
+await test("releaseFetch pins live HTTPS redirect connections to the addresses it validates", async (t) => {
+  const address = Object.values(networkInterfaces())
+    .flat()
+    .find(
+      (entry) =>
+        entry?.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254."),
+    )?.address;
+  if (address === undefined) {
+    t.skip("Requires a non-loopback IPv4 interface for the HTTPS fixture");
+    return;
+  }
+  t.mock.method(timers, "setTimeout", async () => {});
+  const hostname = "redirect-fixture.invalid";
+  const dir = mkdtempSync(join(tmpdir(), "pi-release-redirect-"));
+  const keyPath = join(dir, "key.pem");
+  const certPath = join(dir, "cert.pem");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const generated = spawnSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${hostname}`,
+      "-addext",
+      `subjectAltName=DNS:${hostname},IP:${address}`,
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(generated.status, 0, generated.error?.message ?? generated.stderr);
+  const cert = readFileSync(certPath, "utf8");
+  const roots = getCACertificates();
+  setDefaultCACertificates([...roots, cert]);
+  t.after(() => setDefaultCACertificates(roots));
+  const tls = { key: readFileSync(keyPath), cert };
+
+  /** @param {import("node:https").Server} server */
+  async function listen(server) {
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    server.listen(0, address);
+    await once(server, "listening");
+    const bound = server.address();
+    assert.ok(bound !== null && typeof bound !== "string");
+    return bound.port;
+  }
+
+  let connections = 0;
+  const target = createHttpsServer(tls, (incoming, outgoing) => {
+    assert.ok(incoming.socket instanceof TLSSocket);
+    outgoing.writeHead(200, "Pinned", {
+      "Content-Encoding": "gzip",
+      "X-Target": incoming.url ?? "",
+    });
+    outgoing.end(
+      gzipSync(
+        JSON.stringify({
+          servername: incoming.socket.servername,
+          encoding: incoming.headers["accept-encoding"],
+        }),
+      ),
+    );
+  });
+  target.on("connection", () => connections++);
+  const targetPort = await listen(target);
+  const originPort = await listen(
+    createHttpsServer(tls, (_incoming, outgoing) => {
+      outgoing.writeHead(302, { Location: `https://${hostname}:${targetPort}/archive` }).end();
+    }),
+  );
+  const start = `https://${address}:${originPort}/start`;
+  let answers = [{ address }];
+  /** @type {(import("node:dns").LookupAllOptions|undefined)[]} */
+  const lookups = [];
+  const lookup = t.mock.fn(
+    async (
+      /** @type {string} */ name,
+      /** @type {import("node:dns").LookupAllOptions} */ options,
+    ) => {
+      assert.equal(name, hostname);
+      lookups.push(options);
+      return answers;
+    },
+  );
+
+  for (const local of ["127.0.0.1", "169.254.169.254", "::ffff:127.0.0.1"]) {
+    answers = [{ address }, { address: local }];
+    await assert.rejects(releaseFetch("npm", start, { lookup }), /redirect target.*local address/);
+    assert.equal(connections, 0);
+  }
+  answers = [{ address }];
+  const response = await releaseFetch("npm", start, { lookup, attemptTimeoutMs: 3_000 });
+  assert.equal(response.status, 200);
+  assert.equal(response.statusText, "Pinned");
+  assert.equal(response.headers.get("x-target"), "/archive");
+  assert.deepEqual(await response.json(), { servername: hostname, encoding: "identity" });
+  assert.equal(connections, 1);
+  assert.equal(lookup.mock.callCount(), 4);
+  assert.deepEqual(
+    lookups.map((options) => options?.all),
+    [true, true, true, true],
+  );
+
+  const caller = new AbortController();
+  const reason = new Error("canceled at the socket's lookup");
+  /** @type {PromiseWithResolvers<never>} */
+  const pending = Promise.withResolvers();
+  const canceled = releaseFetch("npm", start, {
+    signal: caller.signal,
+    lookup: () => {
+      caller.abort(reason);
+      return pending.promise;
+    },
+  });
+  await assert.rejects(canceled, { cause: reason });
+  assert.equal(connections, 1);
 });
 
 await test("releaseFetch can abort while checking a public redirect's DNS records", async (t) => {
