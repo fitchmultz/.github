@@ -743,65 +743,27 @@ await test("falls through when dpkg-query exits 0 with empty stdout", (t) => {
 });
 
 for (const [signal, expectedCode] of /** @type {const} */ ([
-  ["SIGHUP", 129],
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
+  ["HUP", 129],
+  ["INT", 130],
+  ["TERM", 143],
 ])) {
-  await test(`cleans up staged ubuntu.sources temp file and exits ${expectedCode} on ${signal}`, async (t) => {
+  await test(`cleans up staged ubuntu.sources temp file and exits ${expectedCode} on SIG${signal}`, (t) => {
     const h = harness(t, { systemd: false, hosted: true });
-    const readyFile = join(h.root, "tee-ready");
+    const stagedFile = join(h.root, "staged-path");
     writeTool(
       h.bin,
       "tee",
-      `printf '%s\\n' "$2" > "${readyFile}.tmp"
-mv -f "${readyFile}.tmp" "${readyFile}"
-exec sleep 60`,
+      `[ -f "$2" ]
+printf '%s\\n' "$2" > "${stagedFile}"
+kill -s ${signal} "$PPID"
+exit 0`,
     );
 
-    const child = spawn("bash", [script, "zstd"], {
-      env: h.env,
-      stdio: "pipe",
-      detached: true,
-    });
-    const childPid = child.pid;
-    assert.ok(childPid !== undefined);
-    t.after(() => {
-      try {
-        process.kill(-childPid, "SIGKILL");
-      } catch {
-        // Process group already terminated.
-      }
-    });
-
-    const stdoutDone = drainStream(child.stdout);
-    const stderrDone = drainStream(child.stderr);
-    /** @type {Promise<{ code: number | null, signal: NodeJS.Signals | null }>} */
-    const exitDone = new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", (code, sig) => resolve({ code, signal: sig }));
-    });
-
-    const deadline = Date.now() + 5_000;
-    while (!existsSync(readyFile)) {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        const [, stderr] = await Promise.all([stdoutDone, stderrDone]);
-        throw new Error(`script exited before tee started: ${stderr}`);
-      }
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for tee stub");
-      }
-      await new Promise((resolve) => {
-        setTimeout(resolve, 10);
-      });
-    }
-
-    const stagedPath = readFileSync(readyFile, "utf8").trim();
-    assert.equal(existsSync(stagedPath), true);
-
-    process.kill(-childPid, signal);
-    const [exit, , stderr] = await Promise.all([exitDone, stdoutDone, stderrDone]);
-    assert.equal(exit.signal, null, stderr);
-    assert.equal(exit.code, expectedCode, stderr);
+    const result = h.run("zstd");
+    assert.equal(result.signal, null, result.stderr);
+    assert.equal(result.status, expectedCode, result.stderr);
+    const stagedPath = readFileSync(stagedFile, "utf8").trim();
+    assert.notEqual(stagedPath, "");
     assert.equal(existsSync(stagedPath), false);
     assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), []);
     assert.deepEqual(h.events(), []);

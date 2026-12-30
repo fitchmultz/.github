@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -16,9 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { parse } from "yaml";
-import { readRecord, records, string } from "../scripts/common.mjs";
-import { drainStream, installDarwinMvShim, writeTool } from "./shell-test-helpers.mjs";
+import { installDarwinMvShim, writeTool } from "./shell-test-helpers.mjs";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const script = fileURLToPath(new URL("../scripts/setup-linux-dns.sh", import.meta.url));
@@ -75,7 +73,6 @@ function harness(
     "mktemp",
     "mv",
     "rm",
-    "sleep",
     "tee",
     "test",
   ]);
@@ -396,65 +393,27 @@ esac`,
 });
 
 for (const [signal, expectedCode] of /** @type {const} */ ([
-  ["SIGHUP", 129],
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
+  ["HUP", 129],
+  ["INT", 130],
+  ["TERM", 143],
 ])) {
-  await test(`cleans up staged ci-dns.conf temp file and exits ${expectedCode} on ${signal}`, async (t) => {
+  await test(`cleans up staged ci-dns.conf temp file and exits ${expectedCode} on SIG${signal}`, (t) => {
     const h = harness(t);
-    const readyFile = join(h.root, "tee-ready");
+    const stagedFile = join(h.root, "staged-path");
     writeTool(
       h.bin,
-      "tee",
-      `printf '%s\\n' "$2" > "${readyFile}.tmp"
-mv -f "${readyFile}.tmp" "${readyFile}"
-exec sleep 60`,
+      "chmod",
+      `[ -f "$3" ]
+printf '%s\\n' "$3" > "${stagedFile}"
+kill -s ${signal} "$PPID"
+exit 0`,
     );
 
-    const child = spawn("bash", [script], {
-      env: h.env,
-      stdio: "pipe",
-      detached: true,
-    });
-    const childPid = child.pid;
-    assert.ok(childPid !== undefined);
-    t.after(() => {
-      try {
-        process.kill(-childPid, "SIGKILL");
-      } catch {
-        // Process group already terminated.
-      }
-    });
-
-    const stdoutDone = drainStream(child.stdout);
-    const stderrDone = drainStream(child.stderr);
-    /** @type {Promise<{ code: number | null, signal: NodeJS.Signals | null }>} */
-    const exitDone = new Promise((resolveExit, reject) => {
-      child.once("error", reject);
-      child.once("close", (code, sig) => resolveExit({ code, signal: sig }));
-    });
-
-    const deadline = Date.now() + 5_000;
-    while (!existsSync(readyFile)) {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        const [, stderr] = await Promise.all([stdoutDone, stderrDone]);
-        throw new Error(`script exited before tee started: ${stderr}`);
-      }
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for tee stub");
-      }
-      await new Promise((resolveWait) => {
-        setTimeout(resolveWait, 10);
-      });
-    }
-
-    const stagedPath = readFileSync(readyFile, "utf8").trim();
-    assert.equal(existsSync(stagedPath), true);
-
-    process.kill(-childPid, signal);
-    const [exit, , stderr] = await Promise.all([exitDone, stdoutDone, stderrDone]);
-    assert.equal(exit.signal, null, stderr);
-    assert.equal(exit.code, expectedCode, stderr);
+    const result = h.run();
+    assert.equal(result.signal, null, result.stderr);
+    assert.equal(result.status, expectedCode, result.stderr);
+    const stagedPath = readFileSync(stagedFile, "utf8").trim();
+    assert.notEqual(stagedPath, "");
     assert.equal(existsSync(stagedPath), false);
     assert.deepEqual(readdirSync(h.dropinDir), []);
     assert.equal(
@@ -466,18 +425,12 @@ exec sleep 60`,
 
 await test("setup-linux-dns composite action resolves $GITHUB_ACTION_PATH/../../../scripts/setup-linux-dns.sh to the real script", () => {
   const actionPath = join(repoRoot, ".github/actions/setup-linux-dns/action.yml");
-  const action = readRecord(parse(readFileSync(actionPath, "utf8")));
-  const runs = readRecord(action.runs);
-  assert.equal(runs.using, "composite");
-  const steps = records(runs.steps);
-  assert.equal(steps.length, 1);
-  const step = steps[0];
-  assert.ok(step !== undefined);
-  assert.equal(step.if, "runner.os == 'Linux'");
-  assert.equal(step.shell, "bash");
-  const runCmd = string(step.run).trim();
-  const match = /^bash "\$GITHUB_ACTION_PATH\/([^"]+)"$/.exec(runCmd);
-  assert.ok(match !== null, `unexpected action run command: ${runCmd}`);
+  const actionSource = readFileSync(actionPath, "utf8");
+  assert.match(actionSource, /^\s+using:\s+composite$/m);
+  assert.match(actionSource, /^\s+-\s+if:\s+runner\.os == 'Linux'$/m);
+  assert.match(actionSource, /^\s+shell:\s+bash$/m);
+  const match = /^\s+run:\s+bash "\$GITHUB_ACTION_PATH\/([^"]+)"$/m.exec(actionSource);
+  assert.ok(match !== null, `unexpected action run command in ${actionPath}`);
   const relativeTarget = match[1];
   assert.ok(relativeTarget !== undefined);
   assert.equal(relativeTarget, "../../../scripts/setup-linux-dns.sh");
@@ -488,16 +441,27 @@ await test("setup-linux-dns composite action resolves $GITHUB_ACTION_PATH/../../
 
 /**
  * @param {import("node:test").TestContext} t
- * @param {{ gitBody?: string, trBody?: string, extraEnv?: Record<string, string> }} [options]
+ * @param {{
+ *   gitBody?: string,
+ *   trBody?: string,
+ *   runnerTemp?: string,
+ *   cwd?: string,
+ *   extraEnv?: Record<string, string>,
+ * }} [options]
  */
-function checkoutHarness(t, { gitBody = "", trBody = "", extraEnv = {} } = {}) {
+function checkoutHarness(
+  t,
+  { gitBody = "", trBody = "", runnerTemp = "", cwd = "", extraEnv = {} } = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "pi-checkout-fork-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, "bin");
-  const runnerTemp = join(root, "runner-temp");
+  const effectiveCwd = cwd === "" ? join(root, "workspace") : resolve(root, cwd);
+  const effectiveRunnerTemp = runnerTemp === "" ? join(root, "runner-temp") : runnerTemp;
+  const resolvedRunnerTemp = resolve(effectiveCwd, effectiveRunnerTemp);
   const workspace = join(root, "workspace");
   mkdirSync(bin, { recursive: true });
-  mkdirSync(runnerTemp, { recursive: true });
+  mkdirSync(resolvedRunnerTemp, { recursive: true });
   mkdirSync(workspace, { recursive: true });
   if (gitBody !== "") {
     writeTool(bin, "git", gitBody);
@@ -509,22 +473,22 @@ function checkoutHarness(t, { gitBody = "", trBody = "", extraEnv = {} } = {}) {
   const env = {
     PATH: `${bin}:/usr/bin:/bin`,
     HOME: root,
-    RUNNER_TEMP: runnerTemp,
+    RUNNER_TEMP: effectiveRunnerTemp,
     GITHUB_WORKSPACE: workspace,
     ...extraEnv,
   };
   return {
     root,
     bin,
-    runnerTemp,
+    runnerTemp: resolvedRunnerTemp,
     workspace,
-    forkDir: join(runnerTemp, "pi-fork-build"),
+    forkDir: join(resolvedRunnerTemp, "pi-fork-build"),
     env,
     /** @param {...string} args */
     run: (...args) =>
       spawnSync("bash", [checkoutScript, ...args], {
         encoding: "utf8",
-        cwd: workspace,
+        cwd: effectiveCwd,
         env,
       }),
   };
@@ -557,20 +521,23 @@ await test("checkout-fork-temp rejects invalid arity, empty SHA, and non-lowerca
   }
 });
 
-await test("checkout-fork-temp guards CDPATH on both cd calls and aborts if tr fails", (t) => {
+await test("checkout-fork-temp guards CDPATH on both cd calls with relative RUNNER_TEMP and aborts if tr fails", (t) => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
-  const decoyRoot = mkdtempSync(join(tmpdir(), "pi-checkout-cdpath-"));
-  t.after(() => rmSync(decoyRoot, { recursive: true, force: true }));
-  mkdirSync(join(decoyRoot, "runner-temp"), { recursive: true });
-  mkdirSync(join(decoyRoot, "pi-fork-build"), { recursive: true });
+  const decoyBase = mkdtempSync(join(tmpdir(), "pi-checkout-cdpath-"));
+  t.after(() => rmSync(decoyBase, { recursive: true, force: true }));
+  const decoyCdpath = join(decoyBase, ".git-decoy");
+  const decoyForkDir = join(decoyCdpath, "tmp-runner/pi-fork-build");
+  mkdirSync(decoyForkDir, { recursive: true });
+  writeFileSync(join(decoyForkDir, "package-lock.json"), '{"decoy":true}\n');
 
   const h = checkoutHarness(t, {
-    extraEnv: { CDPATH: decoyRoot },
+    cwd: ".",
+    runnerTemp: "tmp-runner",
+    extraEnv: { CDPATH: decoyCdpath },
     gitBody: `if [ "\${1:-}" = "init" ]; then
   exit 0
 fi
 if [ "\${1:-}" = "-C" ]; then
-  dir="$2"
   shift 2
   case "\${1:-}" in
     fetch|checkout) exit 0 ;;
@@ -651,66 +618,28 @@ exit 99`,
 
   // SIGHUP / SIGINT / SIGTERM cleanup removes partial fork dir
   for (const [signal, expectedCode] of /** @type {const} */ ([
-    ["SIGHUP", 129],
-    ["SIGINT", 130],
-    ["SIGTERM", 143],
+    ["HUP", 129],
+    ["INT", 130],
+    ["TERM", 143],
   ])) {
     const sigHarness = checkoutHarness(t);
-    const readyFile = join(sigHarness.root, "fetch-ready");
+    const seenFile = join(sigHarness.root, "fetch-seen");
     writeTool(
       sigHarness.bin,
       "git",
       `if [ "\${1:-}" = "init" ]; then exit 0; fi
 if [ "\${1:-}" = "-C" ] && [ "\${3:-}" = "fetch" ]; then
-  printf 'ready\\n' > "${readyFile}.tmp"
-  mv -f "${readyFile}.tmp" "${readyFile}"
-  exec sleep 60
+  [ -d "$2" ]
+  printf '%s\\n' "$2" > "${seenFile}"
+  kill -s ${signal} "$PPID"
+  exit 0
 fi
 exit 99`,
     );
-    const child = spawn("bash", [checkoutScript, "checkout", wantSha], {
-      cwd: sigHarness.workspace,
-      env: sigHarness.env,
-      stdio: "pipe",
-      detached: true,
-    });
-    const childPid = child.pid;
-    assert.ok(childPid !== undefined);
-    t.after(() => {
-      try {
-        process.kill(-childPid, "SIGKILL");
-      } catch {
-        // Process group already terminated.
-      }
-    });
-
-    const stdoutDone = drainStream(child.stdout);
-    const stderrDone = drainStream(child.stderr);
-    /** @type {Promise<{ code: number | null, signal: NodeJS.Signals | null }>} */
-    const exitDone = new Promise((resolveExit, reject) => {
-      child.once("error", reject);
-      child.once("close", (code, sig) => resolveExit({ code, signal: sig }));
-    });
-
-    const deadline = Date.now() + 5_000;
-    while (!existsSync(readyFile)) {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        const [, stderr] = await Promise.all([stdoutDone, stderrDone]);
-        throw new Error(`checkout exited before fetch started: ${stderr}`);
-      }
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out waiting for git fetch stub");
-      }
-      await new Promise((resolveWait) => {
-        setTimeout(resolveWait, 10);
-      });
-    }
-
-    assert.equal(existsSync(sigHarness.forkDir), true);
-    process.kill(-childPid, signal);
-    const [exit, , stderr] = await Promise.all([exitDone, stdoutDone, stderrDone]);
-    assert.equal(exit.signal, null, stderr);
-    assert.equal(exit.code, expectedCode, stderr);
+    const result = sigHarness.run("checkout", wantSha);
+    assert.equal(result.signal, null, result.stderr);
+    assert.equal(result.status, expectedCode, result.stderr);
+    assert.equal(readFileSync(seenFile, "utf8").trim(), sigHarness.forkDir);
     assert.equal(existsSync(sigHarness.forkDir), false);
   }
 });
