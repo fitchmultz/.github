@@ -21,9 +21,73 @@ import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/comm
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const qualityScript = join(repoRoot, "scripts/check-quality.mjs");
 const hasToolchain =
+  existsSync(join(repoRoot, "node_modules/jsonc-parser/package.json")) &&
   existsSync(join(repoRoot, "node_modules/oxlint/bin/oxlint")) &&
   existsSync(join(repoRoot, "node_modules/oxfmt/bin/oxfmt")) &&
   existsSync(join(repoRoot, "node_modules/typescript/bin/tsc"));
+
+await test(
+  "raw tsconfig accepts JSONC and rejects JavaScript syntax",
+  { skip: !hasToolchain },
+  async (t) => {
+    const { readRawTsconfig } = await import("../scripts/check-quality.mjs");
+    const fixture = mkdtempSync(join(tmpdir(), "raw-tsconfig-"));
+    t.after(() => rmSync(fixture, { recursive: true, force: true }));
+    const file = join(fixture, "tsconfig.json");
+    writeFileSync(
+      file,
+      [
+        "\uFEFF// TypeScript configuration",
+        "{ /* block comment */",
+        String.raw`  "extends": ["https://example.org/tsconfig.json", "a/*b*/c\"d",],`,
+        '  "__proto__": {"own": true},',
+        '  "values": [-12.5, false, null,],',
+        "} // EOF comment",
+      ].join("\n"),
+    );
+    const rawConfig = readRawTsconfig(file);
+    assert.ok(rawConfig !== undefined);
+    assert.equal(Object.getPrototypeOf(rawConfig), null);
+    assert.equal(Object.hasOwn(rawConfig, "__proto__"), true);
+    const proto = readRecord(rawConfig["__proto__"]);
+    assert.equal(Object.getPrototypeOf(proto), null);
+    assert.equal(proto.own, true);
+    assert.deepEqual(rawConfig.extends, ["https://example.org/tsconfig.json", 'a/*b*/c"d']);
+    assert.deepEqual(rawConfig.values, [-12.5, false, null]);
+    writeFileSync(file, '{"positive":1e999,"negative":-1e999}');
+    assert.equal(readRawTsconfig(file)?.positive, Infinity);
+    assert.equal(readRawTsconfig(file)?.negative, -Infinity);
+    for (const raw of [
+      "",
+      "[]",
+      '<!-- comment\n{"a":1}',
+      '({"a":1})',
+      '{ "a": }',
+      "{ a: 1 }",
+      '{ "a": foo() }',
+      "{ a }",
+      '{ ["a"]: 1 }',
+      '{ get "a"() {} }',
+      '{ "a"() {} }',
+      "{ ...{} }",
+      '{ "a": [,] }',
+      '{ "a": [...[]] }',
+      '{ "a": (1, 2) }',
+      '{ "a": `template` }',
+      '{ "a": /a/ }',
+      '{ "a": 1n }',
+      '{ "a": -Infinity }',
+      '{ "a": - 1 }',
+      '{ "a": -/*comment*/1 }',
+      '{ "a": 0x10 }',
+      "{ 'a': 1 }",
+      '{}); sideEffect(); ({ "a": 1 }',
+    ]) {
+      writeFileSync(file, raw);
+      assert.equal(readRawTsconfig(file), undefined, raw);
+    }
+  },
+);
 
 const baseCompilerOptions = {
   strict: true,

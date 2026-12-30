@@ -25,6 +25,7 @@
     "@earendil-works/pi-coding-agent": "1.12.0",
     "@oxlint/plugins": "1.99.0",
     "@types/node": "24.19.5",
+    "jsonc-parser": "3.3.1",
     "oxc-parser": "0.164.0",
     "oxfmt": "0.84.0",
     "oxlint": "1.99.0",

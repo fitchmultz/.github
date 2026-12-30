@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getNodeValue, parseTree } from "jsonc-parser";
 import { parseSync } from "oxc-parser";
 import {
   concurrently,
@@ -33,12 +34,14 @@ import {
 import { tsCommentViolations } from "./oxlint-ts-comments.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
+/** @import { ParseError } from "jsonc-parser" */
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
 const automation = realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 const root = realpathSync.native(process.cwd());
-const defaultCheckTimeoutMs = 600_000;
+// The configuration job normally takes about one minute, including setup and tests.
+export const defaultCheckTimeoutMs = 300_000;
 const usage =
   "Usage: node scripts/check-quality.mjs [all|check|lint|format:check]\n\n" +
   "Options:\n  -h, --help  Show this help message\n";
@@ -545,28 +548,17 @@ async function effectiveProject(project, output) {
   return { project, roots, options, references, passed: shown.passed };
 }
 
-/**
- * Strips JSONC comments and trailing commas so raw tsconfig files can be inspected.
- * @param {string} file
- * @returns {Record<string, unknown> | undefined}
- */
-function readRawTsconfig(file) {
-  let raw;
+/** @param {string} file @returns {Record<string, unknown> | undefined} */
+export function readRawTsconfig(file) {
   try {
-    raw = readFileSync(join(root, file), "utf8").replace(/^\uFEFF/, "");
-  } catch {
-    return;
-  }
-  const uncommented = raw.replaceAll(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (token) =>
-    token.startsWith('"') ? token : "",
-  );
-  const cleaned = uncommented.replaceAll(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (token) =>
-    token.startsWith('"') ? token : "",
-  );
-  try {
-    /** @type {unknown} */
-    const parsed = JSON.parse(cleaned);
-    return isRecord(parsed) ? parsed : undefined;
+    const raw = readFileSync(resolve(root, file), "utf8").replace(/^\uFEFF/, "");
+    /** @type {ParseError[]} */
+    const errors = [];
+    const tree = parseTree(raw, errors, { allowTrailingComma: true });
+    if (errors.length > 0 || tree?.type !== "object") {
+      return;
+    }
+    return readRecord(getNodeValue(tree));
   } catch {
     return;
   }

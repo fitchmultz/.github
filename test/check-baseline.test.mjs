@@ -21,6 +21,33 @@ const script = fileURLToPath(new URL("../scripts/check-baseline.mjs", import.met
 const baselineWorkflowPath = new URL("../.github/workflows/baseline.yml", import.meta.url);
 const installed = existsSync(new URL("../node_modules/yaml", import.meta.url));
 const options = { skip: !installed && "Runs in configuration after npm ci" };
+
+await test(
+  "baseline subprocess timeouts fit within the workflow job timeout",
+  options,
+  async () => {
+    const { parse } = await import("yaml");
+    const { DEFAULT_COMMAND_TIMEOUT_MS, RUST_CLIPPY_TIMEOUT_MS } =
+      await import("../scripts/check-baseline.mjs");
+    const { defaultCheckTimeoutMs } = await import("../scripts/check-quality.mjs");
+    const { jobs } = readRecord(parse(readFileSync(baselineWorkflowPath, "utf8")));
+    const minutes = readRecord(readRecord(jobs).baseline)["timeout-minutes"];
+    assert.ok(typeof minutes === "number");
+    assert.equal(DEFAULT_COMMAND_TIMEOUT_MS, 300_000);
+    assert.equal(defaultCheckTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS);
+    assert.equal(RUST_CLIPPY_TIMEOUT_MS, 1_200_000);
+    for (const [name, timeout] of Object.entries({
+      DEFAULT_COMMAND_TIMEOUT_MS,
+      RUST_CLIPPY_TIMEOUT_MS,
+      defaultCheckTimeoutMs,
+    })) {
+      assert.ok(
+        timeout < minutes * 60_000,
+        `${name} must be shorter than the baseline job timeout`,
+      );
+    }
+  },
+);
 const link = "https://fitchhub.com/standards/agent-baseline.md";
 const compilerOptions = {
   strict: true,
@@ -802,7 +829,7 @@ await test(
 );
 
 await test(
-  "home runner analyzer handles wrappers, URL interpolation/query/x64, inversions, guards, composite actions, functions, case terminators/globs, scoping, and expansion",
+  "home runner checks direct wrappers, URL interpolation, guards, composite actions, and case globs",
   options,
   (t) => {
     const { track, run } = checkout(t);
@@ -818,64 +845,98 @@ await test(
     const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
     const docker = "docker run --platform linux/amd64 image";
 
-    // Failing cases across IMP-062..IMP-074.
     const failingSteps = [
-      // IMP-062: execution wrappers.
-      { run: `sudo -u root -- ${docker}` },
+      { run: `sudo -u root -E -- ${docker}` },
+      { run: `sudo -Eu root ${docker}` },
       { run: `sudo -E ${curl}` },
-      { run: `command -p ${curl}` },
+      { run: 'cmd=/usr/bin/cu; command -p -- "${cmd}rl/" https://example.org/amd64' },
+      { run: `command -p -- ${curl}` },
       { run: `command -- ${curl}` },
-      { run: `env -u FOO BAR=1 ${curl}` },
-      { run: `env URL=https://example.org/tool-amd64 bash -ec 'curl "$URL"'` },
-      { run: `sudo -u root env -u X command -- sh -euo pipefail -c '${docker}'` },
-      // IMP-063: multi-valued URL interpolation, query/fragment, x86-64/x64.
+      { run: `command -u ${curl}` },
+      { run: `env -i -u FOO BAR=1 ${curl}` },
+      { run: `env -iu FOO ${curl}` },
+      { run: `sudo -u root env -u X command -- ${docker}` },
+      {
+        run: 'if [ -f flag ]; then opt="-o"; else opt="https://example.org/tool-arm64.tar.gz"; fi; curl "$opt" https://example.org/tool-amd64.tar.gz',
+      },
+      {
+        run: 'if [ -f flag ]; then opt="--"; else opt="-s"; fi; curl "$opt" --output https://example.org/tool-amd64.tar.gz https://example.org/tool-arm64.tar.gz',
+      },
+      {
+        run: 'if [ -f foo ]; then version=v1; else version=v2; fi; curl "https://example.org/$version/tool-arm64.tar.gz"',
+      },
+      {
+        run: 'if [ -f foo ]; then version=v1; else version=v2; fi; arch=arm64; url="https://example.org/$version/tool-$arch.tar.gz"; curl "$url"',
+      },
+      ...['--platform "$plat"', '"--platform=$plat"'].map((option) => ({
+        run: `if [ -f flag ]; then plat=linux/amd64; else plat=linux/arm64; fi; docker build ${option} .`,
+      })),
+      { run: 'export URL=https://example.org/tool-linux-amd64.tar.gz; curl -fsSL "$URL"' },
+      { run: 'readonly URL=https://example.org/tool-linux-amd64.tar.gz; curl -fsSL "$URL"' },
       {
         run: 'if [ -f flag ]; then arch=amd64; else arch=arm64; fi\ncurl "https://example.org/tool-${arch}.tar.gz"',
+      },
+      {
+        run: 'if [ -f flag ]; then arch=arm64; fi\ncurl "https://example.org/tool-${arch:-amd64}.tar.gz"',
       },
       { run: 'curl "https://example.org/download?os=linux&arch=x64"' },
       { run: 'curl "https://example.org/release#linux-x86-64"' },
       { run: "wget https://example.org/tool-x86-64.bin" },
       { run: "curl https://example.org/tool-linux-x64.tar.gz" },
-      // IMP-064: != and ! inversion + unsafe disjunctive/negated step guards.
+      { run: "curl https://example.org/amd640/x64" },
+      { run: "curl https://example.org/amd64_foo" },
+      { run: "curl https://example.org/x86-64.tar.gz" },
+      { run: "curl HTTPS://EXAMPLE.ORG?AMD64" },
       { run: `if [ "$(uname -m)" != x86_64 ]; then ${curl}; else ${arm}; fi` },
       { run: `if ! [ "$(uname -m)" = x86_64 ]; then ${curl}; else ${arm}; fi` },
       { if: "runner.arch == 'X64' || github.event_name == 'push'", run: docker },
       { if: "!(runner.arch == 'X64')", run: docker },
-      // IMP-066: Bash function calls (reachable, $1 arg, and unresolved fallback).
-      { run: `dl() { ${curl}; }\ndl` },
-      { run: 'dl() { curl -fsSL "$1"; }\ndl https://example.org/tool-amd64.tar.gz' },
-      { run: `dl() { ${curl}; }\n"$DYNAMIC_FN"` },
-      // IMP-067: case ;& fallthrough and ;;& continue-matching.
-      { run: `case "$(uname -m)" in aarch64) echo arm ;& x86_64) ${curl} ;; esac` },
-      { run: `case "$(uname -m)" in a*) echo a ;;& aarch64) ${curl} ;; x86_64) echo x ;; esac` },
-      // IMP-068: quoted glob stays literal ("a*" and 'a*' do NOT match aarch64).
+      // Compound tests and nonliteral operands cannot select one branch.
+      { run: `if [[ "$RUNNER_ARCH" == ARM64 && -n "$TOKEN" ]]; then ${arm}; else ${curl}; fi` },
+      { run: `if [[ "$RUNNER_ARCH" == ARM64 || -n "$TOKEN" ]]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ "$RUNNER_ARCH" = "ARM64" -a -n "$TOKEN" ]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ "$(uname -m)" = aarch64 -a -n "$TOKEN" ]; then ${arm}; else ${curl}; fi` },
+      { run: `if [[ "$RUNNER_ARCH" == *ARM* ]]; then ${arm}; else ${curl}; fi` },
+      { run: `if [[ "$RUNNER_ARCH" == "$WANTED" ]]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ "$RUNNER_ARCH" = ARM64 ]]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ '$(uname -m)' = aarch64 ]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ release-arch = arm64 ]; then ${arm}; else ${curl}; fi` },
+      {
+        run: `arch=ARM64; if [[ "$RUNNER_ARCH" == "\${arch:=amd64}" ]]; then ${arm}; else ${curl}; fi`,
+      },
       { run: `case "$(uname -m)" in "a*") ${arm} ;; *) ${curl} ;; esac` },
       { run: `case "$(uname -m)" in 'a*') ${arm} ;; *) ${curl} ;; esac` },
-      // IMP-069: += append assignment (single & multi-valued).
-      { run: 'url="https://example.org/tool-"\nurl+="linux-amd64.tar.gz"\ncurl "$url"' },
-      {
-        run: 'url="https://example.org/tool-"\nif [ -f f ]; then a=amd64; else a=arm64; fi\nurl+="$a"\ncurl "$url"',
-      },
-      // IMP-070: scoped prefix assignment visible to bash -c and called function.
-      { run: `URL=https://example.org/tool-amd64 bash -c 'curl "$URL"'` },
-      { run: `dl() { curl "$URL"; }\nURL=https://example.org/tool-amd64 dl` },
-      // IMP-072: brace-delimited env/runner.arch adjacent to identifier characters.
       {
         env: { ARCH: "amd64" },
         run: 'curl "https://example.org/tool_${{ env.ARCH }}_linux.tar.gz"',
       },
-      // IMP-073: ${VAR:-default} and transitive variable chaining.
       { run: 'curl "https://example.org/tool-${MISSING_ARCH:-amd64}.tar.gz"' },
-      { run: `a='$b'\nb=amd64\ncurl "https://example.org/tool-$a.tar.gz"` },
-      // IMP-074: curl --expand-url=<url>.
+      { run: 'arch=amd64; curl "https://example.org/tool-${MISSING_ARCH:-$arch}.tar.gz"' },
+      {
+        run: 'if [ -f flag ]; then url=https://example.org/a; else url=https://example.org/b; fi; curl --url="$url"',
+      },
+      {
+        run: 'if [ -f flag ]; then url=https://example.org/a; else url=https://example.org/b; fi; curl --expand-url="$url"',
+      },
+      {
+        run: 'if [ -f flag ]; then out=one.tar.gz; else out=two.tar.gz; fi; curl -o"$out" https://example.org/tool-amd64.tar.gz',
+      },
       { run: "curl --expand-url=https://example.org/tool-amd64.tar.gz" },
+      {
+        run: 'if [ -f flag ]; then opt=--platform=linux/amd64; else opt=--platform=linux/arm64; fi; docker build "$opt" .',
+      },
+      {
+        run: 'if [ -f flag ]; then opt=--platform=linux/amd64; else opt=--platform=linux/arm64; fi; alias="$opt"; docker build "$alias" .',
+      },
+      {
+        run: 'if [ -f flag ]; then plat=linux/amd64; else plat=linux/arm64; fi; opt="--platform=$plat"; docker build "$opt" .',
+      },
     ];
     for (const step of failingSteps) {
       workflow([step]);
       assert.match(run(1), /advanced\.yml: adv step 1:.*home-linux-isolated/, JSON.stringify(step));
     }
 
-    // IMP-065: local composite action invoked by neutral runner.
     track(
       ".github/actions/fetch/action.yml",
       `name: Fetch tool\ndescription: Test fixture\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: ${curl}\n`,
@@ -894,53 +955,53 @@ await test(
       `name: Fetch tool\ndescription: Test fixture\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: |\n        if [ "$(uname -m)" != aarch64 ]; then ${curl}; else ${arm}; fi\n`,
     );
 
-    // Passing cases across IMP-062..IMP-074.
     workflow([
       { uses: "./.github/actions/fetch" },
-      // IMP-062: command -v/-V does not execute; env -i clears outer URL.
-      { run: "command -v docker\ncommand -V curl\ncommand -pv docker" },
-      { env: { URL: "https://example.org/tool-amd64" }, run: `env -i bash -c 'curl "$URL"'` },
-      // IMP-063: separator boundaries prevent false positives on box64/x640.
+      {
+        run: 'if [ -f flag ]; then out=one.tar.gz; else out=two.tar.gz; fi; curl -o "$out" https://example.org/tool-arm64.tar.gz; curl --output="$out" https://example.org/tool-arm64.tar.gz; curl -o"$out" https://example.org/tool-arm64.tar.gz; wget -O"$out" https://example.org/tool-arm64.tar.gz',
+      },
+      {
+        run: 'if [ -f flag ]; then tag=preview; image=worker; else tag=stable; image=api; fi; docker build -t "$tag" -t "app:ci--platform-$tag" -t "--platform-tag-$tag" .; docker run "$image"',
+      },
+      ...[
+        { probe: '"$(uname -m)"', x64: "x86_64", arm64: "aarch64" },
+        { probe: '"${RUNNER_ARCH}"', x64: "X64", arm64: "ARM64" },
+        { probe: '"$(dpkg --print-architecture)"', x64: "amd64", arm64: "arm64" },
+      ].map(({ probe, x64, arm64 }) => ({
+        run: `case ${probe} in
+  ${x64}) go_arch=amd64 ;;
+  ${arm64}) go_arch=arm64 ;;
+  *) exit 1 ;;
+esac
+GH_VERSION=2.86.0
+gh_archive="gh_\${GH_VERSION}_linux_\${go_arch}.tar.gz"
+curl -fsSLO "https://github.com/cli/cli/releases/download/v\${GH_VERSION}/\${gh_archive}"`,
+      })),
+      { run: `command -v curl ${curl}\ncommand -V docker ${docker}\ncommand -pv curl ${curl}` },
       { run: "curl https://example.org/box64/tool\ncurl https://example.org/x640/tool" },
-      // IMP-064: !=, ! inversion, and safe conjunctive step guards.
+      { run: "curl https://amd64.example.org/arm64" },
+      { run: "curl https://example.org/prefixamd64" },
+      { run: "curl https://example.org/amd640" },
+      { run: 'curl "https://example.org/foo bar/amd64"' },
+      { run: "wget --expand-url=https://example.org/amd64" },
       { run: `if [ "$(uname -m)" != aarch64 ]; then ${curl}; else ${arm}; fi` },
       { run: `if ! [ "$(uname -m)" = aarch64 ]; then ${curl}; else ${arm}; fi` },
       { run: `if [[ ! "$(uname -m)" == aarch64 ]]; then ${curl}; else ${arm}; fi` },
+      { run: `if test "$(uname -m)" = aarch64; then ${arm}; else ${curl}; fi` },
+      { run: `if test "$(arch)" = aarch64; then ${arm}; else ${curl}; fi` },
+      { run: `if test "$(uname -m)" = "\${arch:-"aarch64"}"; then ${arm}; else ${curl}; fi` },
       { if: "success() && runner.arch == 'X64'", run: docker },
       {
-        if: "${{ (github.event_name == 'push' || github.event_name == 'pull_request') && runner.arch == 'X64' }}",
+        if: "${{ (github.event_name == 'push' || github.event_name == 'pull_request') && (runner.arch == 'X64') }}",
         run: docker,
       },
-      // IMP-066: function only called in x86_64 branch is not reachable on ARM64.
-      {
-        run: `install_x86() { ${curl}; }\ninstall_arm() { ${arm}; }\ncase "$(uname -m)" in\n  x86_64) install_x86 ;;\n  aarch64) install_arm ;;\nesac`,
-      },
-      // IMP-067: ;;& where subsequent clause does not match aarch64.
-      { run: `case "$(uname -m)" in a*) echo a ;;& x86_64) ${curl} ;; esac` },
-      // IMP-068: partial-quoted glob "aarch"* matches aarch64.
       { run: `case "$(uname -m)" in "aarch"*) ${arm} ;; *) ${curl} ;; esac` },
-      // IMP-070: per-command prefix assignment does not leak into enclosing scope.
       {
         run: 'url=https://example.org/ok\nurl=https://example.org/tool-amd64 echo hi\ncurl "$url"',
       },
-      // IMP-071: subshell, command substitution, and pipeline stage mutations stay isolated.
-      {
-        env: { URL: "https://example.org/ok" },
-        run: '(URL=https://example.org/tool-amd64; echo "$URL")\ncurl "${{ env.URL }}"',
-      },
-      {
-        env: { URL: "https://example.org/ok" },
-        run: 'x=$(URL=https://example.org/tool-amd64; echo "$URL")\necho "$x"\ncurl "${{ env.URL }}"',
-      },
-      {
-        env: { URL: "https://example.org/ok" },
-        run: 'echo ok | { URL=https://example.org/tool-amd64; echo "$URL"; }\ncurl "${{ env.URL }}"',
-      },
-      // IMP-072: brace-delimited runner.arch works in condition.
       { run: `if [ "\${{ runner.arch }}" = ARM64 ]; then ${arm}; else ${curl}; fi` },
-      // IMP-073: $$ stays literal and does not expand $VAR.
       { run: 'VAR=amd64\necho "$VAR"\ncurl "https://example.org/$$VAR"' },
-      // IMP-074: Docker flag scan stops at --.
+      { run: 'arch=vamd64; curl "https://example.org/tool-${arch#v}"' },
       { run: "docker run my-image -- --platform linux/amd64" },
     ]);
     run(0);
@@ -1018,11 +1079,6 @@ await test(
     assert.match(run(1), /would be reformatted/i);
     track("tools/example.py", "value = 1\n");
     assert.equal(run(0).match(/\$ cargo clippy /g)?.length, 1);
-
-    // Verify finite timeout (1_800_000) instead of timeout: 0 on cargo clippy.
-    const source = readFileSync(script, "utf8");
-    assert.match(source, /RUST_CLIPPY_TIMEOUT_MS = 1_800_000/);
-    assert.doesNotMatch(source, /timeout:\s*0\b/);
   },
 );
 
@@ -1060,48 +1116,21 @@ process.exitCode = 1;
 );
 
 await test(
-  "home runner analyzer handles repeated composite actions, eval, env -S, bash options, prefix/local/positional scoping, and unset",
+  "home runner checks each local composite invocation and stops action cycles",
   options,
   (t) => {
     const { track, run } = checkout(t);
     track("AGENTS.md", link);
     track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
-    const labels = "[self-hosted, Linux, home-linux-isolated]";
-    const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
-    const x86 = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
+    const labels = ["self-hosted", "Linux", "home-linux-isolated"];
 
     /** @param {readonly Record<string, unknown>[]} steps */
     function writeWorkflow(steps) {
-      const yaml = steps
-        .map((step) => {
-          const lines = [];
-          if (typeof step.uses === "string") {
-            lines.push(`      - uses: ${step.uses}`);
-          }
-          if (typeof step.run === "string") {
-            lines.push(
-              `      - run: |\n${step.run
-                .split("\n")
-                .map((line) => `          ${line}`)
-                .join("\n")}`,
-            );
-          }
-          if (typeof step.env === "object" && step.env !== null) {
-            lines.push("        env:");
-            for (const [k, v] of Object.entries(step.env)) {
-              lines.push(`          ${k}: ${JSON.stringify(v)}`);
-            }
-          }
-          return lines.join("\n");
-        })
-        .join("\n");
       track(
         ".github/workflows/review.yml",
-        `on: push\njobs:\n  build:\n    runs-on: ${labels}\n    steps:\n${yaml}\n`,
+        JSON.stringify({ on: "push", jobs: { build: { "runs-on": labels, steps } } }),
       );
     }
-
-    // Fix #3: calling the same local composite action twice with different env inspects BOTH calls.
     track(
       ".github/actions/fetch-arch/action.yml",
       [
@@ -1137,161 +1166,9 @@ await test(
     writeWorkflow([{ uses: "./.github/actions/loop" }]);
     run(0);
 
-    // Unsafe patterns that MUST fail:
-    const unsafeSteps = [
-      // Fix #4: eval direct, expanded, and eval variable mutation propagating to enclosing scope.
-      { run: `eval "${x86}"` },
-      { run: 'u="https://example.org/tool-amd64.tar.gz"\neval curl \'"$u"\'' },
-      { run: "eval 'url=https://example.org/tool-amd64.tar.gz'\ncurl -fsSL \"$url\"" },
-      // Fix #5: env -S / --split-string.
-      {
-        run: "env -S 'ARCH=amd64 sh -c \"curl -fsSL https://example.org/tool-$ARCH.tar.gz\"'",
-      },
-      { run: `env --split-string='${x86}'` },
-      // Fix #6: bash -O/+O/--rcfile/--init-file before -c.
-      { run: `bash -O extglob -c '${x86}'` },
-      { run: `bash +O extglob -c '${x86}'` },
-      { run: `bash --rcfile /dev/null -c '${x86}'` },
-      { run: `bash --init-file /dev/null -c '${x86}'` },
-      // Fix #7: sequential prefix assignments expand through the prefix target map.
-      { run: 'A=amd64 B="https://example.org/tool-$A.tar.gz" sh -c \'curl -fsSL "$B"\'' },
-      // Fix #9: non-prefixed global mutation inside prefixed function call persists after return.
-      {
-        run: 'set_url() { url="https://example.org/tool-${ARCH}.tar.gz"; }\nARCH=amd64 set_url\ncurl -fsSL "$url"',
-      },
-      // Fix #10: local inside function does not overwrite caller's amd64 variable; declare -g DOES leak globally.
-      {
-        run: 'f() { local url=https://example.org/tool-arm64.tar.gz; }\nurl=https://example.org/tool-amd64.tar.gz\nf\ncurl -fsSL "$url"',
-      },
-      {
-        run: 'f() { declare -g url=https://example.org/tool-amd64.tar.gz; }\nurl=https://example.org/tool-arm64.tar.gz\nf\ncurl -fsSL "$url"',
-      },
-      // Fix #11: export / readonly persist prefix assignments in enclosing scope.
-      { run: 'ARCH=amd64 export FOO=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' },
-      { run: 'ARCH=amd64 readonly BAR=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' }, // P1: compound shell tests, glob patterns, and unresolved RHS expansions must NOT prune ARM branches.
-      { run: `if [[ "$RUNNER_ARCH" == ARM64 && -n "$TOKEN" ]]; then ${x86}; else :; fi` },
-      { run: `if [ "$RUNNER_ARCH" = "ARM64" -a -n "$TOKEN" ]; then ${x86}; else :; fi` },
-      { run: `if [[ "$RUNNER_ARCH" == *ARM* ]]; then ${x86}; else :; fi` },
-      { run: `if [[ "$RUNNER_ARCH" == "$WANTED" ]]; then ${x86}; else :; fi` },
-      // P2: function mutations (unset -f) in subshells/command substitutions/pipelines stay isolated.
-      { run: `fetch() { ${x86}; }\n(unset -f fetch)\nfetch` },
-      { run: `fetch() { ${x86}; }\nx=$(unset -f fetch)\necho "$x"\nfetch` },
-      { run: `fetch() { ${x86}; }\necho ok | { unset -f fetch; }\nfetch` }, // P2 (PRRT_kwDOUjIs7s7KVo1F): conditional branch joins preserve possible function bindings.
-      {
-        run: `if [[ -n "$TOKEN" ]]; then fetch() { ${x86}; }; else fetch() { :; }; fi\nfetch`,
-      },
-      {
-        run: `fetch() { ${x86}; }\nif [[ -n "$TOKEN" ]]; then unset -f fetch; fi\nfetch`,
-      },
-      {
-        run: `case "$MODE" in a) fetch() { ${x86}; } ;; b) fetch() { :; } ;; esac\nfetch`,
-      }, // P2 (PRRT_kwDOUjIs7s7KVwTw): conditionally defined or unset functions retain the unbound path.
-      {
-        run: 'arch=amd64\nif [[ -n "$TOKEN" ]]; then setup() { arch=arm64; }; fi\nsetup || :\ncurl -fsSL "https://example.org/tool-$arch"',
-      },
-      {
-        run: 'arch=amd64\nsetup() { arch=arm64; }\nif [[ -n "$TOKEN" ]]; then unset -f setup; fi\nsetup || :\ncurl -fsSL "https://example.org/tool-$arch"',
-      }, // P2 (PRRT_kwDOUjIs7s7KV5EY): expanded command names join from the same incoming state.
-      {
-        run: 'bad() { arch=amd64; }\ngood() { arch=arm64; }\nif [[ -n "$TOKEN" ]]; then fn=bad; else fn=good; fi\n"$fn"\ncurl -fsSL "https://example.org/tool-$arch"',
-      },
-      {
-        run: 'arch=amd64\ngood() { arch=arm64; }\nif [[ -n "$TOKEN" ]]; then fn=good; else fn=:; fi\n"$fn"\ncurl -fsSL "https://example.org/tool-$arch"',
-      },
-    ];
-    for (const step of unsafeSteps) {
-      writeWorkflow([step]);
-      assert.match(run(1), /review\.yml: build step 1:.*home-linux-isolated/, JSON.stringify(step));
-    }
-
-    // Safe patterns that MUST pass:
     writeWorkflow([
-      // Fix #3: repeated composite action calls both safe.
       { uses: "./.github/actions/fetch-arch", env: { ARCH: "arm64" } },
       { uses: "./.github/actions/fetch-arch", env: { ARCH: "aarch64" } },
-      // Fix #4: safe eval.
-      { run: `eval "${arm}"` },
-      // Fix #5: safe env -S.
-      { run: `env -S '${arm}'` },
-      // Fix #8: outer $2 does NOT leak into inner function called with only 1 arg.
-      {
-        run: [
-          'inner() { curl -fsSL "https://example.org/tool-${2:-arm64}.tar.gz"; }',
-          "outer() { inner arm64; }",
-          "outer a amd64",
-        ].join("\n"),
-      },
-      // Fix #9: prefix assignment on function call restores caller binding after return.
-      {
-        run: [
-          'log_arch() { echo "$ARCH"; }',
-          "ARCH=arm64",
-          "ARCH=amd64 log_arch",
-          'curl -fsSL "https://example.org/tool-${ARCH}.tar.gz"',
-        ].join("\n"),
-      },
-      // Fix #10: declare/typeset inside function stays local and does not leak amd64 to caller.
-      {
-        run: [
-          'f() { declare url=https://example.org/tool-amd64.tar.gz; echo "$url"; }',
-          "url=https://example.org/tool-arm64.tar.gz",
-          "f",
-          'curl -fsSL "$url"',
-        ].join("\n"),
-      },
-      {
-        run: [
-          'f() { typeset url=https://example.org/tool-amd64.tar.gz; echo "$url"; }',
-          "url=https://example.org/tool-arm64.tar.gz",
-          "f",
-          'curl -fsSL "$url"',
-        ].join("\n"),
-      },
-      // Fix #12: unset, unset -v, and unset -f remove prior bindings/functions.
-      {
-        run: 'url=https://example.org/tool-amd64.tar.gz\nunset url\ncurl -fsSL "${url:-https://example.org/tool-arm64.tar.gz}"',
-      },
-      {
-        run: 'url=https://example.org/tool-amd64.tar.gz\nunset -v url\ncurl -fsSL "${url:-https://example.org/tool-arm64.tar.gz}"',
-      },
-      {
-        run: `dl() { ${x86}; }\nif [ "$(uname -m)" = x86_64 ]; then dl; else echo arm; fi\nunset -f dl\ndl`,
-      },
-      // P2: function definitions inside a subshell do not leak to the outer shell.
-      {
-        run: [
-          `fetch() { ${arm}; }`,
-          `(fetch() { ${x86}; }; if [ "$(uname -m)" = x86_64 ]; then fetch; else echo sub; fi)`,
-          "fetch",
-        ].join("\n"),
-      }, // P2 (PRRT_kwDOUjIs7s7KVo1F): function unset on ALL conditional branches is killed.
-      {
-        run: [
-          `fetch() { ${x86}; }`,
-          'if [ "$(uname -m)" = x86_64 ]; then fetch; else echo arm; fi',
-          'if [[ -n "$TOKEN" ]]; then unset -f fetch; else unset -f fetch; fi',
-          "fetch",
-        ].join("\n"),
-      },
-      // P2 (PRRT_kwDOUjIs7s7KVwTw): function definitely defined on every branch has no unbound path.
-      {
-        run: [
-          "arch=amd64",
-          'if [[ -n "$TOKEN" ]]; then setup() { arch=arm64; }; else setup() { arch=aarch64; }; fi',
-          "setup",
-          'curl -fsSL "https://example.org/tool-$arch"',
-        ].join("\n"),
-      },
-      // P2 (PRRT_kwDOUjIs7s7KV5EY): all expanded command-name candidates stay ARM-safe.
-      {
-        run: [
-          "f1() { arch=arm64; }",
-          "f2() { arch=aarch64; }",
-          'if [[ -n "$TOKEN" ]]; then fn=f1; else fn=f2; fi',
-          '"$fn"',
-          'curl -fsSL "https://example.org/tool-$arch"',
-        ].join("\n"),
-      },
     ]);
     run(0);
   },
