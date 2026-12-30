@@ -3,16 +3,16 @@ import { spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
-  globSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { probeCli, resourceNames } from "../scripts/cli-probe.mjs";
@@ -218,7 +218,12 @@ function fixture(t, code, pi = { extensions: ["index.ts"] }) {
       const probes = join(root, "probes");
       const destination = join(process.env.PI_COMPAT_EVIDENCE_DIR, basename(root));
       const hashes = Object.fromEntries(
-        globSync("*/*", { cwd: probes }).map((file) => [file, sha256(join(probes, file))]),
+        readdirSync(probes, { recursive: true, withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map((entry) => {
+            const fullPath = join(entry.parentPath, entry.name);
+            return [relative(probes, fullPath).split(sep).join("/"), sha256(fullPath)];
+          }),
       );
       cpSync(probes, destination, { recursive: true });
       for (const [file, hash] of Object.entries(hashes)) {

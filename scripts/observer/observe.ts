@@ -12,10 +12,25 @@ import {
 import { probeModel } from "./probe-model.mjs";
 
 function packageBin(packageDir: string) {
-  const manifest: unknown = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
-  assert.ok(typeof manifest === "object" && manifest !== null && "bin" in manifest);
+  const manifestPath = join(packageDir, "package.json");
+  const manifest: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.ok(
+    typeof manifest === "object" &&
+      manifest !== null &&
+      !Array.isArray(manifest) &&
+      "bin" in manifest,
+    `Invalid host package.json in ${manifestPath}: expected an object with bin`,
+  );
   const { bin } = manifest;
-  assert.ok(typeof bin === "object" && bin !== null && "pi" in bin && typeof bin.pi === "string");
+  assert.ok(
+    typeof bin === "object" &&
+      bin !== null &&
+      !Array.isArray(bin) &&
+      "pi" in bin &&
+      typeof bin.pi === "string" &&
+      bin.pi !== "",
+    `Invalid bin.pi in ${manifestPath}: expected a non-empty string`,
+  );
   return { pi: bin.pi };
 }
 export default function (pi: ExtensionAPI): void {
@@ -43,7 +58,14 @@ export default function (pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       // RPC has no theme UI. Load package themes after the CLI installs its native validator.
       const { PI_COMPAT_PACKAGE_DIR: directory, PI_COMPAT_OBSERVATION: observation } = process.env;
-      assert.ok(directory !== undefined && observation !== undefined);
+      assert.ok(
+        directory !== undefined && directory !== "",
+        "PI_COMPAT_PACKAGE_DIR must be a non-empty string",
+      );
+      assert.ok(
+        observation !== undefined && observation !== "",
+        "PI_COMPAT_OBSERVATION must be a non-empty string",
+      );
       const resources = new DefaultResourceLoader({
         cwd: process.cwd(),
         agentDir: join(process.cwd(), "theme-profile"),
