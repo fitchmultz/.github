@@ -16,7 +16,6 @@ import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/common.mjs";
-import { checkQuality } from "../scripts/check-quality.mjs";
 import { tsCommentViolation, tsCommentViolations } from "../scripts/oxlint-ts-comments.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -502,6 +501,7 @@ await test(
   "checkQuality gates format:check on sources+records and flags unlinted scope entries",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   async () => {
+    const { checkQuality } = await import("../scripts/check-quality.mjs");
     const capture = () => {
       let out = "";
       return {
@@ -698,7 +698,7 @@ await test(
     );
     writeFileSync(join(outsidePkg, "index.d.ts"), "export declare const outsideValue: number;\n");
 
-    track(".gitignore", "generated/\n");
+    track(".gitignore", "node_modules/\ngenerated/\n");
     mkdirSync(join(cwd, "generated/gen-pkg"), { recursive: true });
     writeFileSync(
       join(cwd, "generated/gen-pkg/package.json"),

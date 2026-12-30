@@ -486,6 +486,7 @@ async function buildGraph(files, projects, output) {
   const hasWorkspaces = dependencies.some(({ source, target }) => source !== target);
   for (const { path, source, target } of dependencies) {
     const destination = join(staged, path);
+    rmSync(destination, { recursive: true, force: true });
     if (hasWorkspaces && source === target && !needsDirectSymlink(staged, source)) {
       cpSync(source, destination, copy);
     } else if (hasWorkspaces && source === target) {
