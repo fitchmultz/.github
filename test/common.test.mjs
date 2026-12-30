@@ -573,6 +573,28 @@ await test("JSON helpers report the filename, preserve syntax causes, and replac
   assert.deepEqual(readObject(file), { value: 2 });
 });
 
+await test("writeJson preserves group write permission under a restrictive umask", (t) => {
+  const file = join(temporaryDirectory(t, "pi-json-mode-"), "metadata.json");
+  writeFileSync(file, "{}");
+  chmodSync(file, 0o664);
+  const common = new URL("../scripts/common.mjs", import.meta.url);
+  const result = childProcess.spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { writeJson } from ${JSON.stringify(common.href)};
+       process.umask(0o022);
+       writeJson(process.argv[1], { updated: true });`,
+      file,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.deepEqual(readObject(file), { updated: true });
+  assert.equal(lstatSync(file).mode & 0o777, 0o664);
+});
+
 await test("writeJson replaces a symlink without inheriting its permissions or modifying its target", (t) => {
   const directory = temporaryDirectory(t, "pi-json-link-");
   const file = join(directory, "link.json");

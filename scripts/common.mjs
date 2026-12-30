@@ -7,6 +7,7 @@ import {
   constants,
   cpSync,
   existsSync,
+  fchmodSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -200,6 +201,9 @@ export function writeJson(file, value) {
   try {
     try {
       writeFileSync(fd, `${json}\n`);
+      if (mode !== undefined) {
+        fchmodSync(fd, mode);
+      }
     } finally {
       closeSync(fd);
     }
