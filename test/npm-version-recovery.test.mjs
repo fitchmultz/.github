@@ -9,7 +9,6 @@ import {
 } from "../scripts/npm-version-files.mjs";
 import { isVersionCommit, request } from "../scripts/npm-version.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -22,6 +21,7 @@ import {
   failedRelease,
   fixture,
   git,
+  rawChangelog,
   read,
   recordFailedRelease,
   success,
@@ -187,14 +187,7 @@ await test("a failed unpublished release can be replaced twice without changing 
     new RegExp(`commit=${firstReplacement}\\nversion=4\\.0\\.6\\nsource=${fixed}`),
   );
 
-  const blob = spawnSync(
-    "git",
-    ["--git-dir", f.remote, "show", `${firstReplacement}:CHANGELOG.md`],
-    { encoding: "utf8" },
-  );
-  success(blob);
-  const notes = blob.stdout;
-  assert.ok(notes.endsWith("\n"), "Recovery changelog must retain its final LF");
+  const notes = rawChangelog(f, firstReplacement);
   const oldStart = notes.indexOf("## 4.0.1");
   const replacement = notes.slice(notes.indexOf("## 4.0.6"), oldStart);
   const pending =
@@ -392,6 +385,7 @@ await test("supersession requires an eligible completed run and no successful pu
   const cases = [
     { runs: [latest, prior], jobsByRun: { 93: [job()] } },
     { runs: [latest, prior], jobsByRun: { 93: [job("plan"), job("release / publish")] } },
+    { runs: [latest], jobsByRun: { 99: [job("plan"), job("publish")] } },
     { runs: [latest], jobsByRun: { 99: [job("release / publish")] } },
     { runs: [{ ...latest, status: "in_progress" }] },
     { runs: [{ ...latest, conclusion: "cancelled" }] },
@@ -413,6 +407,69 @@ await test("supersession requires an eligible completed run and no successful pu
     assert.equal(result.status, 1);
     assert.match(result.stderr, /requires a failed or skipped-publish original main release run/);
     assert.equal(f.ref(), main);
+  }
+  f.setState({ ...baseline, jobsByRun: { 99: null } });
+  const missingJobs = f.reconcile("workflow_dispatch", [
+    "--supersede-version",
+    "4.0.1",
+    "--supersede-source",
+    bump,
+  ]);
+  assert.equal(missingJobs.status, 1);
+  assert.match(missingJobs.stderr, /Expected an array/);
+  assert.equal(f.ref(), main);
+});
+
+await test("supersession rejects replacing a failed version before main advances past it", (t) => {
+  const f = fixture(t);
+  const bump = failedRelease(f);
+  const result = f.reconcile("workflow_dispatch", [
+    "--supersede-version",
+    "4.0.1",
+    "--supersede-source",
+    bump,
+  ]);
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /Supersession requires fixed main after the failed automatic version/,
+  );
+  assert.equal(f.ref("main"), bump);
+});
+
+await test("workflow_run finalization stops on invalid run_attempt values without rerunning", (t) => {
+  const f = fixture(t);
+  const bump = failedRelease(f);
+  const s = f.state();
+  s.registry["dist-tags"].latest = "4.0.1";
+  s.registry.versions["4.0.1"] = {
+    ...s.registry.versions["4.0.0"],
+    version: "4.0.1",
+    dist: { integrity: "sha512-verified-bytes" },
+  };
+  s.releases = [
+    ...s.releases.filter((release) => release.tag_name !== "v4.0.1"),
+    {
+      tag_name: "v4.0.1",
+      draft: true,
+      body: `${sourceMarker(f.first)}\n<!-- pi-npm-release: ${bump} sha512-verified-bytes -->`,
+    },
+  ];
+  const baseRun = {
+    id: 105,
+    head_sha: bump,
+    head_branch: "main",
+    event: "push",
+    status: "completed",
+    conclusion: "failure",
+  };
+  s.artifacts = [{ run_id: 105, name: `npm-candidate-${bump}`, expired: false }];
+
+  for (const runAttempt of [null, 0, -1, 1.5, "1"]) {
+    const offset = readFileSync(f.log, "utf8").length;
+    f.setState({ ...s, runs: [{ ...baseRun, run_attempt: runAttempt }] });
+    success(f.reconcile("workflow_run"));
+    assert.doesNotMatch(readFileSync(f.log, "utf8").slice(offset), /\/rerun|\/dispatches/);
   }
 });
 
@@ -480,6 +537,22 @@ await test("a published stable release takes priority over a draft and must matc
   assert.equal(mismatch.status, 1);
   assert.match(mismatch.stderr, /Published GitHub release v4\.0\.1 does not match/);
   assert.doesNotMatch(readFileSync(f.log, "utf8"), /\/rerun|\/dispatches/);
+
+  for (const badBody of [
+    `<!-- pi-npm-release: ${bump} sha512-wrong -->\n${sourceMarker(f.first)}`,
+    `prefix <!-- pi-npm-release: ${bump} sha512-4.0.1 -->\n${sourceMarker(f.first)}`,
+    `<!-- pi-npm-release: ${bump} sha512-4.0.1 -->\n<!-- pi-npm-release: ${bump} sha512-4.0.1 -->\n${sourceMarker(f.first)}`,
+  ]) {
+    completeRelease(f, bump, "4.0.1", f.first);
+    const badState = f.state();
+    const publishedRelease = badState.releases.find((release) => release.tag_name === "v4.0.1");
+    assert.ok(publishedRelease);
+    publishedRelease.body = badBody;
+    f.setState(badState);
+    const bad = f.reconcile("schedule");
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /Published GitHub release v4\.0\.1 does not match/);
+  }
 
   completeRelease(f, bump, "4.0.1", f.first);
   const registryAhead = f.state();
@@ -549,6 +622,8 @@ await test("generated notes and a signed commit SHA are mandatory before updatin
   const baseline = f.state();
   const cases = /** @type {const} */ ([
     [{ generatedNotes: "\r\n\t " }, /Generated release notes are empty/],
+    [{ createdTreeSha: "b".repeat(40) }, /Remote release tree differs from local version tree/],
+    [{ createdCommitVerified: false }, /GitHub did not sign the automatic version commit/],
     [{ createdCommitSha: "not-an-object-id" }, /did not return a valid signed commit SHA/],
     [
       { invalidNpmJson: "secret-npm-body" },
@@ -564,6 +639,46 @@ await test("generated notes and a signed commit SHA are mandatory before updatin
     assert.equal(f.ref(), f.first);
     assert.doesNotMatch(readFileSync(f.log, "utf8"), /PATCH/);
   }
+});
+
+await test("ref update 422 fails immediately on ruleset/validation errors and retries only non-fast-forward", (t) => {
+  const f = fixture(t);
+  const baseline = f.state();
+  f.setState({
+    ...baseline,
+    refUpdateError: { status: 422, body: { message: "Repository rule violations found\nLine 2" } },
+  });
+  const ruleset = f.reconcile();
+  assert.equal(ruleset.status, 1);
+  assert.match(
+    ruleset.stderr,
+    /GitHub PATCH https:\/\/api\.github\.com\/repos\/fitchmultz\/pi-oracle\/git\/refs\/heads\/main: HTTP 422: Repository rule violations found Line 2/,
+  );
+  assert.equal(f.state().botCommits.length, 1);
+  assert.equal(f.ref(), f.first);
+  assert.equal(readFileSync(f.output, "utf8"), "");
+
+  f.setState({
+    ...baseline,
+    refUpdateError: { status: 422, text: "sentinel-422-html" },
+  });
+  const invalidJson = f.reconcile();
+  assert.equal(invalidJson.status, 1);
+  assert.match(invalidJson.stderr, /GitHub PATCH .*: invalid JSON \(HTTP 422\)/);
+  assert.doesNotMatch(invalidJson.stderr, /sentinel-422-html/);
+  assert.equal(f.state().botCommits.length, 1);
+
+  f.setState({
+    ...baseline,
+    refUpdateError: { status: 422, body: { message: "Update is not a fast-forward" } },
+  });
+  const nonFastForward = f.reconcile();
+  assert.equal(nonFastForward.status, 1);
+  assert.match(
+    nonFastForward.stderr,
+    /Main advanced concurrently across 3 version commit attempts/,
+  );
+  assert.equal(f.state().botCommits.length, 3);
 });
 
 await test("three concurrent ref advances exhaust reconciliation without replacing main", (t) => {
@@ -721,6 +836,21 @@ await test("only a verified expected Bot with a trusted committer and one Git pa
   };
   const commit = { sha, message };
   assert.ok(await isVersionCommit(commit, f.first, () => details, remote, "release-app[bot]"));
+  for (const badMessage of [
+    `feat: not a release\n\n${sourceMarker(f.first)}`,
+    "chore(release): 4.0.1\n\nNo source marker",
+  ]) {
+    assert.equal(
+      await isVersionCommit(
+        { sha, message: badMessage },
+        f.first,
+        () => details,
+        remote,
+        "release-app[bot]",
+      ),
+      null,
+    );
+  }
   for (const result of [
     { ...details, author: { login: "other[bot]", type: "Bot" } },
     { ...details, committer: { login: "human", type: "User" } },
@@ -731,6 +861,21 @@ await test("only a verified expected Bot with a trusted committer and one Git pa
       null,
     );
   }
+  writeFileSync(join(remote, "unrelated.txt"), "not a version file\n");
+  git(remote, "add", "unrelated.txt");
+  git(remote, "commit", "-m", message);
+  const unrelatedSha = git(remote, "rev-parse", "HEAD");
+  assert.equal(
+    await isVersionCommit(
+      { sha: unrelatedSha, message },
+      sha,
+      () => ({ ...details, sha: unrelatedSha }),
+      remote,
+      "release-app[bot]",
+    ),
+    null,
+  );
+  git(remote, "reset", "--hard", sha);
   for (const [head, parent] of [
     [root, undefined],
     [merge, f.first],
@@ -830,6 +975,58 @@ await test("version-only changes cannot disguise type or mode changes or unrelat
   git(writer, "add", "package.json");
   git(writer, "commit", "-m", "Change a nested field of the main manifest");
   assert.equal(versionOnly(writer, base, "HEAD"), false);
+  git(writer, "reset", "--hard", base);
+
+  const lock = join(writer, "package-lock.json");
+  const baseLock = read(lock);
+  write(project, { ...read(project), version: "4.0.1" });
+  write(join(writer, "roam/plugin.json"), { version: "4.0.1" });
+  for (const [label, mutatedLock] of /** @type {const} */ ([
+    [
+      "non-version lockfile diff",
+      {
+        ...baseLock,
+        version: "4.0.1",
+        requires: false,
+        packages: { "": { name: "pi-oracle", version: "4.0.1" } },
+      },
+    ],
+    [
+      "mismatched lockfile top-level version",
+      {
+        ...baseLock,
+        version: "4.0.0",
+        packages: { "": { name: "pi-oracle", version: "4.0.1" } },
+      },
+    ],
+    [
+      "mismatched lockfile root package version",
+      {
+        ...baseLock,
+        version: "4.0.1",
+        packages: { "": { name: "pi-oracle", version: "4.0.0" } },
+      },
+    ],
+    ["missing lockfile root package entry", { ...baseLock, version: "4.0.1", packages: {} }],
+  ])) {
+    write(lock, mutatedLock);
+    git(writer, "add", "package.json", "package-lock.json", "roam/plugin.json");
+    git(writer, "commit", "-m", label);
+    assert.equal(versionOnly(writer, base, "HEAD"), false, label);
+    git(writer, "reset", "--hard", base);
+    write(project, { ...read(project), version: "4.0.1" });
+    write(join(writer, "roam/plugin.json"), { version: "4.0.1" });
+  }
+  write(lock, {
+    ...baseLock,
+    version: "4.0.1",
+    packages: { "": { name: "pi-oracle", version: "4.0.1" } },
+  });
+  git(writer, "add", "package.json", "package-lock.json", "roam/plugin.json");
+  git(writer, "commit", "-m", "Matching version bump across manifest, lockfile, and plugin");
+  assert.equal(versionOnly(writer, base, "HEAD"), true);
+  git(writer, "reset", "--hard", base);
+
   rmSync(project);
   git(writer, "add", "package.json");
   git(writer, "commit", "-m", "Remove package.json");
@@ -1013,6 +1210,22 @@ await test("staging and formatting reject symlinks without changing release meta
 
   rmSync(path);
   writeFileSync(path, "Original changelog\n");
+  for (const file of ["package.json", "package-lock.json"]) {
+    const target = join(writer, file);
+    const saved = readFileSync(target, "utf8");
+    const external = join(f.root, `outside-${file}`);
+    writeFileSync(external, saved);
+    rmSync(target);
+    symlinkSync(external, target);
+    assert.throws(
+      () => stageVersion(writer, releaseNotes),
+      new RegExp(`Expected ${file.replaceAll(".", "\\.")} to be a regular file`),
+    );
+    assert.equal(readFileSync(path, "utf8"), "Original changelog\n");
+    assert.equal(readFileSync(external, "utf8"), saved);
+    rmSync(target);
+    writeFileSync(target, saved);
+  }
   const original = { ...read(manifest), scripts: { format: "node format.cjs" } };
   write(manifest, original);
   writeFileSync(

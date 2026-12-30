@@ -62,25 +62,31 @@ await test("version CLI retains native transport cause and the final ref PATCH c
   );
 });
 
-await test("GitHub request keeps the original native cause without logging headers, bodies or endpoint query data", async (t) => {
-  const nativeFetch = globalThis.fetch;
-  const server = createServer((incoming) => incoming.socket.destroy());
+/** @param {import("node:test").TestContext} t @param {import("node:http").RequestListener} handler */
+async function localServer(t, handler) {
+  const server = createServer(handler);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
   t.after(() => {
-    globalThis.fetch = nativeFetch;
     server.close();
+    server.closeAllConnections();
+  });
+  return `http://127.0.0.1:${address.port}`;
+}
+
+await test("GitHub request keeps the original native cause without logging headers, bodies or endpoint query data", async (t) => {
+  const nativeFetch = globalThis.fetch;
+  const base = await localServer(t, (incoming) => incoming.socket.destroy());
+  t.after(() => {
+    globalThis.fetch = nativeFetch;
   });
   /** @type {unknown} */
   let original;
   globalThis.fetch = async (_input, options) => {
     try {
-      return await nativeFetch(
-        `http://127.0.0.1:${address.port}/public?secret=sentinel-query`,
-        options,
-      );
+      return await nativeFetch(`${base}/public?secret=sentinel-query`, options);
     } catch (error) {
       original = error;
       throw error;
@@ -121,7 +127,7 @@ await test("releaseFetch retries transient GET socket drops and 5xx gateway erro
   let getStatusCalls = 0;
   let postSocketCalls = 0;
   let postStatusCalls = 0;
-  const server = createServer((incoming, outgoing) => {
+  const base = await localServer(t, (incoming, outgoing) => {
     if (incoming.url === "/socket-get") {
       getSocketCalls++;
       if (getSocketCalls <= 2) {
@@ -155,12 +161,6 @@ await test("releaseFetch retries transient GET socket drops and 5xx gateway erro
       outgoing.end("bad gateway");
     }
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  t.after(() => server.close());
-  const base = `http://127.0.0.1:${address.port}`;
 
   const recoveredSocket = await releaseFetch("GitHub", `${base}/socket-get`);
   assert.equal(recoveredSocket.status, 200);
@@ -242,7 +242,7 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
   ]);
   /** @type {Map<string, number>} */
   const calls = new Map();
-  const server = createServer((incoming, outgoing) => {
+  const base = await localServer(t, (incoming, outgoing) => {
     const path = incoming.url ?? "";
     const count = (calls.get(path) ?? 0) + 1;
     calls.set(path, count);
@@ -269,12 +269,6 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
     outgoing.writeHead(200, { "Content-Type": "application/json" });
     outgoing.end(JSON.stringify({ ok: true, attempts: count }));
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  t.after(() => server.close());
-  const base = `http://127.0.0.1:${address.port}`;
 
   for (const [path, expectedDelay] of /** @type {const} */ ([
     ["/429-seconds", 2000],
@@ -336,17 +330,12 @@ await test("releaseFetch enforces a cumulative 30s retry wait budget across repe
     delays.push(delay);
   });
   let attempts = 0;
-  const server = createServer((_incoming, outgoing) => {
+  const base = await localServer(t, (_incoming, outgoing) => {
     attempts++;
     outgoing.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "10" });
     outgoing.end("unavailable");
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  t.after(() => server.close());
-  const response = await releaseFetch("GitHub", `http://127.0.0.1:${address.port}/persistent-10`);
+  const response = await releaseFetch("GitHub", `${base}/persistent-10`);
   assert.equal(response.status, 503);
   assert.equal(attempts, 4);
   assert.deepEqual(delays, [10_000, 10_000, 10_000]);
@@ -408,11 +397,7 @@ await test("releaseFetch retries when a 200 response stalls after flushing heade
     delays.push(delay);
   });
   let attempts = 0;
-  /** @type {Set<import("node:net").Socket>} */
-  const sockets = new Set();
-  const server = createServer((incoming, outgoing) => {
-    sockets.add(incoming.socket);
-    incoming.socket.once("close", () => sockets.delete(incoming.socket));
+  const base = await localServer(t, (_incoming, outgoing) => {
     attempts++;
     if (attempts === 1) {
       outgoing.writeHead(200, { "Content-Type": "application/json" });
@@ -423,18 +408,8 @@ await test("releaseFetch retries when a 200 response stalls after flushing heade
     outgoing.writeHead(200, { "Content-Type": "application/json" });
     outgoing.end(JSON.stringify({ ok: true, attempts }));
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  t.after(() => {
-    for (const socket of sockets) {
-      socket.destroy();
-    }
-    server.close();
-  });
 
-  const response = await releaseFetch("GitHub", `http://127.0.0.1:${address.port}/stalled-body`, {
+  const response = await releaseFetch("GitHub", `${base}/stalled-body`, {
     attemptTimeoutMs: 300,
   });
   assert.equal(response.status, 200);
@@ -445,16 +420,11 @@ await test("releaseFetch retries when a 200 response stalls after flushing heade
 
 await test("releaseFetch rejects with the caller timeout reason when aborted during backoff", async (t) => {
   let requests = 0;
-  const server = createServer((_incoming, outgoing) => {
+  const base = await localServer(t, (_incoming, outgoing) => {
     requests++;
     outgoing.writeHead(503, { "Content-Type": "text/plain", "Retry-After": "1" });
     outgoing.end("unavailable");
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  t.after(() => server.close());
   const timeoutError = new DOMException("The operation was aborted due to timeout", "TimeoutError");
   const controller = new AbortController();
   t.mock.method(timers, "setTimeout", async () => {
@@ -462,7 +432,7 @@ await test("releaseFetch rejects with the caller timeout reason when aborted dur
     throw new DOMException("The operation was aborted", "AbortError");
   });
   await assert.rejects(
-    releaseFetch("npm", `http://127.0.0.1:${address.port}/backoff`, {
+    releaseFetch("npm", `${base}/backoff`, {
       signal: controller.signal,
     }),
     (error) => {
@@ -474,19 +444,16 @@ await test("releaseFetch rejects with the caller timeout reason when aborted dur
   assert.equal(requests, 1);
 });
 
-/** @param {import("node:test").TestContext} t @param {import("node:http").RequestListener} handler */
-async function localServer(t, handler) {
-  const server = createServer(handler);
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  t.after(() => {
-    server.close();
-    server.closeAllConnections();
+await test("GitHub request rejects non-local HTTP URLs before issuing a fetch", async (t) => {
+  const fetchCall = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("fetch should not be called");
   });
-  return `http://127.0.0.1:${address.port}`;
-}
+  await assert.rejects(
+    request("http://example.invalid/path", { token: "sentinel-auth" }),
+    /GitHub requests require HTTPS/,
+  );
+  assert.equal(fetchCall.mock.callCount(), 0);
+});
 
 await test("releaseFetch validates protocols and timer limits, and snapshots caller URL objects", async (t) => {
   const input = new URL("https://example.invalid/original");

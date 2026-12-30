@@ -6,6 +6,7 @@ import {
   records,
   codingAgent,
   isolatedEnvironment,
+  sha512Sri as integrity,
 } from "../../scripts/common.mjs";
 import { sourceMarker } from "../../scripts/npm-release-core.mjs";
 import { packPackage } from "../../scripts/npm-package.mjs";
@@ -263,7 +264,7 @@ function recordFailedRelease(f, bump, version, source, event = "push") {
 }
 
 /** @param {ReturnType<typeof fixture>} f @param {string} bump @param {string} version @param {string} source */
-function completeRelease(f, bump, version, source, integrity = `sha512-${version}`) {
+function completeRelease(f, bump, version, source, sri = `sha512-${version}`) {
   git(f.writer, "fetch", "--quiet", "origin", "main");
   git(f.writer, "tag", "-f", `v${version}`, bump);
   git(f.writer, "push", "--quiet", "-f", "origin", `v${version}`);
@@ -273,7 +274,7 @@ function completeRelease(f, bump, version, source, integrity = `sha512-${version
     s.registry.versions[version] = {
       ...s.registry.versions["4.0.0"],
       version,
-      dist: { integrity },
+      dist: { integrity: sri },
     };
     s.registry["dist-tags"].latest = version;
     s.releases = [
@@ -281,7 +282,7 @@ function completeRelease(f, bump, version, source, integrity = `sha512-${version
       {
         tag_name: `v${version}`,
         draft: false,
-        body: `<!-- pi-npm-release: ${bump} ${integrity} -->\n${sourceMarker(source)}`,
+        body: `<!-- pi-npm-release: ${bump} ${sri} -->\n${sourceMarker(source)}`,
       },
     ];
     f.setState(s);
@@ -296,8 +297,16 @@ function failedRelease(f, args = [], event = "push") {
   return bump;
 }
 
-/** @param {Buffer} bytes */
-const integrity = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+/** @param {ReturnType<typeof fixture>} f @param {string} [head] */
+function rawChangelog(f, head = f.ref("main")) {
+  const result = spawnSync("git", ["--git-dir", f.remote, "show", `${head}:CHANGELOG.md`], {
+    encoding: "utf8",
+    env: gitEnvironment(),
+  });
+  success(result);
+  assert.ok(result.stdout.endsWith("\n"), "Reconciled changelog must retain its final LF");
+  return result.stdout;
+}
 
 /** @param {import("node:test").TestContext} t @param {string} modules */
 function crossDeviceModules(t, modules) {
@@ -422,6 +431,7 @@ export {
   completeRelease,
   crossDeviceModules,
   integrity,
+  rawChangelog,
   officialHostFixture,
   packFixture,
 };

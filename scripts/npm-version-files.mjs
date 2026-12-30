@@ -4,16 +4,15 @@ import {
   copyFileSync,
   lstatSync,
   mkdtempDisposableSync,
-  mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import {
+  compareCodeUnits,
   isolatedEnvironment,
   readObject,
   readRecord,
@@ -210,7 +209,7 @@ function newNotes(text) {
 
 /** @param {string[]} paths */
 function sortPaths(paths) {
-  return [...paths].sort();
+  return [...paths].sort(compareCodeUnits);
 }
 
 /** @param {string} source @param {string[]} args */
@@ -244,7 +243,10 @@ export function treeFragments(source, ref) {
         }
         const [mode, type] = entry.slice(0, tab).split(" ");
         const path = entry.slice(tab + 1);
-        return type === "blob" && mode?.startsWith("100") === true && changelogFragment(path)
+        return type === "blob" &&
+          mode !== undefined &&
+          regularGitMode.test(mode) &&
+          changelogFragment(path)
           ? [path]
           : [];
       }),
@@ -260,7 +262,7 @@ export function treeFragments(source, ref) {
 }
 
 /** @param {string} text */
-function changelogHeadings(text) {
+export function changelogHeadings(text) {
   const headings = [];
   let blockEnd = -1;
   for (const { line, index } of outsideFences(text)) {
@@ -280,7 +282,7 @@ function changelogHeadings(text) {
 }
 
 /** @param {string} text @param {ReturnType<typeof changelogHeadings>} headings @param {RegExp} heading */
-function changelogSection(text, headings, heading) {
+export function changelogSection(text, headings, heading) {
   const matches = headings.filter(({ line }) => heading.test(line));
   assert.ok(matches.length <= 1, `Duplicate changelog heading: ${matches[0]?.line ?? ""}`);
   const [match] = matches;
@@ -293,7 +295,7 @@ function changelogSection(text, headings, heading) {
 }
 
 /** @param {string} version */
-function versionHeadingPattern(version) {
+export function versionHeadingPattern(version) {
   return new RegExp(`^ {0,3}##[ \\t]+\\[?v?${version.replaceAll(".", "\\.")}\\]?(?:[ \\t].*)?$`);
 }
 
@@ -463,26 +465,22 @@ export function formatVersion(source, modules) {
     return;
   }
   const destinations = npmFiles.map((file) => requireRegularFile(checkout, file));
-  const root = mkdtempSync(join(tmpdir(), "npm-version-format-"));
-  try {
-    const env = isolatedEnvironment(root);
-    const staged = join(realpathSync.native(root), "source");
-    stageSource(checkout, staged);
-    // The comparison ends with a locked install. Move only that install into
-    // the clean formatting checkout, never the build output or host overrides.
-    if (!reuseModules(staged, modules)) {
-      run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
-    }
-    run("npm", ["run", "format"], { cwd: staged, env });
-    // Plugin manifests must retain every byte outside the version token.
-    const files = npmFiles.map((file) => requireRegularFile(staged, file));
-    for (const [index, destination] of destinations.entries()) {
-      const from = files[index];
-      assert.ok(from !== undefined);
-      copyFileSync(from, destination);
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
+  using root = mkdtempDisposableSync(join(tmpdir(), "npm-version-format-"));
+  const env = isolatedEnvironment(root.path);
+  const staged = join(realpathSync.native(root.path), "source");
+  stageSource(checkout, staged);
+  // The comparison ends with a locked install. Move only that install into
+  // the clean formatting checkout, never the build output or host overrides.
+  if (!reuseModules(staged, modules)) {
+    run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
+  }
+  run("npm", ["run", "format"], { cwd: staged, env });
+  // Plugin manifests must retain every byte outside the version token.
+  const files = npmFiles.map((file) => requireRegularFile(staged, file));
+  for (const [index, destination] of destinations.entries()) {
+    const from = files[index];
+    assert.ok(from !== undefined);
+    copyFileSync(from, destination);
   }
 }
 
@@ -499,13 +497,21 @@ export function isAncestor(source, ancestor, descendant) {
 }
 
 /** @param {string} source @param {string} commit @param {string} file */
-function manifestAt(source, commit, file) {
+export function manifestAt(source, commit, file) {
   const result = inspectGit(source, ["show", `${commit}:${file}`]);
   if (result.status === 0) {
-    return readRecord(JSON.parse(result.stdout));
+    try {
+      return readRecord(JSON.parse(result.stdout));
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new SyntaxError(`${commit}:${file}: ${error.message}`, { cause: error });
+      }
+      throw error;
+    }
   }
   const listed = inspectGit(source, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", file]);
-  assert.ok(listed.status === 0 && listed.stdout === "", result.context);
+  assert.equal(listed.status, 0, listed.context);
+  assert.equal(listed.stdout, "", result.context);
   return null;
 }
 
@@ -523,7 +529,7 @@ export function treeFileModes(source, ref, paths = []) {
   return new Map(
     entries
       .split("\0")
-      .filter((entry) => entry.startsWith("100"))
+      .filter((entry) => entry[6] === " " && regularGitMode.test(entry.slice(0, 6)))
       .map((entry) => [entry.slice(7), entry.slice(0, 6)]),
   );
 }
@@ -576,8 +582,11 @@ export function versionOnly(source, from, to, publishedVersion) {
   const plugins = pluginFiles(target, () => treeFileModes(source, to).keys());
   for (const file of plugins) {
     /** @param {string} commit */
-    const pluginAt = (commit) =>
-      run("git", ["show", `${commit}:${file}`], { cwd: source, quiet: true });
+    const pluginAt = (commit) => {
+      const result = inspectGit(source, ["show", `${commit}:${file}`]);
+      assert.equal(result.status, 0, result.context);
+      return result.stdout;
+    };
     const plugin = pluginVersion(pluginAt(to));
     if (plugin && plugin.version !== target.version) {
       return false;
@@ -613,13 +622,23 @@ export function versionOnly(source, from, to, publishedVersion) {
       if (!manifest || (file === "package.json" && typeof manifest.version !== "string")) {
         return null;
       }
-      delete manifest.version;
-      if (
-        file === "package-lock.json" &&
-        isRecord(manifest.packages) &&
-        isRecord(manifest.packages[""])
-      ) {
-        delete manifest.packages[""].version;
+      if (file === "package-lock.json") {
+        const root =
+          isRecord(manifest.packages) && isRecord(manifest.packages[""])
+            ? manifest.packages[""]
+            : null;
+        if (
+          commit === to &&
+          (manifest.version !== target.version || root?.version !== target.version)
+        ) {
+          return null;
+        }
+        delete manifest.version;
+        if (root !== null) {
+          delete root.version;
+        }
+      } else {
+        delete manifest.version;
       }
       // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
       return JSON.stringify(manifest);
