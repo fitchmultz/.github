@@ -511,8 +511,8 @@ async function serve(t, handler) {
   return `http://127.0.0.1:${address.port}`;
 }
 
-/** @param {string} root @param {string} json @param {boolean} [symlink] */
-function archive(root, json, symlink = false) {
+/** @param {string} root @param {string} json @param {{symlink?:boolean,storedBytes?:number}} [options] */
+function archive(root, json, { symlink = false, storedBytes = 0 } = {}) {
   const dir = mkdtempSync(join(root, "artifact-"));
   const filename = "qualification-receipt.json";
   if (symlink) {
@@ -521,7 +521,12 @@ function archive(root, json, symlink = false) {
     writeFileSync(join(dir, filename), json);
   }
   const zip = join(dir, "receipt.zip");
-  execFileSync("zip", ["-qy", zip, filename], {
+  const args = ["-qy", zip, filename];
+  if (storedBytes > 0) {
+    writeFileSync(join(dir, "payload.bin"), Buffer.alloc(storedBytes));
+    args.push("-0", "payload.bin");
+  }
+  execFileSync("zip", args, {
     cwd: dir,
     timeout: 10_000,
     maxBuffer: 64 * 1024 * 1024,
@@ -536,7 +541,11 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
   const output = join(root, "output");
   const downloadDir = join(root, "tmp");
   mkdirSync(downloadDir);
-  let zip = archive(root, JSON.stringify(receipt));
+  const validZip = archive(root, JSON.stringify(receipt));
+  /** @type {(response:import("node:http").ServerResponse)=>void} */
+  let sendZip = (response) => {
+    response.end(validZip);
+  };
   /** @type {Array<{auth:string|undefined,version:string|string[]|undefined,url:string|undefined}>} */
   const blobRequests = [];
   const blob = await serve(t, (request, response) => {
@@ -545,7 +554,7 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
       version: request.headers["x-github-api-version"],
       url: request.url,
     });
-    response.end(zip);
+    sendZip(response);
   });
   const prefix = `/repos/${plan.repository}/`;
   const listing = `actions/runs/2/artifacts?name=${encodeURIComponent(name)}&per_page=100`;
@@ -568,6 +577,8 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     },
   };
   const retries = [429, 503];
+  /** @type {{total_count:number|undefined,artifacts:object[]}|undefined} */
+  let overflowingListing;
   /** @type {Array<{auth:string|undefined,version:string|string[]|undefined,path:string}>} */
   const githubRequests = [];
   const github = await serve(t, (request, response) => {
@@ -583,6 +594,15 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
       response.writeHead(retry, { "Retry-After": "0" }).end();
     } else if (path === download) {
       response.writeHead(302, { Location: `${blob}${blobPath}` }).end();
+    } else if (
+      overflowingListing !== undefined &&
+      (path === listing || path.startsWith(`${listing}&page=`))
+    ) {
+      const page =
+        path === `${listing}&page=11`
+          ? { ...overflowingListing, artifacts: [latestAttempt] }
+          : overflowingListing;
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(page));
     } else if (Object.hasOwn(routes, path)) {
       response
         .writeHead(200, { "Content-Type": "application/json" })
@@ -628,7 +648,7 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
 
   const invalidArchives = [
     {
-      bytes: archive(root, JSON.stringify(receipt), true),
+      bytes: archive(root, JSON.stringify(receipt), { symlink: true }),
       diagnostic: "must be a single regular file",
     },
     {
@@ -641,11 +661,11 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     },
   ];
   let expectedOutput = `covered=true\nreason=${covered.reason}\n`;
-  for (const { bytes, diagnostic } of invalidArchives) {
-    zip = bytes;
+  /** @param {string} diagnostic */
+  async function assertArtifactFailure(diagnostic) {
     const failure = await run();
-    assert.ok(failure.stdout.endsWith(`${missingArtifact}\n`));
-    assert.ok(failure.stderr.includes(diagnostic));
+    assert.ok(failure.stdout.endsWith(`${missingArtifact}\n`), failure.stdout);
+    assert.ok(failure.stderr.includes(diagnostic), failure.stderr);
     assert.ok(
       !failure.stderr.includes(token) && !failure.stderr.includes("private-redirect-token"),
     );
@@ -653,4 +673,56 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     assert.equal(readFileSync(output, "utf8"), expectedOutput);
     assert.deepEqual(readdirSync(downloadDir), []);
   }
+  for (const { bytes, diagnostic } of invalidArchives) {
+    sendZip = (response) => {
+      response.end(bytes);
+    };
+    await assertArtifactFailure(diagnostic);
+  }
+
+  await t.test(
+    "artifact listing stops at ten full pages without using incomplete evidence",
+    async () => {
+      for (const total_count of [undefined, 1001]) {
+        overflowingListing = { total_count, artifacts: [firstAttempt, ...fullPage.slice(1)] };
+        const requestOffset = githubRequests.length;
+        /** @type {number} */
+        const blobOffset = blobRequests.length;
+        await assertArtifactFailure("Qualification artifact listing exceeded pagination limit");
+        assert.deepEqual(
+          githubRequests.slice(requestOffset).map(({ path }) => path),
+          [
+            commit,
+            pullPath,
+            runPath(),
+            listing,
+            ...Array.from({ length: 9 }, (_, i) => `${listing}&page=${i + 2}`),
+          ],
+        );
+        assert.equal(blobRequests.length, blobOffset);
+      }
+      overflowingListing = undefined;
+    },
+  );
+
+  const maxZipBytes = 8 * 1024 * 1024;
+  const zipLimit = "Qualification artifact zip exceeds the 8 MiB download limit";
+  await t.test("oversized Content-Length is rejected even when the body is smaller", async () => {
+    sendZip = (response) => {
+      response
+        .writeHead(200, { "Content-Length": maxZipBytes + 1, Connection: "close" })
+        .end(validZip);
+    };
+    await assertArtifactFailure(zipLimit);
+  });
+
+  await t.test("a valid oversized zip streamed without Content-Length is rejected", async () => {
+    const oversizedZip = archive(root, JSON.stringify(receipt), { storedBytes: maxZipBytes });
+    assert.ok(oversizedZip.length > maxZipBytes);
+    sendZip = (response) => {
+      response.write(oversizedZip.subarray(0, 1024));
+      response.end(oversizedZip.subarray(1024));
+    };
+    await assertArtifactFailure(zipLimit);
+  });
 });

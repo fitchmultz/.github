@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, createWriteStream, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { fleetLanes, githubHeaders, isRecord, present, readRecord, records } from "./common.mjs";
@@ -19,6 +19,7 @@ const defaultReceiptName = "qualification-receipt";
 const receiptFile = "qualification-receipt.json";
 const pageSize = 100;
 const maxPages = 10;
+const maxZipBytes = 8 * 1024 * 1024;
 const timeout = 30_000;
 
 /** @typedef {{source:string,repository:string,sourceRef:string,releaseSource:string,officialVersion:string,forkRef:string,automationRef:string,workflowPath?:string|undefined,requiredLanes?:string|undefined,receiptName?:string|undefined,extraJson?:string|undefined}} Plan */
@@ -391,7 +392,8 @@ async function latestArtifact(api, runId, name) {
   /** @type {Artifact|undefined} */
   let newest;
   let inspected = 0;
-  for (let page = 1; ; page++) {
+  let complete = false;
+  for (let page = 1; page <= maxPages; page++) {
     const response = readRecord(await api(pageQuery(query, page)));
     const artifacts = records(response.artifacts);
     const total = totalCount(response.total_count);
@@ -413,13 +415,14 @@ async function latestArtifact(api, runId, name) {
         newest = { id: artifact.id, createdAt };
       }
     }
-    if (artifacts.length < pageSize) {
+    if (artifacts.length < pageSize || (total > 0 && inspected === total)) {
       assert.ok(inspected >= total, "Qualification artifact listing is incomplete");
+      complete = true;
       break;
     }
-    if (inspected === total) {
-      break;
-    }
+  }
+  if (!complete) {
+    throw new Error("Qualification artifact listing exceeded pagination limit");
   }
   assert.ok(newest, "No retained qualification artifact with the requested name");
   return newest.id;
@@ -458,9 +461,32 @@ async function downloadZip(request, artifactId, zip) {
     response.ok && response.body !== null,
     `Artifact storage returned HTTP ${response.status}`,
   );
-  await pipeline(Readable.fromWeb(response.body), createWriteStream(zip)).catch(() => {
-    throw new Error("Could not save the qualification artifact from storage");
+  const sizeError = new Error("Qualification artifact zip exceeds the 8 MiB download limit");
+  if (Number(response.headers.get("content-length")) > maxZipBytes) {
+    await response.body.cancel().catch(() => {
+      // Preserve the size diagnostic if the body already failed.
+    });
+    throw sizeError;
+  }
+  let bytes = 0;
+  const limit = new Transform({
+    transform(/** @type {Buffer} */ chunk, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > maxZipBytes) {
+        done(sizeError);
+      } else {
+        done(null, chunk);
+      }
+    },
   });
+  try {
+    await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(zip));
+  } catch (error) {
+    if (error === sizeError) {
+      throw sizeError;
+    }
+    throw new Error("Could not save the qualification artifact from storage", { cause: error });
+  }
 }
 
 /** @param {GitHubRequest} request @param {Api} api @param {number} id @param {string} name @returns {Promise<unknown>} */
