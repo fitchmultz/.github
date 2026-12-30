@@ -74,7 +74,6 @@ function harness(
     "tee",
     "test",
   ]);
-  const gnuMv = spawnSync(join(sysbin, "mv"), ["--version"], { stdio: "ignore" }).status === 0;
 
   /** @param {string} name @param {string} body */
   const writeTool = (name, body) => {
@@ -92,6 +91,15 @@ done
 printf 'sudo %s\\n' "\${mapped[*]}" >> "${log}"
 exec "\${mapped[@]}"`,
   );
+  if (process.platform === "darwin") {
+    writeTool(
+      "mv",
+      `if [ "\${1:-}" = "-fT" ] && [ "\${2:-}" = "--" ] && [ "$#" -eq 4 ]; then
+  exec "${process.execPath}" -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' -- "$3" "$4"
+fi
+exec "${join(sysbin, "mv")}" "$@"`,
+    );
+  }
 
   if (includeSystemctl) {
     writeTool(
@@ -155,9 +163,7 @@ fi`,
       `sudo tee -- ${stagedPath}`,
       `sudo chmod -- 0644 ${stagedPath}`,
       `sudo test -d ${dropin}`,
-      ...(gnuMv
-        ? [`sudo mv -fT -- ${stagedPath} ${dropin}`]
-        : [`sudo test -L ${dropin}`, `sudo mv -f -- ${stagedPath} ${dropin}`]),
+      `sudo mv -fT -- ${stagedPath} ${dropin}`,
       "sudo systemctl restart systemd-resolved",
       "systemctl restart systemd-resolved",
       "sudo resolvectl flush-caches",

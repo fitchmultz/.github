@@ -54,14 +54,7 @@ atomic_replace() {
     printf 'Refusing to replace directory: %s\n' "$dest" >&2
     exit 1
   fi
-  if mv --version >/dev/null 2>&1; then
-    sudo mv -fT -- "$tmp" "$dest"
-  else
-    if sudo test -L "$dest"; then
-      sudo rm -f -- "$dest"
-    fi
-    sudo mv -f -- "$tmp" "$dest"
-  fi
+  sudo mv -fT -- "$tmp" "$dest"
 }
 
 conf_dir="/etc/systemd/resolved.conf.d"

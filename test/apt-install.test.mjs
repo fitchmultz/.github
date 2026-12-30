@@ -105,6 +105,15 @@ esac`,
   writeTool("systemctl", `printf 'systemctl %s\\n' "$*" >> "${log}"`);
   writeTool("systemd-run", `printf 'systemd-run %s\\n' "$*" >> "${log}"`);
   writeTool("dpkg", '[[ "$*" == "--print-architecture" ]]\nprintf "amd64\\n"');
+  if (process.platform === "darwin") {
+    writeTool(
+      "mv",
+      `if [ "\${1:-}" = "-fT" ] && [ "\${2:-}" = "--" ] && [ "$#" -eq 4 ]; then
+  exec "${process.execPath}" -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' -- "$3" "$4"
+fi
+exec /bin/mv "$@"`,
+    );
+  }
   writeTool(
     "apt-get",
     `printf 'apt-get %s\\n' "$*" >> "${log}"
