@@ -11,12 +11,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { createServer as createHttpsServer } from "node:https";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { getCACertificates, setDefaultCACertificates, TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { deflateSync, gzipSync } from "node:zlib";
 import { releaseCoverage } from "../scripts/release-coverage.mjs";
+import { releaseFetch } from "../scripts/release-fetch.mjs";
 import { git, write } from "./fixtures/npm-version-harness.mjs";
 
 const covered = { covered: true, reason: "PR run 2 qualified the same tree, hosts and tooling" };
@@ -25,6 +29,8 @@ const notVersion = "Not a verified version-only commit for this release source";
 const noPr = "No merged main PR for the bump parent";
 const noRun = "No matching successful PR run";
 const truncated = "Workflow run search truncated before a matching qualification receipt was found";
+const truncatedPulls =
+  "Merged PR search truncated before a matching qualification receipt was found";
 const missingArtifact = "Could not retrieve a qualification receipt from a matching PR run";
 const mismatch = "Qualification receipt mismatch: ";
 
@@ -154,8 +160,15 @@ function fixture(t, { change, previous = "1.0.0", current = "1.0.1", largeLock =
 await test("a verified bump reuses the actual parent's tree and fleet lanes", async (t) => {
   const { plan, parent, receipt, api } = fixture(t);
   assert.notEqual(receipt.testedSha, parent);
-  assert.equal(receipt.prBase, plan.releaseSource);
-  assert.deepEqual(await releaseCoverage(plan, api, () => receipt), covered);
+  assert.notEqual(parent, plan.releaseSource);
+  assert.deepEqual(
+    await releaseCoverage(plan, api, () => ({
+      ...receipt,
+      prBase: parent,
+      lanes: [...receipt.lanes, { os: "macos-latest", host: "official", node: "26" }],
+    })),
+    covered,
+  );
   assert.deepEqual(
     await releaseCoverage(
       plan,
@@ -182,6 +195,7 @@ await test("receipt mismatches name the invalid or different fields", async (t) 
     ["automationRef", { automationRef: otherSha }],
     ["extra", { extra: { editorRef: otherSha } }],
     ["lanes", { lanes: receipt.lanes.slice(1) }],
+    ["lanes", { lanes: receipt.lanes.map((lane) => ({ ...lane, label: "extra property" })) }],
     ["lanes", { lanes: { first: receipt.lanes[0] } }],
     ["lanes", { lanes: [...receipt.lanes, { node: 26 }] }],
     ["lanes, prBase", { lanes: [], prBase: "" }],
@@ -278,11 +292,14 @@ await test("only a merged main PR for this repository and merge commit can suppl
 });
 
 await test("associated PRs paginate and every distinct merged head is searched", async (t) => {
-  const { plan, receipt, api, pullPath, pull, runPath } = fixture(t);
+  const { plan, receipt, api, pullPath, pull, runPath, workflow } = fixture(t);
   const firstHead = "e".repeat(40);
   const firstPull = { ...pull, head: { sha: firstHead } };
   /** @type {string[]} */
   const paths = [];
+  const receiptFor = t.mock.fn((/** @type {number} */ id) =>
+    id === 1 ? { ...receipt, prHead: firstHead, testedTree: "f".repeat(40) } : receipt,
+  );
   assert.deepEqual(
     await releaseCoverage(
       plan,
@@ -295,11 +312,11 @@ await test("associated PRs paginate and every distinct merged head is searched",
           return [firstPull, pull];
         }
         if (path === runPath(firstHead)) {
-          return { workflow_runs: [] };
+          return { workflow_runs: [{ ...workflow, id: 1, head_sha: firstHead }] };
         }
         return api(path);
       },
-      () => receipt,
+      receiptFor,
     ),
     covered,
   );
@@ -310,6 +327,70 @@ await test("associated PRs paginate and every distinct merged head is searched",
     runPath(firstHead),
     runPath(),
   ]);
+  assert.deepEqual(
+    receiptFor.mock.calls.map(({ arguments: args }) => args[0]),
+    [1, 2],
+  );
+});
+
+await test("ten full associated PR pages do not prove that merged head evidence is absent", async (t) => {
+  const { plan, receipt, api, pullPath, pull, runPath } = fixture(t);
+  for (const { firstPage, findRun, expected } of [
+    { firstPage: fullPage, findRun: false, expected: uncovered(truncatedPulls) },
+    {
+      firstPage: [pull, ...fullPage.slice(1)],
+      findRun: false,
+      expected: uncovered(truncatedPulls),
+    },
+    { firstPage: [pull, ...fullPage.slice(1)], findRun: true, expected: covered },
+  ]) {
+    const queries = t.mock.fn((/** @type {string} */ path) => {
+      if (path === pullPath) {
+        return firstPage;
+      }
+      if (path.startsWith(`${pullPath}&page=`)) {
+        return fullPage;
+      }
+      return path === runPath() && !findRun ? { workflow_runs: [] } : api(path);
+    });
+    assert.deepEqual(await releaseCoverage(plan, queries, () => receipt), expected);
+    assert.deepEqual(
+      queries.mock.calls
+        .map(({ arguments: [path] }) => path)
+        .filter((path) => path.startsWith(pullPath)),
+      [pullPath, ...Array.from({ length: 9 }, (_, i) => `${pullPath}&page=${i + 2}`)],
+    );
+  }
+});
+
+await test("truncated evidence takes precedence over mismatched receipts and artifact failures", async (t) => {
+  const { plan, receipt, api, runPath, workflow } = fixture(t);
+  for (const { total_count, reason } of [
+    { total_count: 3, reason: truncated },
+    { total_count: 2, reason: `${mismatch}testedTree` },
+  ]) {
+    const receiptFor = t.mock.fn((/** @type {number} */ id) => {
+      if (id === 1) {
+        throw new Error("Artifact expired");
+      }
+      return { ...receipt, testedTree: "f".repeat(40) };
+    });
+    assert.deepEqual(
+      await releaseCoverage(
+        plan,
+        (path) =>
+          path === runPath()
+            ? { total_count, workflow_runs: [{ ...workflow, id: 1 }, workflow] }
+            : api(path),
+        receiptFor,
+      ),
+      uncovered(reason),
+    );
+    assert.deepEqual(
+      receiptFor.mock.calls.map(({ arguments: args }) => args[0]),
+      [1, 2],
+    );
+  }
 });
 
 await test("run pages are searched to a match and incomplete inspection is reported", async (t) => {
@@ -409,6 +490,7 @@ await test("invalid inputs are rejected before querying evidence", async (t) => 
     { repository: "other" },
     { repository: "org/name/else" },
     { repository: "org/a?b" },
+    { repository: "fitchmultz/not-in-fleet" },
     { sourceRef: "a".repeat(39) },
     { releaseSource: "g".repeat(40) },
     { forkRef: "A".repeat(40) },
@@ -503,9 +585,77 @@ await test("a verified bump with a lockfile larger than one MiB reuses qualifica
   assert.deepEqual(await releaseCoverage(plan, api, () => receipt), covered);
 });
 
-/** @param {import("node:test").TestContext} t @param {import("node:http").RequestListener} handler */
-async function serve(t, handler) {
-  const server = createServer(handler);
+await test("unchanged versions, mismatched lock versions and a different source marker cannot reuse qualification", async (t) => {
+  const unchanged = fixture(t, { current: "1.0.0" });
+  const incorrectLock = (/** @type {string} */ version, /** @type {string} */ rootVersion) =>
+    fixture(t, {
+      change: (source) =>
+        write(join(source, "package-lock.json"), {
+          version,
+          packages: { "": { version: rootVersion } },
+        }),
+    });
+  const noApi = t.mock.fn(unused);
+  for (const { plan } of [
+    unchanged,
+    incorrectLock("1.0.0", "1.0.1"),
+    incorrectLock("1.0.1", "1.0.0"),
+  ]) {
+    assert.deepEqual(await releaseCoverage(plan, noApi, unused), uncovered(notVersion));
+  }
+  assert.equal(noApi.mock.callCount(), 0);
+  const { plan, parent, api, receipt } = fixture(t);
+  assert.deepEqual(await releaseCoverage(plan, api, () => receipt), covered);
+  const inspect = t.mock.fn(api);
+  assert.deepEqual(
+    await releaseCoverage({ ...plan, releaseSource: parent }, inspect, unused),
+    uncovered(notVersion),
+  );
+  assert.deepEqual(
+    inspect.mock.calls.map(({ arguments: args }) => args[0]),
+    [`commits/${plan.sourceRef}`],
+  );
+});
+
+await test("inspection diagnostics sanitize the message and cause name and code without logging cause contents", async (t) => {
+  const { plan, api, pullPath } = fixture(t);
+  const token = "private-coverage-token";
+  const previous = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = token;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.GH_TOKEN;
+    } else {
+      process.env.GH_TOKEN = previous;
+    }
+  });
+  const log = t.mock.method(console, "error", () => {});
+  const cause = Object.assign(new Error("private receipt contents"), {
+    name: "\u001B[31mTransportError\u001B[0m",
+    code: `EPIPE\r\n${token}`,
+  });
+  const reason = "Could not inspect PR qualification evidence";
+  assert.deepEqual(
+    await releaseCoverage(
+      plan,
+      (path) => {
+        if (path === pullPath) {
+          throw new Error(`\u001B[31mFailed\u001B[0m\r\n::warning::${token}`, { cause });
+        }
+        return api(path);
+      },
+      unused,
+    ),
+    uncovered(reason),
+  );
+  assert.deepEqual(
+    log.mock.calls.map(({ arguments: args }) => args),
+    [[`${reason}: Failed ::warning::[redacted] (cause: TransportError, EPIPE [redacted])`]],
+  );
+});
+
+/** @param {import("node:test").TestContext} t @param {import("node:http").Server|import("node:https").Server} server @param {string} host */
+async function listen(t, server, host) {
   t.after(
     () =>
       new Promise((resolve, reject) => {
@@ -516,26 +666,38 @@ async function serve(t, handler) {
             resolve(undefined);
           }
         });
+        server.closeAllConnections();
       }),
   );
-  server.listen(0, "127.0.0.1");
+  server.listen(0, host);
   await once(server, "listening");
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
-  return `http://127.0.0.1:${address.port}`;
+  return address.port;
 }
 
-/** @param {string} root @param {string} json @param {{symlink?:boolean,storedBytes?:number}} [options] */
-function archive(root, json, { symlink = false, storedBytes = 0 } = {}) {
+/** @param {import("node:test").TestContext} t @param {import("node:http").RequestListener} handler */
+async function serve(t, handler) {
+  return `http://127.0.0.1:${await listen(t, createServer(handler), "127.0.0.1")}`;
+}
+
+/** @param {string} root @param {string} json @param {{symlink?:boolean,storedBytes?:number,entries?:"duplicate"|"missing"}} [options] */
+function archive(root, json, { symlink = false, storedBytes = 0, entries } = {}) {
   const dir = mkdtempSync(join(root, "artifact-"));
   const filename = "qualification-receipt.json";
+  const otherName = `x${filename.slice(1)}`;
+  const entry = entries === "missing" ? otherName : filename;
   if (symlink) {
-    symlinkSync(json, join(dir, filename));
+    symlinkSync(json, join(dir, entry));
   } else {
-    writeFileSync(join(dir, filename), json);
+    writeFileSync(join(dir, entry), json);
   }
   const zip = join(dir, "receipt.zip");
-  const args = ["-qy", zip, filename];
+  const args = ["-qy", zip, entry];
+  if (entries === "duplicate") {
+    writeFileSync(join(dir, otherName), json);
+    args.push(otherName);
+  }
   if (storedBytes > 0) {
     writeFileSync(join(dir, "payload.bin"), Buffer.alloc(storedBytes));
     args.push("-0", "payload.bin");
@@ -545,8 +707,146 @@ function archive(root, json, { symlink = false, storedBytes = 0 } = {}) {
     timeout: 10_000,
     maxBuffer: 64 * 1024 * 1024,
   });
-  return readFileSync(zip);
+  const bytes = readFileSync(zip);
+  if (entries === "duplicate") {
+    // zip replaces same-name entries. Rename the second file in its local and central directory
+    // headers without changing its length or touching the file data.
+    const local = bytes.indexOf(otherName);
+    const central = bytes.indexOf(otherName, local + otherName.length);
+    assert.ok(local >= 0 && central > local);
+    bytes.write(filename, local, "ascii");
+    bytes.write(filename, central, "ascii");
+  }
+  return bytes;
 }
+
+await test("pinned redirects accept zero-byte compressed bodies and use undotted TLS SNI", async (t) => {
+  const address = Object.values(networkInterfaces())
+    .flat()
+    .find(
+      (entry) =>
+        entry?.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254."),
+    )?.address;
+  if (address === undefined) {
+    t.skip("Requires a non-loopback IPv4 interface for the pinned redirect fixture");
+    return;
+  }
+  const hostname = "coverage-redirect.invalid";
+  const dir = mkdtempSync(join(tmpdir(), "pi-coverage-tls-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyPath = join(dir, "key.pem");
+  const certPath = join(dir, "cert.pem");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${hostname}`,
+      "-addext",
+      `subjectAltName=DNS:${hostname}`,
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { timeout: 10_000, stdio: "pipe" },
+  );
+  const cert = readFileSync(certPath, "utf8");
+  const roots = getCACertificates();
+  setDefaultCACertificates([...roots, cert]);
+  t.after(() => setDefaultCACertificates(roots));
+  const target = createHttpsServer({ key: readFileSync(keyPath), cert }, (incoming, response) => {
+    if (incoming.url === "/stacked") {
+      assert.ok(incoming.socket instanceof TLSSocket);
+      response.writeHead(200, { "Content-Encoding": "gzip, deflate" });
+      response.end(deflateSync(gzipSync(String(incoming.socket.servername))));
+    } else {
+      response
+        .writeHead(200, {
+          "Content-Encoding": incoming.url?.slice(1) ?? "",
+          "Content-Length": "0",
+        })
+        .end();
+    }
+  });
+  const targetPort = await listen(t, target, address);
+  const origin = createServer((incoming, response) => {
+    const path = incoming.url ?? "/";
+    const host = path === "/stacked" ? `${hostname}.` : hostname;
+    response.writeHead(302, { Location: `https://${host}:${targetPort}${path}` }).end();
+  });
+  const originPort = await listen(t, origin, address);
+  const fetchPath = (/** @type {string} */ path, dnsName = hostname) =>
+    releaseFetch("GitHub", `http://${address}:${originPort}/${path}`, {
+      signal: AbortSignal.timeout(3_000),
+      lookup: async (name) => {
+        assert.equal(name, dnsName);
+        return [{ address }];
+      },
+    });
+  await t.test("compressed zero-byte bodies do not reach the decoder", async () => {
+    for (const encoding of ["gzip", "deflate", "br"]) {
+      const response = await fetchPath(encoding);
+      assert.equal(await response.text(), "", encoding);
+      assert.equal(response.headers.has("content-encoding"), false);
+      assert.equal(response.headers.has("content-length"), false);
+    }
+  });
+  await t.test(
+    "DNS keeps the trailing dot, SNI strips it, and stacked encodings still decode",
+    async () => {
+      const response = await fetchPath("stacked", `${hostname}.`);
+      assert.equal(await response.text(), hostname);
+    },
+  );
+});
+
+await test("a non-retried HTTP error honors caller abort during body discard", async (t) => {
+  const controller = new AbortController();
+  const reason = new Error("Canceled during HTTP error body discard");
+  const discard = t.mock.fn(() => controller.abort(reason));
+  const fetch = t.mock.fn(
+    async () => new Response(new ReadableStream({ cancel: discard }), { status: 404 }),
+  );
+  const url = "https://example.invalid/commit?signature=private-token";
+  await assert.rejects(releaseFetch("GitHub", url, { fetch, signal: controller.signal }), {
+    message: "GitHub GET https://example.invalid/commit: transport failed",
+    cause: reason,
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(discard.mock.callCount(), 1);
+});
+
+await test("releaseFetch passes through an already aborted signal without starting an attempt timer", async (t) => {
+  const reason = new Error("Canceled before fetch");
+  const signal = AbortSignal.abort(reason);
+  const fetch = t.mock.fn(
+    async (/** @type {string|URL|Request} */ _url, /** @type {RequestInit|undefined} */ init) => {
+      assert.equal(init?.signal, signal);
+      init.signal.throwIfAborted();
+      assert.fail("Fetch received a live signal");
+    },
+  );
+  const timeout = t.mock.method(AbortSignal, "timeout", () =>
+    assert.fail("Started an attempt timer"),
+  );
+  await assert.rejects(
+    releaseFetch("GitHub", "https://example.invalid/commit", {
+      fetch,
+      signal,
+      attemptTimeoutMs: 100,
+    }),
+    { cause: reason },
+  );
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(timeout.mock.callCount(), 0);
+});
 
 await test("CLI retries GitHub and downloads the latest retained artifact without sending credentials to storage", async (t) => {
   const { root, plan, receipt, api, runPath, pullPath } = fixture(t);
@@ -576,23 +876,29 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
   const firstAttempt = { id: 90, name, created_at: "2026-12-01T10:00:00Z", expired: false };
   const tiedAttempt = { ...firstAttempt, id: 14, created_at: "2026-12-02T10:00:00Z" };
   const latestAttempt = { ...tiedAttempt, id: 23 };
+  const lowerTie = { ...latestAttempt, id: 10 };
   const download = `actions/artifacts/${latestAttempt.id}/zip`;
   const expired = { ...latestAttempt, id: 99, created_at: "2026-12-03T10:00:00Z", expired: true };
   const wrongName = { ...expired, name: "another-artifact", expired: false };
   const blobPath = "/archive?signature=private-redirect-token";
+  /** @type {(response:import("node:http").ServerResponse)=>void} */
+  let sendRedirect = (response) => {
+    response.writeHead(302, { Location: `${blob}${blobPath}` }).end();
+  };
+  /** @type {Record<string,unknown>} */
   const routes = {
     [commit]: api(commit),
     [pullPath]: api(pullPath),
     [runPath()]: api(runPath()),
-    [listing]: { total_count: 104, artifacts: [firstAttempt, ...fullPage.slice(1)] },
+    [listing]: { total_count: 105, artifacts: [firstAttempt, ...fullPage.slice(1)] },
     [`${listing}&page=2`]: {
-      total_count: 104,
-      artifacts: [wrongName, expired, tiedAttempt, latestAttempt],
+      total_count: 105,
+      artifacts: [wrongName, expired, tiedAttempt, latestAttempt, lowerTie],
     },
   };
   const retries = [429, 503];
-  /** @type {{total_count:number|undefined,artifacts:object[]}|undefined} */
-  let overflowingListing;
+  /** @type {object|undefined} */
+  let fullListingPage;
   /** @type {Array<{auth:string|undefined,version:string|string[]|undefined,path:string}>} */
   const githubRequests = [];
   const github = await serve(t, (request, response) => {
@@ -607,16 +913,14 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     if (retry !== undefined) {
       response.writeHead(retry, { "Retry-After": "0" }).end();
     } else if (path === download) {
-      response.writeHead(302, { Location: `${blob}${blobPath}` }).end();
+      sendRedirect(response);
     } else if (
-      overflowingListing !== undefined &&
+      fullListingPage !== undefined &&
       (path === listing || path.startsWith(`${listing}&page=`))
     ) {
-      const page =
-        path === `${listing}&page=11`
-          ? { ...overflowingListing, artifacts: [latestAttempt] }
-          : overflowingListing;
-      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(page));
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify(fullListingPage));
     } else if (Object.hasOwn(routes, path)) {
       response
         .writeHead(200, { "Content-Type": "application/json" })
@@ -645,10 +949,27 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
   };
   const run = () =>
     promisify(execFile)(process.execPath, [script], { cwd: root, env, timeout: 15_000 });
-  const success = await run();
-  assert.ok(success.stdout.endsWith(`${covered.reason}\n`));
-  assert.equal(success.stderr, "");
-  assert.equal(readFileSync(output, "utf8"), `covered=true\nreason=${covered.reason}\n`);
+  let expectedOutput = "";
+  /** @param {{covered:boolean,reason:string}} result @param {string} [diagnostic] */
+  async function assertCli(result, diagnostic) {
+    const evidence = await run();
+    // The shared command runner also traces Git commands on stdout.
+    assert.equal(evidence.stdout.replaceAll(/^\$ git [^\r\n]+\n/gm, ""), `${result.reason}\n`);
+    if (diagnostic === undefined) {
+      assert.equal(evidence.stderr, "");
+    } else {
+      assert.ok(evidence.stderr.includes(diagnostic), evidence.stderr);
+      assert.ok(
+        !evidence.stderr.includes(token) && !evidence.stderr.includes("private-redirect-token"),
+      );
+    }
+    expectedOutput += `covered=${result.covered}\nreason=${result.reason}\n`;
+    assert.equal(readFileSync(output, "utf8"), expectedOutput);
+    assert.deepEqual(readdirSync(downloadDir), []);
+  }
+  /** @param {string} diagnostic */
+  const assertArtifactFailure = (diagnostic) => assertCli(uncovered(missingArtifact), diagnostic);
+  await assertCli(covered);
   assert.deepEqual(
     githubRequests.map(({ path }) => path),
     [commit, commit, commit, pullPath, runPath(), listing, `${listing}&page=2`, download],
@@ -658,7 +979,6 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     assert.equal(version, "2022-11-28");
   }
   assert.deepEqual(blobRequests, [{ auth: undefined, version: undefined, url: blobPath }]);
-  assert.deepEqual(readdirSync(downloadDir), []);
 
   const invalidArchives = [
     {
@@ -666,27 +986,23 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
       diagnostic: "must be a single regular file",
     },
     {
+      bytes: archive(root, JSON.stringify(receipt), { entries: "duplicate" }),
+      diagnostic: "must be a single regular file",
+    },
+    {
+      bytes: archive(root, JSON.stringify(receipt), { entries: "missing" }),
+      diagnostic:
+        "Could not read qualification receipt from the zip archive (status: 11, signal: null)",
+    },
+    {
       bytes: archive(root, `\r\ncovered=true\r\n::warning::${token}`),
       diagnostic: "is not valid JSON",
     },
     {
       bytes: archive(root, `${JSON.stringify(receipt)}${" ".repeat(8 * 1024 * 1024)}`),
-      diagnostic: "Could not read qualification receipt from the zip archive",
+      diagnostic: "spawnSync unzip ENOBUFS",
     },
   ];
-  let expectedOutput = `covered=true\nreason=${covered.reason}\n`;
-  /** @param {string} diagnostic */
-  async function assertArtifactFailure(diagnostic) {
-    const failure = await run();
-    assert.ok(failure.stdout.endsWith(`${missingArtifact}\n`), failure.stdout);
-    assert.ok(failure.stderr.includes(diagnostic), failure.stderr);
-    assert.ok(
-      !failure.stderr.includes(token) && !failure.stderr.includes("private-redirect-token"),
-    );
-    expectedOutput += `covered=false\nreason=${missingArtifact}\n`;
-    assert.equal(readFileSync(output, "utf8"), expectedOutput);
-    assert.deepEqual(readdirSync(downloadDir), []);
-  }
   for (const { bytes, diagnostic } of invalidArchives) {
     sendZip = (response) => {
       response.end(bytes);
@@ -695,14 +1011,22 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
   }
 
   await t.test(
-    "artifact listing stops at ten full pages without using incomplete evidence",
+    "artifact listing distinguishes the exact 1000-entry boundary from incomplete evidence",
     async () => {
-      for (const total_count of [undefined, 1001]) {
-        overflowingListing = { total_count, artifacts: [firstAttempt, ...fullPage.slice(1)] };
+      sendZip = (response) => {
+        response.end(validZip);
+      };
+      for (const total_count of [undefined, 1001, 1000]) {
+        fullListingPage = { total_count, artifacts: [latestAttempt, ...fullPage.slice(1)] };
         const requestOffset = githubRequests.length;
         /** @type {number} */
         const blobOffset = blobRequests.length;
-        await assertArtifactFailure("Qualification artifact listing exceeded pagination limit");
+        const complete = total_count === 1000;
+        if (complete) {
+          await assertCli(covered);
+        } else {
+          await assertArtifactFailure("Qualification artifact listing exceeded pagination limit");
+        }
         assert.deepEqual(
           githubRequests.slice(requestOffset).map(({ path }) => path),
           [
@@ -711,11 +1035,80 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
             runPath(),
             listing,
             ...Array.from({ length: 9 }, (_, i) => `${listing}&page=${i + 2}`),
+            ...(complete ? [download] : []),
           ],
         );
-        assert.equal(blobRequests.length, blobOffset);
+        assert.equal(blobRequests.length, blobOffset + Number(complete));
       }
-      overflowingListing = undefined;
+      fullListingPage = undefined;
+    },
+  );
+
+  await t.test(
+    "incomplete listings, unavailable artifacts and malformed metadata never reach storage",
+    async () => {
+      const second = `${listing}&page=2`;
+      const firstPage = routes[listing];
+      const secondPage = routes[second];
+      const blobOffset = blobRequests.length;
+      routes[second] = { artifacts: [wrongName, expired, tiedAttempt, latestAttempt] };
+      await assertArtifactFailure("Qualification artifact listing is incomplete");
+      for (const { artifacts, diagnostic } of [
+        { artifacts: [expired, wrongName], diagnostic: "No retained qualification artifact" },
+        {
+          artifacts: [{ ...latestAttempt, id: 0 }],
+          diagnostic: "Invalid qualification artifact metadata",
+        },
+        {
+          artifacts: [{ ...latestAttempt, created_at: "not-a-date" }],
+          diagnostic: "Invalid qualification artifact metadata",
+        },
+      ]) {
+        routes[listing] = { total_count: artifacts.length, artifacts };
+        await assertArtifactFailure(diagnostic);
+      }
+      assert.equal(blobRequests.length, blobOffset);
+      routes[listing] = firstPage;
+      routes[second] = secondPage;
+    },
+  );
+
+  await t.test("unexpected download responses do not disclose the signed storage URL", async () => {
+    const normalRedirect = sendRedirect;
+    const blobOffset = blobRequests.length;
+    sendRedirect = (response) => {
+      response.writeHead(200, { Location: `${blob}${blobPath}` }).end("not an archive");
+    };
+    await assertArtifactFailure("Expected an artifact download redirect; GitHub returned HTTP 200");
+    sendRedirect = (response) => {
+      response.writeHead(302).end();
+    };
+    await assertArtifactFailure("Expected an artifact download redirect; GitHub returned HTTP 302");
+    sendRedirect = (response) => {
+      response.writeHead(302, { Location: `file:///archive${blobPath}` }).end();
+    };
+    await assertArtifactFailure("Could not reach qualification artifact storage");
+    assert.equal(blobRequests.length, blobOffset);
+
+    sendRedirect = normalRedirect;
+    sendZip = (response) => {
+      response.writeHead(500).end("private-redirect-token");
+    };
+    await assertArtifactFailure("Artifact storage returned HTTP 500");
+    assert.equal(blobRequests.length, blobOffset + 1);
+  });
+
+  await t.test(
+    "CLI inspection identifies a GitHub 404 by relative GET path and writes coverage outputs",
+    async () => {
+      const route = runPath();
+      const saved = routes[route];
+      delete routes[route];
+      await assertCli(
+        uncovered("Could not inspect PR qualification evidence"),
+        `GitHub GET ${route}: HTTP 404`,
+      );
+      routes[route] = saved;
     },
   );
 

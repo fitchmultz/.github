@@ -1,19 +1,30 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, createWriteStream, mkdtempSync, rmSync } from "node:fs";
+import { createWriteStream, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import { fleetLanes, githubHeaders, isRecord, present, readRecord, records } from "./common.mjs";
-import { newer, versionParts } from "./npm-release-core.mjs";
+import {
+  appendGitHubOutput,
+  fleetLanes,
+  FULL_SHA_PATTERN,
+  GITHUB_API_VERSION,
+  githubHeaders,
+  isPositiveSafeInteger,
+  isRecord,
+  parseJsonResponse,
+  present,
+  readRecord,
+  records,
+} from "./common.mjs";
+import { isStableVersion, newer, versionParts } from "./npm-release-core.mjs";
 import { git } from "./npm-version-files.mjs";
 import { isVersionCommit } from "./npm-version.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
-const sha = /^[a-f0-9]{40}$/;
 const defaultWorkflow = ".github/workflows/pi-compatibility.yml";
 const defaultReceiptName = "qualification-receipt";
 const receiptFile = "qualification-receipt.json";
@@ -30,6 +41,7 @@ const timeout = 30_000;
 /** @typedef {{os:string,host:string,node:string}} Lane */
 /** @typedef {{workflowPath:string,lanes:Lane[],extra:Record<string,unknown>}} Inputs */
 /** @typedef {{testedTree:string,officialVersion:string,forkRef:string,automationRef:string,extra:Record<string,unknown>}} Evidence */
+/** @typedef {{heads:Set<string>,truncated:boolean}} MergedHeads */
 /** @typedef {{mismatched:Set<string>,artifactErrors:boolean,truncated:boolean}} Inspection */
 /** @typedef {(path:string, redirect?: "manual" | "follow")=>Promise<Response>} GitHubRequest */
 /** @typedef {{id:number,createdAt:number}} Artifact */
@@ -46,9 +58,15 @@ function defaulted(value, fallback) {
 
 /** @param {string} reason @param {unknown} error @returns {Coverage} */
 function failed(reason, error) {
-  const detail = error instanceof Error ? stripVTControlCharacters(error.message) : "Unknown error";
+  const cause = error instanceof Error ? error.cause : undefined;
+  const detail = error instanceof Error ? error.message : "Unknown error";
+  const context =
+    (cause instanceof Error || isRecord(cause)) && present(cause.name)
+      ? ` (cause: ${cause.name}${"code" in cause && present(cause.code) ? `, ${cause.code}` : ""})`
+      : "";
+  const message = stripVTControlCharacters(`${detail}${context}`);
   const token = process.env.GH_TOKEN;
-  const safe = present(token) ? detail.replaceAll(token, "[redacted]") : detail;
+  const safe = present(token) ? message.replaceAll(token, "[redacted]") : message;
   console.error(`${reason}: ${oneLine(safe)}`);
   return { covered: false, reason };
 }
@@ -93,7 +111,7 @@ function coverageInputs(plan) {
     "forkRef",
     "automationRef",
   ])) {
-    assert.match(plan[key], sha, `${key} must be a full lowercase commit SHA`);
+    assert.match(plan[key], FULL_SHA_PATTERN, `${key} must be a full lowercase commit SHA`);
   }
   versionParts(plan.officialVersion);
   const workflowPath = defaulted(plan.workflowPath, defaultWorkflow);
@@ -116,27 +134,12 @@ function coverageInputs(plan) {
 
 /** @param {unknown} value @returns {value is string} */
 function isSha(value) {
-  return typeof value === "string" && sha.test(value);
-}
-
-/** @param {unknown} value @returns {value is number} */
-function isId(value) {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  return typeof value === "string" && FULL_SHA_PATTERN.test(value);
 }
 
 /** @param {string} source @param {string} at @param {string} file @returns {Record<string,unknown>} */
 function manifest(source, at, file) {
   return readRecord(parseJson(git(source, ["show", `${at}:${file}`], { timeout }), file));
-}
-
-/** @param {unknown} value @returns {value is string} */
-function isStableVersion(value) {
-  try {
-    versionParts(value);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** @param {Plan} plan @param {string} parent @param {Api} api @returns {Promise<boolean>} */
@@ -189,12 +192,12 @@ export async function releaseCoverage(plan, api, receiptFor) {
   }
   try {
     const testedTree = git(source, ["rev-parse", `${parent}^{tree}`], { timeout });
-    const heads = await mergedHeads(api, repository, parent);
-    if (heads.size === 0) {
+    const merged = await mergedHeads(api, repository, parent);
+    if (merged.heads.size === 0 && !merged.truncated) {
       return { covered: false, reason: "No merged main PR for the bump parent" };
     }
     const evidence = { testedTree, officialVersion, forkRef, automationRef, extra: inputs.extra };
-    return await findReceipt(inputs, heads, evidence, api, receiptFor);
+    return await findReceipt(inputs, merged, evidence, api, receiptFor);
   } catch (error) {
     return failed("Could not inspect PR qualification evidence", error);
   }
@@ -223,7 +226,7 @@ function pageQuery(query, page) {
   return `${query}${query.includes("?") ? "&" : "?"}per_page=${pageSize}${page === 1 ? "" : `&page=${page}`}`;
 }
 
-/** @param {Api} api @param {string} repository @param {string} parent @returns {Promise<Set<string>>} */
+/** @param {Api} api @param {string} repository @param {string} parent @returns {Promise<MergedHeads>} */
 async function mergedHeads(api, repository, parent) {
   /** @type {Set<string>} */
   const heads = new Set();
@@ -236,10 +239,10 @@ async function mergedHeads(api, repository, parent) {
       }
     }
     if (pulls.length < pageSize) {
-      break;
+      return { heads, truncated: false };
     }
   }
-  return heads;
+  return { heads, truncated: true };
 }
 
 /** @param {unknown} receipt @param {Evidence & {prHead:string}} expected @param {Lane[]} lanes @returns {string[]} */
@@ -274,7 +277,7 @@ function isMatchingRun(run, workflowPath, prHead) {
     run.conclusion === "success" &&
     run.path === workflowPath &&
     run.head_sha === prHead &&
-    isId(run.id)
+    isPositiveSafeInteger(run.id)
   );
 }
 
@@ -283,7 +286,7 @@ function totalCount(value) {
   if (value === undefined) {
     return 0;
   }
-  assert.ok(value === 0 || isId(value), "Invalid GitHub total_count");
+  assert.ok(value === 0 || isPositiveSafeInteger(value), "Invalid GitHub total_count");
   return value;
 }
 
@@ -331,11 +334,11 @@ async function findHeadReceipt({ workflowPath, lanes }, expected, api, receiptFo
   return;
 }
 
-/** @param {Inputs} inputs @param {Set<string>} heads @param {Evidence} evidence @param {Api} api @param {Receipt} receiptFor @returns {Promise<Coverage>} */
-async function findReceipt(inputs, heads, evidence, api, receiptFor) {
+/** @param {Inputs} inputs @param {MergedHeads} merged @param {Evidence} evidence @param {Api} api @param {Receipt} receiptFor @returns {Promise<Coverage>} */
+async function findReceipt(inputs, merged, evidence, api, receiptFor) {
   /** @type {Inspection} */
-  const inspection = { mismatched: new Set(), artifactErrors: false, truncated: false };
-  for (const prHead of heads) {
+  const inspection = { mismatched: new Set(), artifactErrors: false, truncated: merged.truncated };
+  for (const prHead of merged.heads) {
     const id = await findHeadReceipt(inputs, { ...evidence, prHead }, api, receiptFor, inspection);
     if (id !== undefined) {
       return { covered: true, reason: `PR run ${id} qualified the same tree, hosts and tooling` };
@@ -344,7 +347,7 @@ async function findReceipt(inputs, heads, evidence, api, receiptFor) {
   if (inspection.truncated) {
     return {
       covered: false,
-      reason: "Workflow run search truncated before a matching qualification receipt was found",
+      reason: `${merged.truncated ? "Merged PR" : "Workflow run"} search truncated before a matching qualification receipt was found`,
     };
   }
   if (inspection.mismatched.size > 0) {
@@ -362,25 +365,31 @@ async function findReceipt(inputs, heads, evidence, api, receiptFor) {
   return { covered: false, reason: "No matching successful PR run" };
 }
 
-/** @param {string} repository @returns {GitHubRequest} */
-function githubRequest(repository) {
+/** @param {string} repository */
+function githubApi(repository) {
   const base = defaulted(process.env.GITHUB_API_URL, "https://api.github.com").replace(/\/+$/, "");
-  const headers = { ...githubHeaders(), "X-GitHub-Api-Version": "2022-11-28" };
-  return (path, redirect = "follow") =>
-    releaseFetch("GitHub", `${base}/repos/${repository}/${path}`, {
+  const headers = { ...githubHeaders(), "X-GitHub-Api-Version": GITHUB_API_VERSION };
+  const url = (/** @type {string} */ path) => `${base}/repos/${repository}/${path}`;
+  /** @type {GitHubRequest} */
+  const request = (path, redirect = "follow") =>
+    releaseFetch("GitHub", url(path), {
       headers,
       redirect,
       attemptTimeoutMs: timeout,
     });
-}
-
-/** @param {GitHubRequest} request @returns {Api} */
-function githubApi(request) {
-  return async (path) => {
+  /** @type {Api} */
+  const api = async (path) => {
     const response = await request(path);
-    assert.ok(response.ok, `GitHub returned HTTP ${response.status}`);
-    return parseJson(await response.text(), "GitHub response");
+    assert.ok(response.ok, `GitHub GET ${path}: HTTP ${response.status}`);
+    return parseJsonResponse(
+      "GitHub",
+      "GET",
+      new URL(url(path)),
+      response.status,
+      await response.text(),
+    );
   };
+  return { request, api };
 }
 
 /** @param {Api} api @param {number} runId @param {string} name @returns {Promise<number>} */
@@ -389,11 +398,12 @@ async function latestArtifact(api, runId, name) {
   /** @type {Artifact|undefined} */
   let newest;
   let inspected = 0;
+  let total = 0;
   let complete = false;
   for (let page = 1; page <= maxPages; page++) {
     const response = readRecord(await api(pageQuery(query, page)));
     const artifacts = records(response.artifacts);
-    const total = totalCount(response.total_count);
+    total = Math.max(total, totalCount(response.total_count));
     inspected += artifacts.length;
     for (const artifact of artifacts) {
       if (artifact.name !== name || artifact.expired === true) {
@@ -401,7 +411,7 @@ async function latestArtifact(api, runId, name) {
       }
       const createdAt = present(artifact.created_at) ? Date.parse(artifact.created_at) : NaN;
       assert.ok(
-        isId(artifact.id) && Number.isFinite(createdAt),
+        isPositiveSafeInteger(artifact.id) && Number.isFinite(createdAt),
         "Invalid qualification artifact metadata",
       );
       if (
@@ -431,11 +441,11 @@ function unzip(args) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout,
-    maxBuffer: 8 * 1024 * 1024,
+    maxBuffer: maxZipBytes,
   });
   assert.ok(
     result.status === 0 && result.error === undefined,
-    "Could not read qualification receipt from the zip archive",
+    `Could not read qualification receipt from the zip archive (status: ${String(result.status)}, signal: ${String(result.signal)}${result.error === undefined ? "" : `, ${result.error.message}`})`,
   );
   return result.stdout;
 }
@@ -443,10 +453,12 @@ function unzip(args) {
 /** @param {GitHubRequest} request @param {number} artifactId @param {string} zip @returns {Promise<void>} */
 async function downloadZip(request, artifactId, zip) {
   const redirect = await request(`actions/artifacts/${artifactId}/zip`, "manual");
+  const { status } = redirect;
   const location = redirect.headers.get("location");
+  await redirect.body?.cancel().catch(() => undefined);
   assert.ok(
-    redirect.status === 302 && present(location),
-    `Expected an artifact download redirect; GitHub returned HTTP ${redirect.status}`,
+    status === 302 && present(location),
+    `Expected an artifact download redirect; GitHub returned HTTP ${status}`,
   );
   // The signed storage URL is its own credential. Do not send GitHub headers or log the URL.
   const response = await releaseFetch("Artifact storage", location, {
@@ -489,28 +501,23 @@ async function downloadZip(request, artifactId, zip) {
 /** @param {GitHubRequest} request @param {Api} api @param {number} id @param {string} name @returns {Promise<unknown>} */
 async function downloadReceipt(request, api, id, name) {
   const artifactId = await latestArtifact(api, id, name);
-  const dir = mkdtempSync(join(tmpdir(), "pi-coverage-"));
-  try {
-    const zip = join(dir, "receipt.zip");
-    await downloadZip(request, artifactId, zip);
-    const listing = unzip(["-Z", "-l", zip, receiptFile]).trim();
-    assert.match(
-      listing,
-      /^-[^\r\n]* qualification-receipt\.json$/,
-      "The qualification receipt must be a single regular file",
-    );
-    return parseJson(unzip(["-p", zip, receiptFile]), "Qualification receipt");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  using dir = mkdtempDisposableSync(join(tmpdir(), "pi-coverage-"));
+  const zip = join(dir.path, "receipt.zip");
+  await downloadZip(request, artifactId, zip);
+  const listing = unzip(["-Z", "-l", zip, receiptFile]).trim();
+  assert.match(
+    listing,
+    /^-[^\r\n]* qualification-receipt\.json$/,
+    "The qualification receipt must be a single regular file",
+  );
+  return parseJson(unzip(["-p", zip, receiptFile]), "Qualification receipt");
 }
 
 if (import.meta.main) {
   const env = process.env;
   const repository = env.GITHUB_REPOSITORY ?? "";
   const receiptName = defaulted(env.RECEIPT_NAME, defaultReceiptName);
-  const request = githubRequest(repository);
-  const api = githubApi(request);
+  const { request, api } = githubApi(repository);
   const result = await releaseCoverage(
     {
       source: "extension",
@@ -530,7 +537,5 @@ if (import.meta.main) {
   );
   const reason = oneLine(result.reason);
   console.log(reason);
-  if (present(env.GITHUB_OUTPUT)) {
-    appendFileSync(env.GITHUB_OUTPUT, `covered=${result.covered}\nreason=${reason}\n`);
-  }
+  appendGitHubOutput({ covered: result.covered, reason }, env);
 }

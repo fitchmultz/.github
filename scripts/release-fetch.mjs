@@ -68,13 +68,16 @@ function requestUrl(service, input, base) {
 const addressHostname = (url) => url.hostname.replace(/^\[|\]$/g, "");
 
 /** @param {string} hostname */
+const stripTrailingDot = (hostname) => hostname.replace(/\.$/, "");
+
+/** @param {string} hostname */
 function isLocalAddress(hostname) {
   const family = isIP(hostname);
   if (family !== 0) {
     // BlockList also matches IPv4 rules against IPv4-mapped IPv6 addresses.
     return localAddresses.check(hostname, family === 4 ? "ipv4" : "ipv6");
   }
-  const name = hostname.replace(/\.$/, "");
+  const name = stripTrailingDot(hostname);
   return name === "localhost" || name.endsWith(".localhost");
 }
 
@@ -148,6 +151,12 @@ const redirectDecoders = new Map([
   ["x-gzip", createGunzip],
 ]);
 
+/** @param {Headers} headers */
+function deleteEncodingHeaders(headers) {
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+}
+
 /** @param {import("node:http").IncomingMessage} incoming @param {Headers} headers */
 function redirectBody(incoming, headers) {
   const codings = headers
@@ -158,6 +167,11 @@ function redirectBody(incoming, headers) {
   if (!codings || !codings.every((coding) => redirectDecoders.has(coding))) {
     return Readable.toWeb(incoming, { type: "bytes" });
   }
+  const empty = headers.get("content-length") === "0";
+  deleteEncodingHeaders(headers);
+  if (empty) {
+    return Readable.toWeb(incoming, { type: "bytes" });
+  }
   const decoders = codings.reverse().map((coding) => {
     const decode = redirectDecoders.get(coding);
     assert.ok(decode);
@@ -165,8 +179,6 @@ function redirectBody(incoming, headers) {
   });
   const body = decoders.at(-1);
   assert.ok(body);
-  headers.delete("content-encoding");
-  headers.delete("content-length");
   pipeline([incoming, ...decoders], () => {
     // The output stream carries decompression and transport failures to the consumer.
   });
@@ -216,7 +228,7 @@ function fetchPinnedRedirect(request, url, options) {
     agent: false,
     lookup: connectionLookup(request, signal),
     // A request header must not override the URL's TLS identity.
-    servername: isIP(hostname) === 0 ? hostname : "",
+    servername: isIP(hostname) === 0 ? stripTrailingDot(hostname) : "",
   };
   return new Promise((resolve, reject) => {
     const outgoing = send(url, requestOptions, (incoming) => {
@@ -305,6 +317,9 @@ function claimBudget(request, delay) {
 
 /** @param {ReleaseRequest} request @returns {AbortSignal | undefined} */
 function attemptSignal(request) {
+  if (request.signal?.aborted === true) {
+    return request.signal;
+  }
   if (request.attemptTimeoutMs === undefined) {
     return;
   }
@@ -384,8 +399,7 @@ async function bufferResponse(response, method) {
   const body = await response.arrayBuffer();
   const headers = new Headers(response.headers);
   if (method.toUpperCase() !== "HEAD" && headers.has("content-encoding")) {
-    headers.delete("content-encoding");
-    headers.delete("content-length");
+    deleteEncodingHeaders(headers);
   }
   return new Response(body.byteLength === 0 ? null : body, {
     status: response.status,
@@ -561,8 +575,7 @@ async function preserveErrorResponse(response) {
     await reader.cancel().catch(() => undefined);
   }
   const headers = new Headers(response.headers);
-  headers.delete("content-encoding");
-  headers.delete("content-length");
+  deleteEncodingHeaders(headers);
   return new Response(bytes.subarray(0, length), {
     status: response.status,
     statusText: response.statusText,
@@ -604,7 +617,7 @@ export async function releaseFetch(service, input, options = {}) {
   } = options;
   const request = createRequest(service, input, fetchOptions, attemptTimeoutMs, fetchImpl, lookup);
   for (let attempt = 0; ; attempt++) {
-    const response = await fetchAttempt(request, fetchOptions, attempt);
+    let response = await fetchAttempt(request, fetchOptions, attempt);
     if (response === undefined) {
       continue;
     }
@@ -613,17 +626,11 @@ export async function releaseFetch(service, input, options = {}) {
     }
     const delay = responseDelay(request, response, attempt);
     if (delay === undefined && preserveErrorBody) {
-      const preserved = await preserveErrorResponse(response);
-      if (request.signal?.aborted === true) {
-        throw transportFailure(request, request.signal.reason);
-      }
-      return preserved;
+      response = await preserveErrorResponse(response);
+    } else {
+      await discardResponse(response);
     }
-    await discardResponse(response);
-    if (delay === undefined) {
-      return response;
-    }
-    if (await wait(delay, request.signal)) {
+    if (delay !== undefined && (await wait(delay, request.signal))) {
       continue;
     }
     if (request.signal?.aborted === true) {
