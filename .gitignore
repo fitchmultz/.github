@@ -3,3 +3,4 @@ node_modules/
 .pi-official-installer-cache/
 evidence/
 .pi/
+.pi-fork-cache-inputs/
