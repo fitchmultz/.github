@@ -221,7 +221,12 @@ function* downloadTargets(cmd, args) {
   }
 }
 
-/** @typedef {Map<string, Set<string>>} Values */
+/** @typedef {{ readonly type: "literal", readonly value: string }} Literal */
+/** @typedef {{ readonly type: "concat", readonly parts: readonly Expr[] }} Concatenation */
+/** @typedef {{ readonly type: "choice", readonly options: readonly [Expr, ...Expr[]] }} Choice */
+/** @typedef {{ readonly type: "fallback", readonly expr: Expr, readonly fallback: string }} Fallback */
+/** @typedef {Literal | Concatenation | Choice | Fallback} Expr */
+/** @typedef {Map<string, Expr>} Values */
 /** @param {Set<string>} words */
 const onlyValue = (words) => (words.size === 1 ? words.values().next().value : undefined);
 
@@ -251,65 +256,149 @@ function variableReference(part) {
   return;
 }
 
-/** @param {string} value @param {string | undefined} fallback */
-const withFallback = (value, fallback) => (value === "" ? (fallback ?? value) : value);
+/** @param {string} value @returns {Literal} */
+const literal = (value) => ({ type: "literal", value });
+const empty = literal("");
+
+/** @param {readonly (Expr | string)[]} parts @returns {Expr} */
+function concat(parts) {
+  /** @type {Expr[]} */
+  const joined = [];
+  let text = "";
+  for (const part of parts) {
+    if (typeof part === "string") {
+      text += part;
+    } else if (part.type !== "literal" || part.value !== "") {
+      if (text !== "") {
+        joined.push(literal(text));
+        text = "";
+      }
+      // Normalize source text here, but keep previously bound expressions shared.
+      // Flattening a reference would copy its parts each time it appears in an assignment.
+      joined.push(part);
+    }
+  }
+  if (text !== "") {
+    joined.push(literal(text));
+  }
+  const [first] = joined;
+  return joined.length < 2 ? (first ?? empty) : { type: "concat", parts: joined };
+}
+
+/** @param {readonly Expr[]} options @returns {Expr} */
+function choice(options) {
+  /** @type {Set<Expr | string>} */
+  const seen = new Set();
+  const [first, ...rest] = options.filter((expr) => {
+    const key = expr.type === "literal" ? expr.value : expr;
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+  if (first === undefined) {
+    return empty;
+  }
+  return rest.length === 0 ? first : { type: "choice", options: [first, ...rest] };
+}
+
+/** @param {Expr} expr @param {string} text @returns {Expr} */
+function fallback(expr, text) {
+  if (expr.type === "literal") {
+    return expr.value === "" ? literal(text) : expr;
+  }
+  return { type: "fallback", expr, fallback: text };
+}
 
 /** @param {Word} word @param {Values} values */
-function prepareWord(word, values) {
-  /** @type {Values} */
-  const choices = new Map();
-  const segments = word.parts
-    ?.flatMap(
-      /** @returns {readonly WordPart[]} */
-      (part) =>
-        part.type === "DoubleQuoted" || part.type === "LocaleString" ? part.parts : [part],
-    )
-    .map((part) => {
+function wordExpr(word, values) {
+  const parts = word.parts?.flatMap(
+    /** @returns {readonly WordPart[]} */
+    (part) => (part.type === "DoubleQuoted" || part.type === "LocaleString" ? part.parts : [part]),
+  );
+  if (parts === undefined) {
+    return literal(word.value);
+  }
+  return concat(
+    parts.map((part) => {
       const ref = variableReference(part);
       if (ref === undefined) {
         return "value" in part ? part.value : part.text;
       }
-      const options = values.get(ref.name);
-      if (options === undefined) {
+      const expr = values.get(ref.name);
+      if (expr === undefined) {
         return ref.fallback ?? part.text;
       }
-      if (options.size > 1) {
-        choices.set(ref.name, options);
-        return { name: ref.name, fallback: ref.fallback, text: part.text };
-      }
-      return withFallback(onlyValue(options) ?? "", ref.fallback);
-    });
-  const render = (name = "", value = "") =>
-    segments
-      ?.map((segment) => {
-        if (typeof segment === "string") {
-          return segment;
-        }
-        return segment.name === name ? withFallback(value, segment.fallback) : segment.text;
-      })
-      .join("") ?? word.value;
-  return { choices, render };
+      return ref.fallback === undefined ? expr : fallback(expr, ref.fallback);
+    }),
+  );
 }
 
-/** @param {ReturnType<typeof prepareWord>} word */
-function renderWord({ choices, render }) {
-  if (choices.size === 0) {
-    return new Set([render()]);
+/** @param {Expr} expr @param {Map<Choice, number>} overrides @param {Map<Expr, string>} memo @returns {string} */
+function render(expr, overrides, memo) {
+  const cached = memo.get(expr);
+  if (cached !== undefined) {
+    return cached;
   }
-  // Vary one variable at a time. Every occurrence shares the same choice, and the
-  // number of candidates is the sum of the domain sizes, not their product.
-  /** @type {Set<string>} */
-  const expanded = new Set();
-  for (const [name, options] of choices) {
-    for (const value of options) {
-      expanded.add(render(name, value));
+  let result;
+  switch (expr.type) {
+    case "literal":
+      result = expr.value;
+      break;
+    case "concat":
+      result = expr.parts.map((part) => render(part, overrides, memo)).join("");
+      break;
+    case "choice":
+      result = render(expr.options[overrides.get(expr) ?? 0] ?? expr.options[0], overrides, memo);
+      break;
+    case "fallback": {
+      const value = render(expr.expr, overrides, memo);
+      result = value === "" ? expr.fallback : value;
+      break;
     }
   }
+  memo.set(expr, result);
+  return result;
+}
+
+/** @param {Expr} root */
+function expandExpr(root) {
+  /** @type {Map<Choice, number>} */
+  const overrides = new Map();
+  const renderRoot = () => render(root, overrides, new Map());
+  const expanded = new Set([renderRoot()]);
+  /** @type {Set<Expr>} */
+  const seen = new Set();
+  /** @param {Expr} expr */
+  function collect(expr) {
+    if (seen.has(expr)) {
+      return;
+    }
+    seen.add(expr);
+    if (expr.type === "choice") {
+      // Keep the path to this choice active while visiting its alternatives, including
+      // choices reachable only through a non-default arm. Never revisit a shared node.
+      for (const [index, option] of expr.options.entries()) {
+        overrides.set(expr, index);
+        if (index !== 0) {
+          expanded.add(renderRoot());
+        }
+        collect(option);
+      }
+      overrides.delete(expr);
+    } else if (expr.type === "concat") {
+      expr.parts.forEach(collect);
+    } else if (expr.type === "fallback") {
+      collect(expr.expr);
+    }
+  }
+  collect(root);
   return expanded;
 }
 
 /** @param {Word} word @param {Values} values */
-const expandWord = (word, values) => renderWord(prepareWord(word, values));
+const expandWord = (word, values) => expandExpr(wordExpr(word, values));
 
 /** @param {string} text */
 const escapeGlob = (text) => text.replaceAll(/[*?[\]{}()!]/g, (ch) => `[${ch}]`);
@@ -437,11 +526,13 @@ function architectureTest(clause, values) {
   if (a === undefined || b === undefined) {
     return;
   }
-  const [selector, literal] = probe.test(a) ? [a, b] : [b, a];
-  if (!probe.test(selector) || !/^[A-Za-z0-9._-]+$/.test(literal)) {
+  const [selector, architecture] = probe.test(a) ? [a, b] : [b, a];
+  if (!probe.test(selector) || !/^[A-Za-z0-9._-]+$/.test(architecture)) {
     return;
   }
-  return (arm64For(selector) === literal) !== ((negations + Number(operator === "!=")) % 2 === 1);
+  return (
+    (arm64For(selector) === architecture) !== ((negations + Number(operator === "!=")) % 2 === 1)
+  );
 }
 
 const sudoOptWithVal =
@@ -522,22 +613,7 @@ function checkHomeCommands(script, env, loc) {
   function mergeValues(branches) {
     values = new Map();
     for (const name of new Set(branches.flatMap((branch) => [...branch.keys()]))) {
-      const alternatives = [...new Set(branches.map((branch) => branch.get(name)))];
-      const largest = alternatives.reduce((a, b) => ((b?.size ?? 0) > (a?.size ?? 0) ? b : a));
-      // Joining separately transformed domains can double a binding at every if.
-      // Keep one existing domain plus literal alternatives, not a union of growing domains.
-      if (
-        alternatives.some(
-          (set) =>
-            set !== undefined &&
-            set !== largest &&
-            set.size > 1 &&
-            [...set].some((value) => largest?.has(value) !== true),
-        )
-      ) {
-        continue;
-      }
-      values.set(name, new Set(alternatives.flatMap((set) => Array.from(set ?? [""]))));
+      values.set(name, choice(branches.map((branch) => branch.get(name) ?? empty)));
     }
   }
 
@@ -638,12 +714,7 @@ function checkHomeCommands(script, env, loc) {
         node.index === undefined &&
         node.value.type === "Word"
       ) {
-        const word = prepareWord(node.value, values);
-        if (word.choices.size > 1) {
-          values.delete(node.name);
-        } else {
-          values.set(node.name, renderWord(word));
-        }
+        values.set(node.name, wordExpr(node.value, values));
       }
       forEachChild(node, visit);
     }
@@ -681,7 +752,7 @@ function checkLocalAction(uses, env, loc, visited) {
 /** @param {Map<string, unknown>} env */
 function envToValues(env) {
   const pairs = [...env].filter((e) => typeof e[1] === "string");
-  return new Map(pairs.map(([k, v]) => [k, new Set([shellSource(String(v))])]));
+  return new Map(pairs.map(([k, v]) => [k, literal(shellSource(String(v)))]));
 }
 
 /** @param {readonly Record<string, unknown>[]} steps @param {Map<string, unknown>} baseEnv @param {string} parentLoc @param {boolean} requireBash @param {Set<string>} visited */

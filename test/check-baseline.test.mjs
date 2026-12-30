@@ -949,7 +949,7 @@ await test(
 );
 
 await test(
-  "home runner word expansion checks each branch variable without combining their choices",
+  "home runner preserves branch choices across assignments without expanding their product",
   options,
   (t) => {
     const { cwd, track } = checkout(t);
@@ -984,6 +984,19 @@ await test(
     }
 
     const x86 = /expansion\.yml: expand step 1: home-linux-isolated can run on ARM64/;
+    const version = "if [ -f foo ]; then version=v1; else version=v2; fi";
+    for (const first of ["amd64", "arm64"]) {
+      const second = first === "amd64" ? "arm64" : "amd64";
+      check(
+        `${version}; if [ -f bar ]; then arch=${first}; else arch=${second}; fi; url="https://example.org/$version/tool-$arch.tar.gz"; curl "$url"`,
+        x86,
+      );
+    }
+    check(
+      'if [ -f f1 ]; then a=arm64; else a=amd64; fi; if [ -f f2 ]; then url="https://example.org/safe"; else url="https://example.org/tool-$a"; fi; curl "$url"',
+      x86,
+    );
+
     const repeated = "$a-".repeat(30);
     const arch = "if [ -f flag ]; then a=amd64; else a=arm64; fi";
     check(`${arch}; curl "https://example.org/${repeated}"`, x86);
@@ -996,7 +1009,7 @@ await test(
 
     const names = Array.from({ length: 30 }, (_, i) => `a${i}`);
     const alternatives = `if [ -f flag ]; then ${names.map((name) => `${name}=x`).join(" ")}; else ${names.map((name) => `${name}=y`).join(" ")}; fi`;
-    const word = names.map((name) => `\${${name}}`).join("");
+    const word = names.map((name) => `\${${name}}`).join("-");
     const setArchitecture = "if [ -f second ]; then a29=amd64; else a29=arm64; fi";
     check(`${alternatives}; echo "${word}"`);
     check(`${alternatives}; curl "https://example.org/${word}"`);
@@ -1006,10 +1019,17 @@ await test(
       x86,
     );
     check(
-      `${alternatives}; ${setArchitecture}; url=https://example.org/tool-amd64; url="https://example.org/${word}"; curl "$url"`,
+      `${alternatives}; ${setArchitecture}; url="https://example.org/${word}"; curl "$url"`,
+      x86,
     );
     const transform = 'if [ -f flag ]; then a="${a}x"; else a="${a}y"; fi\n';
     check(`a=x\n${transform.repeat(30)}echo "$a"`);
+    check(`a=x\n${'a="$a$a"\n'.repeat(30)}echo "$a"`);
+    check(`a=x\n${transform.repeat(30)}curl "https://example.org/tool-$a"`);
+    check(
+      `if [ -f first ]; then a=arm64-; else a=amd64-; fi\n${transform.repeat(30)}curl "https://example.org/tool-$a"`,
+      x86,
+    );
   },
 );
 
