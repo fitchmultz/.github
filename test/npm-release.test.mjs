@@ -1342,13 +1342,15 @@ function publicationBoundary(
 }
 
 await test("a failed-job rerun can publish only the same qualified candidate and reused successful job", async (t) => {
-  for (const mode of [
+  for (const mode of /** @type {const} */ ([
     "reused",
     "changed-candidate",
     "changed-job",
     "changed-runner-id",
     "changed-runner-name",
-  ]) {
+    "missing-runner-identity",
+    "null-runner-identity",
+  ])) {
     await t.test(mode, async (subtest) => {
       const f = publicationFixture(subtest, true);
       const evidence = join(f.root, "qualification");
@@ -1369,6 +1371,22 @@ await test("a failed-job rerun can publish only the same qualified candidate and
       }
       const started = "2026-10-31T13:54:31Z";
       const completed = "2026-10-31T13:56:26Z";
+      /** @param {number} attempt */
+      const runnerFields = (attempt) => {
+        if (mode === "missing-runner-identity") {
+          return {};
+        }
+        if (mode === "null-runner-identity") {
+          return { runner_id: null, runner_name: null };
+        }
+        return {
+          runner_id: mode === "changed-runner-id" && attempt === 3 ? 88 : 77,
+          runner_name:
+            mode === "changed-runner-name" && attempt === 3
+              ? "GitHub Actions 88"
+              : "GitHub Actions 77",
+        };
+      };
       const boundary = publicationBoundary(subtest, f, {
         qualificationJobs: (attempt) => [
           {
@@ -1378,11 +1396,7 @@ await test("a failed-job rerun can publish only the same qualified candidate and
             head_sha: f.ref,
             status: "completed",
             conclusion: "success",
-            runner_id: mode === "changed-runner-id" && attempt === 3 ? 88 : 77,
-            runner_name:
-              mode === "changed-runner-name" && attempt === 3
-                ? "GitHub Actions 88"
-                : "GitHub Actions 77",
+            ...runnerFields(attempt),
             started_at: mode === "changed-job" && attempt === 3 ? "2026-10-31T16:19:50Z" : started,
             completed_at:
               mode === "changed-job" && attempt === 3 ? "2026-10-31T16:21:00Z" : completed,
@@ -1403,10 +1417,15 @@ await test("a failed-job rerun can publish only the same qualified candidate and
           1,
         );
       } else {
-        refused(
-          result,
-          mode === "changed-candidate" ? /different tarball/ : /did not reuse the qualified job/,
-        );
+        const expectedError = {
+          "changed-candidate": /different tarball/,
+          "changed-job": /did not reuse the qualified job/,
+          "changed-runner-id": /did not reuse the qualified job/,
+          "changed-runner-name": /did not reuse the qualified job/,
+          "missing-runner-identity": /no runner identity/,
+          "null-runner-identity": /no runner identity/,
+        }[mode];
+        refused(result, expectedError);
         assert.equal(
           boundary.calls.some(({ command, args }) => command === "npm" && args[0] === "publish"),
           false,

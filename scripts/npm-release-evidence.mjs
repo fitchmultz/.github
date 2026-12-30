@@ -545,6 +545,14 @@ export function releaseEvidence(repository, entry, values) {
     if (receipt.run_attempt !== process.env.GITHUB_RUN_ATTEMPT) {
       const original = gate(string(receipt.run_attempt));
       assert.ok(
+        typeof original.runner_id === "number" &&
+          Number.isSafeInteger(original.runner_id) &&
+          original.runner_id > 0 &&
+          typeof original.runner_name === "string" &&
+          original.runner_name.trim() !== "",
+        "Release qualification job has no runner identity",
+      );
+      assert.ok(
         current.started_at === original.started_at &&
           current.completed_at === original.completed_at &&
           current.runner_id === original.runner_id &&
