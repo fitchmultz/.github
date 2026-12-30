@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-case "$(uname -m)" in
+arch="$(uname -m)"
+case "$arch" in
   x86_64|amd64)
     shellcheck_arch=x86_64
     shellcheck_sha=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
@@ -19,32 +20,81 @@ case "$(uname -m)" in
     ruff_sha=331d7d3e4a1c2f2faf54336f796c5b77f31befd57fab370b9eeec02b29c46e19
     ;;
   *)
-    printf 'Unsupported Linux architecture: %s\n' "$(uname -m)" >&2
+    printf 'Unsupported Linux architecture: %s\n' "$arch" >&2
     exit 1
     ;;
 esac
 
-directory=$(mktemp -d "$RUNNER_TEMP/baseline.XXXXXXXX")
+if [[ -z "${RUNNER_TEMP:-}" || "$RUNNER_TEMP" != /* || "$RUNNER_TEMP" == *$'\n'* || ! -d "$RUNNER_TEMP" ]]; then
+  printf 'RUNNER_TEMP must be an existing absolute directory without newlines\n' >&2
+  exit 1
+fi
+
+validate_output_file() {
+  local name="$1"
+  local path="$2"
+  local parent
+  if [[ -z "$path" || "$path" != /* || "$path" == *$'\n'* ]]; then
+    printf '%s must be an absolute path without newlines\n' "$name" >&2
+    exit 1
+  fi
+  if [[ -d "$path" ]]; then
+    printf '%s must not be a directory: %s\n' "$name" "$path" >&2
+    exit 1
+  fi
+  if [[ -e "$path" ]]; then
+    if [[ ! -w "$path" ]]; then
+      printf '%s is not writable: %s\n' "$name" "$path" >&2
+      exit 1
+    fi
+  else
+    parent="$(dirname -- "$path")"
+    if [[ ! -d "$parent" || ! -w "$parent" ]]; then
+      printf '%s parent directory is not writable: %s\n' "$name" "$parent" >&2
+      exit 1
+    fi
+  fi
+}
+
+validate_output_file GITHUB_ENV "${GITHUB_ENV:-}"
+validate_output_file GITHUB_PATH "${GITHUB_PATH:-}"
+
+directory="$(mktemp -d "${RUNNER_TEMP%/}/baseline.XXXXXXXX")"
 download=
 cleanup() {
   if [[ -n "$download" ]]; then
     kill "$download" 2>/dev/null || true
     wait "$download" 2>/dev/null || true
   fi
+  CDPATH='' cd -- "${RUNNER_TEMP}" 2>/dev/null || CDPATH='' cd / || true
   rm -rf -- "$directory"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-cd "$directory"
+CDPATH='' cd -- "$directory"
+if [[ "$PWD" == *$'\n'* ]]; then
+  printf 'Working directory must not contain newlines\n' >&2
+  exit 1
+fi
 mkdir bin
 fetch() {
-  curl -fsSL --retry 3 -o "$1" "$2" &
+  curl -fsSL \
+    --proto '=https' \
+    --proto-redir '=https' \
+    --tlsv1.2 \
+    --connect-timeout 30 \
+    --max-time 120 \
+    --retry 3 \
+    --retry-delay 2 \
+    -o "$1" \
+    -- "$2" &
   download=$!
   wait "$download"
   download=
   printf '%s  %s\n' "$3" "$1" | sha256sum -c -
-  tar -xf "$1" "$4"
+  tar -xf "$1" --no-same-owner -- "$4"
   mv -- "$4" bin/
   rm -- "$1"
 }
@@ -66,4 +116,4 @@ fetch ruff.tar.gz \
 } >> "$GITHUB_ENV"
 echo "$PWD/bin" >> "$GITHUB_PATH"
 # Later steps use these binaries until the runner clears RUNNER_TEMP.
-trap - EXIT INT TERM
+trap - EXIT INT TERM HUP
