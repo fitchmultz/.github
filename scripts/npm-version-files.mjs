@@ -11,17 +11,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
-import {
-  compareCodeUnits,
-  isolatedEnvironment,
-  readObject,
-  readRecord,
-  present,
-  run,
-  stageSource,
-  isRecord,
-  worktreePaths,
-} from "./common.mjs";
+import { readObject } from "./json-io.mjs";
+import { run } from "./process.mjs";
+import { compareCodeUnits, isRecord, present, readRecord } from "./validation.mjs";
+import { isolatedEnvironment, stageSource, worktreePaths } from "./workspace.mjs";
 import {
   changelogFragment,
   pluginFiles,
@@ -406,11 +399,11 @@ function setVersion(source, version) {
     { cwd: source, env },
   );
   const manifest = readObject(join(source, "package.json"));
-  assert.equal(manifest.version, version);
+  assert.equal(manifest["version"], version);
   const lock = readObject(join(source, "package-lock.json"));
-  assert.equal(lock.version, version, "npm did not update the lockfile version");
+  assert.equal(lock["version"], version, "npm did not update the lockfile version");
   assert.equal(
-    readRecord(readRecord(lock.packages)[""]).version,
+    readRecord(readRecord(lock["packages"])[""])["version"],
     version,
     "npm did not update the lockfile root version",
   );
@@ -466,7 +459,7 @@ function reuseModules(staged, modules) {
 export function formatVersion(source, modules) {
   const checkout = realpathSync.native(source);
   const manifest = readObject(requireRegularFile(checkout, "package.json"));
-  if (!present(readRecord(manifest.scripts ?? {}).format)) {
+  if (!present(readRecord(manifest["scripts"] ?? {})["format"])) {
     return;
   }
   const destinations = npmFiles.map((file) => requireRegularFile(checkout, file));
@@ -489,7 +482,7 @@ export function formatVersion(source, modules) {
   }
 }
 
-/** @param {string} source @param {string[]} args @param {import("./common.mjs").RunOptions} [options] */
+/** @param {string} source @param {string[]} args @param {import("./process.mjs").RunOptions} [options] */
 export function git(source, args, options = {}) {
   return run("git", args, { cwd: source, quiet: true, ...options }).trim();
 }
@@ -575,25 +568,25 @@ function versionChanges(source, from, to) {
 /** @param {Record<string,unknown>} lock @param {string} version */
 function hasMatchingLockVersion(lock, version) {
   return (
-    lock.version === version &&
-    isRecord(lock.packages) &&
-    isRecord(lock.packages[""]) &&
-    lock.packages[""].version === version
+    lock["version"] === version &&
+    isRecord(lock["packages"]) &&
+    isRecord(lock["packages"][""]) &&
+    lock["packages"][""]["version"] === version
   );
 }
 
 /** @param {Record<string,unknown> | null} manifest @param {string} file */
 function unversionedManifest(manifest, file) {
-  if (!manifest || (file === "package.json" && typeof manifest.version !== "string")) {
+  if (!manifest || (file === "package.json" && typeof manifest["version"] !== "string")) {
     return null;
   }
-  delete manifest.version;
+  delete manifest["version"];
   if (
     file === "package-lock.json" &&
-    isRecord(manifest.packages) &&
-    isRecord(manifest.packages[""])
+    isRecord(manifest["packages"]) &&
+    isRecord(manifest["packages"][""])
   ) {
-    delete manifest.packages[""].version;
+    delete manifest["packages"][""]["version"];
   }
   // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
   return JSON.stringify(manifest);
@@ -638,10 +631,10 @@ export function versionOnly(source, from, to, publishedVersion) {
     return false;
   }
   const target = manifestAt(source, to, "package.json");
-  if (typeof target?.version !== "string") {
+  if (typeof target?.["version"] !== "string") {
     return false;
   }
-  const targetVersion = target.version;
+  const targetVersion = target["version"];
   const targetLock = manifestAt(source, to, "package-lock.json");
   if (targetLock !== null && !hasMatchingLockVersion(targetLock, targetVersion)) {
     return false;

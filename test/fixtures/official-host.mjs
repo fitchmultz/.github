@@ -1,4 +1,5 @@
-import { codingAgent, NPM_REGISTRY, sha256Hex } from "../../scripts/common.mjs";
+import { sha256Hex } from "../../scripts/json-io.mjs";
+import { codingAgent, NPM_REGISTRY } from "../../scripts/npm-registry.mjs";
 
 /** @param {string} bytes */
 const digest = (bytes) => sha256Hex(Buffer.from(bytes));
@@ -85,7 +86,7 @@ export function officialHost(version = "9.8.7", fault) {
       fault === "source origin" ? "{}" : bytes,
     );
   }
-  files.SHA256SUMS = Object.entries(files)
+  files["SHA256SUMS"] = Object.entries(files)
     .map(
       ([name, bytes]) => `${fault === "sums mismatch" ? "0".repeat(64) : digest(bytes)}  ${name}`,
     )

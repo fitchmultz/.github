@@ -292,7 +292,6 @@
         "checkArrowFunctionBody": false
       }
     ],
-    "unicorn/no-abusive-eslint-disable": "error",
     "typescript/prefer-readonly-parameter-types": "off",
     "no-await-in-loop": "off",
     "oxc/no-async-endpoint-handlers": "off",
@@ -301,6 +300,7 @@
     "typescript/consistent-return": "off",
     "no-underscore-dangle": "off",
     "unicorn/consistent-function-scoping": "off",
+    "unicorn/prefer-add-event-listener": "off",
     "unicorn/require-post-message-target-origin": "off",
     "unicorn/no-array-sort": "off",
     "unicorn/no-array-reverse": "off"
@@ -346,7 +346,14 @@
             "max": 8
           }
         ],
-        "max-lines": "off"
+        "max-lines": [
+          "error",
+          {
+            "max": 2000,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
       }
     },
     {
@@ -355,11 +362,19 @@
         "complexity": "off",
         "max-depth": "off",
         "max-params": "off",
-        "max-lines": "off"
+        "max-lines": "off",
+        "typescript/consistent-type-imports": [
+          "error",
+          {
+            "prefer": "type-imports",
+            "fixStyle": "inline-type-imports",
+            "disallowTypeAnnotations": false
+          }
+        ]
       }
     },
     {
-      "files": ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
+      "files": ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
       "rules": {
         "no-empty-function": "off",
         "typescript/ban-ts-comment": [
@@ -398,7 +413,14 @@
             "max": 8
           }
         ],
-        "max-lines": "off"
+        "max-lines": [
+          "error",
+          {
+            "max": 2000,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
       }
     },
     {
@@ -409,5 +431,11 @@
     }
   ],
   "jsPlugins": ["./scripts/oxlint-ts-comments.mjs"],
-  "ignorePatterns": ["test/fixtures/fork-pack/scripts/**"]
+  "ignorePatterns": [
+    "test/fixtures/fork-pack/scripts/local-package-install.mjs",
+    "test/fixtures/fork-pack/scripts/npm-command.mjs",
+    "test/fixtures/fork-pack/scripts/package-artifacts.mjs",
+    "test/fixtures/fork-pack/scripts/package-workspaces.mjs",
+    "test/fixtures/fork-pack/scripts/release-packages.mjs"
+  ]
 }

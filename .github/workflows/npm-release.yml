@@ -28,9 +28,6 @@ on:
       RELEASE_APP_PRIVATE_KEY:
         description: Release App private key passed by name from the protected npm environment
         required: true
-      NPM_BOOTSTRAP_TOKEN:
-        description: Environment-only credential for a first scoped publication
-        required: false
 
 permissions:
   contents: read
@@ -61,6 +58,16 @@ jobs:
       contents: write
       id-token: write
     steps:
+      - name: Validate automation ref
+        env:
+          LC_ALL: C
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+        shell: bash
+        run: |
+          if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
+            printf 'AUTOMATION_REF must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -83,4 +90,3 @@ jobs:
           fork-ref: ${{ inputs.fork-ref }}
           qualified: 'false'
           tag-token: ${{ steps.release-tag.outputs.token }}
-          bootstrap-token: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}

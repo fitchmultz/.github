@@ -37,11 +37,11 @@ is_ascii_codename() {
 atomic_replace() {
   local tmp="$1"
   local dest="$2"
-  if sudo test -d "$dest" && ! sudo test -L "$dest"; then
+  if run_child sudo test -d "$dest" && ! run_child sudo test -L "$dest"; then
     printf 'Refusing to replace directory: %s\n' "$dest" >&2
     exit 1
   fi
-  sudo mv -fT -- "$tmp" "$dest"
+  run_child sudo mv -fT -- "$tmp" "$dest"
 }
 
 if [ -z "$lock_root" ] && command -v dpkg-query >/dev/null 2>&1 && all_packages_installed "$@"; then
@@ -49,50 +49,57 @@ if [ -z "$lock_root" ] && command -v dpkg-query >/dev/null 2>&1 && all_packages_
   exit 0
 fi
 
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+tmp_sources=""
+child_pid=""
+defer_signal=0
+pending_signal=0
+cleanup() {
+  trap - EXIT INT TERM HUP
+  if [[ -n "$child_pid" ]]; then
+    kill "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$tmp_sources" ]]; then
+    sudo rm -f -- "$tmp_sources" || true
+  fi
+}
+on_signal() {
+  if (( defer_signal )); then
+    pending_signal="$1"
+  else
+    exit "$1"
+  fi
+}
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+run_child() {
+  local status=0
+  defer_signal=1
+  "$@" <&0 &
+  child_pid=$!
+  defer_signal=0
+  if (( pending_signal )); then exit "$pending_signal"; fi
+  wait "$child_pid" || status=$?
+  child_pid=""
+  return "$status"
+}
+
 if [ -d "$systemd_root" ] && command -v systemctl >/dev/null 2>&1; then
-  sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer || true
+  run_child sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer || true
   if command -v systemd-run >/dev/null 2>&1; then
-    sudo systemd-run --property="After=apt-daily.service apt-daily-upgrade.service" --wait /bin/true
+    run_child sudo systemd-run --property="After=apt-daily.service apt-daily-upgrade.service" --wait /bin/true
   fi
 fi
 
 # Wait in the kernel (F_SETLKW F_WRLCK, matching Debian/apt apt-pkg/contrib/fileutl.cc GetLock)
 # for any active apt or dpkg process to release all locks; step timeout-minutes bounds total wait.
-sudo python3 - "$lock_root" <<'PY'
-import errno
-import fcntl
-import os
-import sys
+run_child sudo python3 "${script_dir}/apt_wait_locks.py" "$lock_root"
 
-root = sys.argv[1]
-locks = [
-    "/var/lib/apt/lists/lock",
-    "/var/lib/dpkg/lock-frontend",
-    "/var/lib/dpkg/lock",
-    "/var/cache/apt/archives/lock",
-]
-fds = []
-try:
-    for rel in locks:
-        path = os.path.join(root, rel.lstrip("/")) if root else rel
-        if not os.path.isdir(os.path.dirname(path)):
-            continue
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o640)
-        fds.append(fd)
-        try:
-            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
-            sys.stderr.write(f"Waiting for APT/dpkg lock: {path}\n")
-            sys.stderr.flush()
-            fcntl.lockf(fd, fcntl.LOCK_EX)
-finally:
-    for fd in fds:
-        os.close(fd)
-PY
-
-sudo rm -f -- "${lock_root}/etc/apt/sources.list.d/google-chrome.sources"
+run_child sudo rm -f -- "${lock_root}/etc/apt/sources.list.d/google-chrome.sources"
 sources_dir="${lock_root}/etc/apt/sources.list.d"
 sources="${sources_dir}/ubuntu.sources"
 # Affected GitHub-hosted images update only the Microsoft feed when their Ubuntu source is empty.
@@ -137,19 +144,15 @@ if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && ( ! -f "$sources" || ! -s 
     exit 1
   fi
   echo "Restoring missing Ubuntu APT sources for $VERSION_CODENAME from Canonical."
-  tmp_sources=""
-  cleanup_tmp_sources() {
-    if [ -n "$tmp_sources" ]; then
-      sudo rm -f -- "$tmp_sources" || true
-    fi
-  }
-  trap cleanup_tmp_sources EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  sudo install -d -m 0755 -- "$sources_dir"
-  tmp_sources="$(sudo mktemp -- "${sources_dir}/ubuntu.sources.XXXXXX")"
-  sudo tee -- "$tmp_sources" >/dev/null <<EOF
+  run_child sudo install -d -m 0755 -- "$sources_dir"
+  # Record the filename before servicing a signal, so cleanup can remove it.
+  temp_status=0
+  defer_signal=1
+  tmp_sources="$(sudo mktemp -- "${sources_dir}/ubuntu.sources.XXXXXX")" || temp_status=$?
+  defer_signal=0
+  if (( pending_signal )); then exit "$pending_signal"; fi
+  if (( temp_status )); then exit "$temp_status"; fi
+  run_child sudo tee -- "$tmp_sources" >/dev/null <<EOF
 Types: deb
 URIs: https://archive.ubuntu.com/ubuntu/
 Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-backports
@@ -162,16 +165,15 @@ Suites: $VERSION_CODENAME-security
 Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
-  sudo chmod -- 0644 "$tmp_sources"
+  run_child sudo chmod -- 0644 "$tmp_sources"
   atomic_replace "$tmp_sources" "$sources"
   tmp_sources=""
-  trap - EXIT INT TERM HUP
 fi
 
 install_rc=0
-sudo apt-get -o Acquire::Retries=3 install -y "$@" || install_rc=$?
+run_child sudo apt-get -o Acquire::Retries=3 install -y "$@" || install_rc=$?
 if [ "$install_rc" -ne 0 ]; then
   printf 'apt-install: initial install failed (exit %d); refreshing package lists and retrying\n' "$install_rc" >&2
-  sudo apt-get -o Acquire::Retries=3 update --error-on=any
-  sudo apt-get -o Acquire::Retries=3 install -y "$@"
+  run_child sudo apt-get -o Acquire::Retries=3 update --error-on=any
+  run_child sudo apt-get -o Acquire::Retries=3 install -y "$@"
 fi

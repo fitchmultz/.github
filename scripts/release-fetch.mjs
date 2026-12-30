@@ -31,15 +31,17 @@ const LONG_WEEKDAYS = [
 const nativeFetch = globalThis.fetch;
 // Node configures fetch's proxy dispatcher at startup. CLI options override NODE_OPTIONS and
 // NODE_USE_ENV_PROXY. Unlike the proxy URLs, NO_PROXY is reread by the dispatcher on each hop.
-const envOptions = process.env.NODE_OPTIONS?.match(/(?:[^ "]+|"(?:[^"\\]|\\.)*")+/g) ?? [];
+const envOptions = process.env["NODE_OPTIONS"]?.match(/(?:[^ "]+|"(?:[^"\\]|\\.)*")+/g) ?? [];
 const proxyFlag = [
   ...envOptions.map((option) => option.replace(/^"(.*)"$/, "$1")),
   ...process.execArgv,
 ].findLast((option) => /^--(?:no[-_])?use[-_]env[-_]proxy(?:=.*)?$/.test(option));
 const useEnvProxy =
-  proxyFlag === undefined ? process.env.NODE_USE_ENV_PROXY === "1" : !/^--no[-_]/.test(proxyFlag);
-const httpProxy = Boolean(process.env.http_proxy ?? process.env.HTTP_PROXY);
-const httpsProxy = Boolean(process.env.https_proxy ?? process.env.HTTPS_PROXY) || httpProxy;
+  proxyFlag === undefined
+    ? process.env["NODE_USE_ENV_PROXY"] === "1"
+    : !/^--no[-_]/.test(proxyFlag);
+const httpProxy = Boolean(process.env["http_proxy"] ?? process.env["HTTP_PROXY"]);
+const httpsProxy = Boolean(process.env["https_proxy"] ?? process.env["HTTPS_PROXY"]) || httpProxy;
 const localAddresses = new BlockList();
 localAddresses.addSubnet("0.0.0.0", 8, "ipv4");
 localAddresses.addSubnet("127.0.0.0", 8, "ipv4");
@@ -89,7 +91,7 @@ function usesEnvProxy(url) {
   const defaultPort = secure ? 443 : 80;
   const urlPort = Number(url.port);
   const port = urlPort === 0 ? defaultPort : urlPort;
-  const noProxy = process.env.no_proxy ?? process.env.NO_PROXY ?? "";
+  const noProxy = process.env["no_proxy"] ?? process.env["NO_PROXY"] ?? "";
   return !noProxy.split(/[,\s]+/).some((entry) => {
     if (entry === "") {
       return false;
@@ -201,7 +203,7 @@ function deleteEncodingHeaders(headers) {
   headers.delete("content-length");
 }
 
-/** @param {AsyncIterable<Buffer>} source @param {string[]} codings @param {AbortSignal} signal */
+/** @param {AsyncIterable<Buffer>} source @param {readonly string[]} codings @param {AbortSignal} signal */
 async function* decodeRedirect(source, codings, signal) {
   const iterator = source[Symbol.asyncIterator]();
   const chunks = { [Symbol.asyncIterator]: () => iterator };
@@ -210,7 +212,7 @@ async function* decodeRedirect(source, codings, signal) {
       continue;
     }
     // Empty HTTP bodies never reach a decoder, regardless of response framing.
-    const decoders = codings.reverse().map((coding) => {
+    const decoders = codings.toReversed().map((coding) => {
       const decode = redirectDecoders.get(coding);
       assert.ok(decode);
       return decode();

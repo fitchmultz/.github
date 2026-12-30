@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
-    "target": "ES2024",
-    "lib": ["ES2024", "ESNext.Disposable"],
+    "target": "ES2025",
+    "lib": ["ES2025", "ESNext.Disposable"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
@@ -10,6 +10,9 @@
     "noImplicitOverride": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "allowUnusedLabels": false,
+    "allowUnreachableCode": false,
     "noUncheckedSideEffectImports": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
@@ -22,9 +25,19 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "erasableSyntaxOnly": true,
+    "isolatedDeclarations": false,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true
   },
   "include": ["**/*", ".github/**/*"],
-  "exclude": ["node_modules", "evidence", "test/fixtures/fork-pack/scripts", "scripts/observer"]
+  "exclude": [
+    "node_modules",
+    "evidence",
+    "test/fixtures/fork-pack/scripts/local-package-install.mjs",
+    "test/fixtures/fork-pack/scripts/npm-command.mjs",
+    "test/fixtures/fork-pack/scripts/package-artifacts.mjs",
+    "test/fixtures/fork-pack/scripts/package-workspaces.mjs",
+    "test/fixtures/fork-pack/scripts/release-packages.mjs",
+    "scripts/observer"
+  ]
 }

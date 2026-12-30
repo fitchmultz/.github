@@ -2,25 +2,22 @@ import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { globSync } from "node:fs";
 import { resolve } from "node:path";
+import { fleetLanes, runnerPlatform } from "./fleet.mjs";
+import { GITHUB_API_VERSION, githubHeaders, parseJsonResponse } from "./github-actions.mjs";
+import { readJson } from "./json-io.mjs";
 import {
   compareCodeUnits,
-  fleetLanes,
   FULL_SHA_PATTERN,
-  GITHUB_API_VERSION,
-  githubHeaders,
   isPositiveSafeInteger,
   isRecord,
-  parseJsonResponse,
   present,
   readArray,
-  readJson,
   readMatch,
   readRecord,
   records,
   RUN_ID_PATTERN,
-  runnerPlatform,
   string,
-} from "./common.mjs";
+} from "./validation.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
 const MAX_ERROR_LENGTH = 5000;
@@ -38,7 +35,7 @@ const VALID_CONCLUSIONS = new Set([
   "download-failed",
 ]);
 
-/** @typedef {import("./common.mjs").FleetEntry} FleetEntry */
+/** @typedef {import("./fleet.mjs").FleetEntry} FleetEntry */
 /** @typedef {{key:string,repo?:string,title:string,body:string,failed:boolean,complete:boolean}} Report */
 /** @typedef {{body?:string|null,state:string,number?:number,updated_at?:string|null,pull_request?:unknown}} Issue */
 /** @typedef {Issue & {number: number}} NumberedIssue */
@@ -205,13 +202,13 @@ function optionalHost(value) {
     return;
   }
   const record = readRecord(value, "host must be a JSON object");
-  const version = optionalSingleLine(record.version, "host.version");
+  const version = optionalSingleLine(record["version"], "host.version");
   /** @type {{ ref?: string | undefined, version?: string | undefined } | undefined} */
   let provenance;
-  if (record.provenance !== undefined) {
-    const prov = readRecord(record.provenance, "host.provenance must be a JSON object");
-    const ref = optionalSingleLine(prov.ref, "host.provenance.ref");
-    const provVersion = optionalSingleLine(prov.version, "host.provenance.version");
+  if (record["provenance"] !== undefined) {
+    const prov = readRecord(record["provenance"], "host.provenance must be a JSON object");
+    const ref = optionalSingleLine(prov["ref"], "host.provenance.ref");
+    const provVersion = optionalSingleLine(prov["version"], "host.provenance.version");
     provenance = {
       ...(ref !== undefined ? { ref } : {}),
       ...(provVersion !== undefined ? { version: provVersion } : {}),
@@ -231,8 +228,8 @@ function optionalSecondaryErrors(value) {
   return readArray(value, "secondaryErrors must be an array").map((item) => {
     const entry = readRecord(item, "secondaryErrors entries must be JSON objects");
     return {
-      phase: requiredSingleLine(entry.phase, "secondaryErrors[].phase"),
-      error: string(entry.error, "secondaryErrors[].error must be a string"),
+      phase: requiredSingleLine(entry["phase"], "secondaryErrors[].phase"),
+      error: string(entry["error"], "secondaryErrors[].error must be a string"),
     };
   });
 }
@@ -244,33 +241,34 @@ function optionalSecondaryErrors(value) {
  */
 export function evidence(value) {
   const item = readRecord(value, "Qualification artifact must be a JSON object");
-  const repo = readMatch(item.repo, REPO_PATTERN, "Invalid qualification repository");
+  const repo = readMatch(item["repo"], REPO_PATTERN, "Invalid qualification repository");
   assert.notEqual(repo, "infrastructure", "Qualification repository cannot be infrastructure");
-  const result = string(item.result, "Qualification result must be a string");
+  const result = string(item["result"], "Qualification result must be a string");
   assert.ok(result === "passed" || result === "failed", `Invalid qualification result: ${result}`);
-  const source = readMatch(item.source, FULL_SHA_PATTERN, "Invalid qualification source commit");
-  const lane = requiredSingleLine(item.lane, "lane");
-  const flavor = optionalFlavor(item.flavor);
+  const source = readMatch(item["source"], FULL_SHA_PATTERN, "Invalid qualification source commit");
+  const lane = requiredSingleLine(item["lane"], "lane");
+  const flavor = optionalFlavor(item["flavor"]);
   const isStatic = lane === "static";
   if (isStatic) {
     assert.ok(flavor === undefined, "Static qualification artifact must not specify flavor");
     assert.ok(
-      item.platform === undefined,
+      item["platform"] === undefined,
       "Static qualification artifact must not specify platform",
     );
-    assert.ok(item.node === undefined, "Static qualification artifact must not specify node");
+    assert.ok(item["node"] === undefined, "Static qualification artifact must not specify node");
   } else {
     assert.ok(flavor !== undefined, "Runtime qualification artifact must specify flavor");
   }
-  const platform = isStatic ? undefined : requiredSingleLine(item.platform, "platform");
-  const node = isStatic ? undefined : requiredSingleLine(item.node, "node");
-  const phase = optionalSingleLine(item.phase, "phase");
-  const rawTarget = optionalSingleLine(item.target, "target");
-  const error = item.error === undefined ? undefined : string(item.error, "error must be a string");
-  const runtimeOnly = optionalBoolean(item.runtimeOnly, "runtimeOnly") ?? false;
-  const sourceDirty = optionalBoolean(item.sourceDirty, "sourceDirty") ?? false;
-  const host = optionalHost(item.host);
-  const secondaryErrors = optionalSecondaryErrors(item.secondaryErrors);
+  const platform = isStatic ? undefined : requiredSingleLine(item["platform"], "platform");
+  const node = isStatic ? undefined : requiredSingleLine(item["node"], "node");
+  const phase = optionalSingleLine(item["phase"], "phase");
+  const rawTarget = optionalSingleLine(item["target"], "target");
+  const error =
+    item["error"] === undefined ? undefined : string(item["error"], "error must be a string");
+  const runtimeOnly = optionalBoolean(item["runtimeOnly"], "runtimeOnly") ?? false;
+  const sourceDirty = optionalBoolean(item["sourceDirty"], "sourceDirty") ?? false;
+  const host = optionalHost(item["host"]);
+  const secondaryErrors = optionalSecondaryErrors(item["secondaryErrors"]);
   return {
     repo,
     lane,
@@ -657,8 +655,8 @@ function createGitHubClient(repository) {
           response.status,
           text,
         );
-        if (isRecord(payload) && present(payload.message)) {
-          const message = payload.message.replaceAll(/[\r\n]+/g, " ").trim();
+        if (isRecord(payload) && present(payload["message"])) {
+          const message = payload["message"].replaceAll(/[\r\n]+/g, " ").trim();
           detail = message === "" ? "" : `: ${message}`;
         }
       } catch {
@@ -680,18 +678,18 @@ async function listIssues(github) {
     const batch = await github(`issues?state=all&per_page=100&page=${String(page)}`);
     const items = records(batch);
     for (const issue of items) {
-      if (issue.pull_request !== undefined) {
+      if (issue["pull_request"] !== undefined) {
         continue;
       }
       assert.ok(
-        isPositiveSafeInteger(issue.number),
-        `Invalid GitHub issue number: ${String(issue.number)}`,
+        isPositiveSafeInteger(issue["number"]),
+        `Invalid GitHub issue number: ${String(issue["number"])}`,
       );
       entries.push({
-        number: issue.number,
-        body: string(issue.body ?? ""),
-        state: string(issue.state),
-        updated_at: string(issue.updated_at ?? ""),
+        number: issue["number"],
+        body: string(issue["body"] ?? ""),
+        state: string(issue["state"]),
+        updated_at: string(issue["updated_at"] ?? ""),
       });
     }
     if (items.length < 100) {
@@ -713,9 +711,9 @@ function parseWorkflowRunId(value) {
 /** @param {Record<string, unknown>} run @returns {boolean} */
 function isCompletedFullFleetRun(run) {
   return (
-    run.status === "completed" &&
-    (run.conclusion === "success" || run.conclusion === "failure") &&
-    (run.event === "schedule" || run.event === "push")
+    run["status"] === "completed" &&
+    (run["conclusion"] === "success" || run["conclusion"] === "failure") &&
+    (run["event"] === "schedule" || run["event"] === "push")
   );
 }
 
@@ -737,11 +735,11 @@ async function latestFleetRunId(github, defaultBranch) {
       ),
       "Invalid GitHub workflow runs response",
     );
-    const runs = records(payload.workflow_runs);
+    const runs = records(payload["workflow_runs"]);
     /** @type {bigint | undefined} */
     let highest;
     for (const run of runs) {
-      const id = parseWorkflowRunId(run.id);
+      const id = parseWorkflowRunId(run["id"]);
       if (isCompletedFullFleetRun(run)) {
         highest = maxRunId(highest, id);
       }
@@ -859,20 +857,20 @@ async function main() {
     "Usage: report-canary.mjs ARTIFACT_DIRECTORY QUALIFICATION_RESULT",
   );
   assert.ok(VALID_CONCLUSIONS.has(conclusion), `Invalid qualification result: ${conclusion}`);
-  const repository = process.env.GITHUB_REPOSITORY ?? "";
+  const repository = process.env["GITHUB_REPOSITORY"] ?? "";
   assert.equal(
     repository,
     "fitchmultz/.github",
     "Canary reports belong in the automation repository",
   );
   const runId = readMatch(
-    process.env.GITHUB_RUN_ID,
+    process.env["GITHUB_RUN_ID"],
     RUN_ID_PATTERN,
     "GITHUB_RUN_ID must be a positive integer",
   );
   const currentRunId = BigInt(runId);
   const runUrl = `https://github.com/${repository}/actions/runs/${runId}`;
-  const selection = process.env.CANARY_REPOSITORY ?? "all";
+  const selection = process.env["CANARY_REPOSITORY"] ?? "all";
   const { reports, error } = canaryReports(directory, conclusion, runUrl, selection);
   if (error !== undefined) {
     console.error(error);
@@ -880,7 +878,7 @@ async function main() {
   }
   const github = createGitHubClient(repository);
   // Resolve the current default branch independently of the trigger's webhook payload.
-  const defaultBranch = readRecord(await github("")).default_branch;
+  const defaultBranch = readRecord(await github(""))["default_branch"];
   const issues = await listIssues(github);
   /** @type {Map<string, bigint>} */
   const repoWatermarks = new Map();
@@ -904,7 +902,7 @@ async function main() {
     selection === "all" &&
     error === undefined &&
     present(defaultBranch) &&
-    process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
+    process.env["GITHUB_REF"] === `refs/heads/${defaultBranch}`;
   if (canRetire) {
     await retireRemovedIssues(github, issues, runUrl, currentRunId, fleetWatermark, repoWatermarks);
   }

@@ -117,48 +117,7 @@ jobs:
             done
           fi
           if [[ -z "$version" && -f package.json ]]; then
-            if ! version="$("$AUTOMATION_NODE" -e '
-          const fs = require("node:fs");
-          const raw = fs.readFileSync("package.json", "utf8");
-          let manifest;
-          try {
-            manifest = JSON.parse(raw.startsWith("\uFEFF") ? raw.slice(1) : raw);
-          } catch (error) {
-            console.error("Invalid package.json: " + error.message);
-            process.exit(1);
-          }
-          const object = (value) =>
-            value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-          const trimmed = (value) => {
-            if (typeof value !== "string") {
-              return undefined;
-            }
-            if (/[\r\n]/.test(value)) {
-              console.error("Invalid multiline Node.js version from caller configuration");
-              process.exit(1);
-            }
-            const clean = value.trim();
-            return clean !== "" ? clean : undefined;
-          };
-          const root = object(manifest);
-          const runtime = object(root.devEngines).runtime;
-          const entries = Array.isArray(runtime) ? runtime : [runtime];
-          const runtimeNode = entries
-            .map(object)
-            .find(
-              (entry) =>
-                typeof entry.name === "string" &&
-                entry.name.toLowerCase() === "node" &&
-                trimmed(entry.version) !== undefined,
-            );
-          const version =
-            trimmed(object(root.volta).node) ??
-            trimmed(runtimeNode?.version) ??
-            trimmed(object(root.engines).node);
-          if (version !== undefined) {
-            process.stdout.write(version);
-          }
-          ')"; then
+            if ! version="$("$AUTOMATION_NODE" ../automation/scripts/resolve-node-version.mjs)"; then
               printf 'Failed to resolve Node.js version from package.json\n' >&2
               exit 1
             fi
@@ -207,4 +166,6 @@ jobs:
         working-directory: source
         env:
           AUTOMATION_NODE: ${{ steps.automation_node.outputs.node }}
-        run: '"$AUTOMATION_NODE" ../automation/scripts/check-baseline.mjs'
+        run: |
+          command -v shellcheck >/dev/null
+          "$AUTOMATION_NODE" ../automation/scripts/check-baseline.mjs

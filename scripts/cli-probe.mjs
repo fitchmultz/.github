@@ -3,14 +3,8 @@ import { spawnSync } from "node:child_process";
 import fs, { cpSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  isOutsideDirectory,
-  readArray,
-  readObject,
-  readRecord,
-  string,
-  writeJson,
-} from "./common.mjs";
+import { readObject, writeJson } from "./json-io.mjs";
+import { isOutsideDirectory, readArray, readRecord, string } from "./validation.mjs";
 import { assertHostProvidedPackages } from "./hosts.mjs";
 import { probeModel } from "./observer/probe-model.mjs";
 
@@ -96,7 +90,7 @@ export function checkResources(packageDir) {
   const manifest = readObject(manifestPath);
   assertHostProvidedPackages(manifest, manifestPath);
   for (const kind of ["extensions", "skills", "prompts", "themes"]) {
-    const entries = readArray(readRecord(manifest.pi ?? {})[kind] ?? []).map((pattern) =>
+    const entries = readArray(readRecord(manifest["pi"] ?? {})[kind] ?? []).map((pattern) =>
       string(pattern),
     );
     checkResourceKind(realRoot, kind, entries);
@@ -187,36 +181,42 @@ export function probeCli(host, packageDir, directory, env) {
     }
   }
   assert.deepEqual(
-    events.filter((event) => event.type === "extension_error"),
+    events.filter((event) => event["type"] === "extension_error"),
     [],
     "Native extension lifecycle errors",
   );
   assert.ok(
     events.some(
       (event) =>
-        event.id === "qualification" && event.type === "response" && event.success === true,
+        event["id"] === "qualification" &&
+        event["type"] === "response" &&
+        event["success"] === true,
     ),
     "Probe command did not complete",
   );
   assert.ok(
-    !events.some((event) => event.type === "agent_start"),
+    !events.some((event) => event["type"] === "agent_start"),
     "Fixture unexpectedly started a model turn",
   );
   const observed = readObject(observation);
-  assert.deepEqual(observed.selectedModel, probeModel, "Consumer probe selected a different model");
+  assert.deepEqual(
+    observed["selectedModel"],
+    probeModel,
+    "Consumer probe selected a different model",
+  );
   assert.ok(
-    realpathSync.native(string(observed.packageDir)) === realpathSync.native(host.packageDir),
+    realpathSync.native(string(observed["packageDir"])) === realpathSync.native(host.packageDir),
     "Consumer probe loaded a different package directory",
   );
-  assert.equal(observed.version, host.version);
-  assert.equal(observed.indexSha256, host.indexSha256);
-  assert.equal(observed.cliSha256, host.cliSha256);
+  assert.equal(observed["version"], host.version);
+  assert.equal(observed["indexSha256"], host.indexSha256);
+  assert.equal(observed["cliSha256"], host.cliSha256);
   return observed;
 }
 
 /** @param {unknown} observation @param {string} key */
 export function resourceNames(observation, key) {
   return readArray(readRecord(observation)[key])
-    .map((value) => (typeof value === "string" ? value : string(readRecord(value).name)))
+    .map((value) => (typeof value === "string" ? value : string(readRecord(value)["name"])))
     .sort();
 }

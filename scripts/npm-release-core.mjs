@@ -1,32 +1,27 @@
-import {
-  isRecord,
-  normalizeRepoUrl,
-  NPM_REGISTRY,
-  readArray,
-  readRecord,
-  records,
-  string,
-} from "./common.mjs";
+import { normalizeRepoUrl, NPM_REGISTRY } from "./npm-registry.mjs";
+import { isRecord, readArray, readRecord, records, string } from "./validation.mjs";
 import assert from "node:assert/strict";
 
 /** @param {unknown} value @param {string} name */
 export function registryData(value, name) {
   const data = readRecord(value);
-  assert.equal(data.name, name);
+  assert.equal(data["name"], name);
   assert.ok(
-    records(data.maintainers ?? []).some((maintainer) => maintainer.name === "fitchmultz"),
+    records(data["maintainers"] ?? []).some((maintainer) => maintainer["name"] === "fitchmultz"),
     "npm package is not maintained by fitchmultz",
   );
-  const versions = readRecord(data.versions ?? {});
-  const tag = readRecord(data["dist-tags"] ?? {}).latest;
+  const versions = readRecord(data["versions"] ?? {});
+  const tag = readRecord(data["dist-tags"] ?? {})["latest"];
   const latest = typeof tag === "string" && Object.hasOwn(versions, tag) ? tag : undefined;
   return { versions, latest };
 }
 
 /** @param {unknown} value @returns {string | undefined} */
 export function publishedIntegrity(value) {
-  return isRecord(value) && isRecord(value.dist) && typeof value.dist.integrity === "string"
-    ? value.dist.integrity
+  return isRecord(value) &&
+    isRecord(value["dist"]) &&
+    typeof value["dist"]["integrity"] === "string"
+    ? value["dist"]["integrity"]
     : undefined;
 }
 
@@ -43,11 +38,11 @@ function optionalBoolean(value, field) {
 export function githubRelease(value) {
   const release = readRecord(value);
   return {
-    tag_name: string(release.tag_name),
-    draft: optionalBoolean(release.draft, "draft"),
-    prerelease: optionalBoolean(release.prerelease, "prerelease"),
-    body: string(release.body ?? ""),
-    assets: records(release.assets ?? []),
+    tag_name: string(release["tag_name"]),
+    draft: optionalBoolean(release["draft"], "draft"),
+    prerelease: optionalBoolean(release["prerelease"], "prerelease"),
+    body: string(release["body"] ?? ""),
+    assets: records(release["assets"] ?? []),
   };
 }
 
@@ -108,28 +103,32 @@ const forbiddenPublishKeys = new Set([
   "ignore-scripts",
 ]);
 
-/** @param {import("./common.mjs").FleetEntry|undefined} entry @param {string} repository @param {Record<string,unknown>} manifest */
+/** @param {import("./fleet.mjs").FleetEntry|undefined} entry @param {string} repository @param {Record<string,unknown>} manifest */
 export function identity(entry, repository, manifest) {
   assert.ok(
     entry?.npmPackage !== undefined && entry.npmPackage !== "" && entry.npmRelease === "automatic",
     "Repository has no enabled, owned npm release channel",
   );
-  assert.equal(manifest.name, entry.npmPackage, "Package name differs from the owned npm channel");
+  assert.equal(
+    manifest["name"],
+    entry.npmPackage,
+    "Package name differs from the owned npm channel",
+  );
   assert.ok(
-    manifest.private === undefined || manifest.private === false,
+    manifest["private"] === undefined || manifest["private"] === false,
     "Private packages cannot be released",
   );
-  versionParts(manifest.version);
+  versionParts(manifest["version"]);
   const url =
-    typeof manifest.repository === "string"
-      ? manifest.repository
-      : readRecord(manifest.repository ?? {}).url;
+    typeof manifest["repository"] === "string"
+      ? manifest["repository"]
+      : readRecord(manifest["repository"] ?? {})["url"];
   assert.ok(
     normalizeRepoUrl(string(url, "Package repository identity differs from its caller")) ===
       `https://github.com/${repository}`,
     "Package repository identity differs from its caller",
   );
-  const config = readRecord(manifest.publishConfig ?? {});
+  const config = readRecord(manifest["publishConfig"] ?? {});
   /** @param {Record<string,unknown>|readonly unknown[]} object */
   function inspect(object) {
     for (const [key, value] of Object.entries(object)) {
@@ -155,18 +154,18 @@ export function identity(entry, repository, manifest) {
   }
   inspect(config);
   assert.ok(
-    config.tag === undefined || config.tag === "latest",
+    config["tag"] === undefined || config["tag"] === "latest",
     "Only the latest channel is automated",
   );
   assert.ok(
-    config.access === undefined || config.access === "public",
+    config["access"] === undefined || config["access"] === "public",
     "Only public publishing is allowed",
   );
   assert.ok(
-    config.provenance === undefined || config.provenance === true,
+    config["provenance"] === undefined || config["provenance"] === true,
     "Automatic releases require npm provenance",
   );
-  return { name: entry.npmPackage, version: string(manifest.version) };
+  return { name: entry.npmPackage, version: string(manifest["version"]) };
 }
 
 /** @param {string} source */

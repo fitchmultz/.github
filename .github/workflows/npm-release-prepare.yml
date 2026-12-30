@@ -46,6 +46,16 @@ jobs:
       receipt-sha256: ${{ steps.select.outputs.receipt-sha256 }}
       attempt: ${{ github.run_attempt }}
     steps:
+      - name: Validate automation ref
+        env:
+          LC_ALL: C
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+        shell: bash
+        run: |
+          if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
+            printf 'AUTOMATION_REF must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -117,10 +127,16 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /scripts/apt-install.sh
+            /scripts/apt_wait_locks.py
             /scripts/checkout-fork-temp.sh
-            /scripts/common.mjs
+            /scripts/fleet.mjs
+            /scripts/json-io.mjs
+            /scripts/npm-registry.mjs
             /scripts/pack-fork.mjs
+            /scripts/process.mjs
             /scripts/setup-linux-dns.sh
+            /scripts/validation.mjs
+            /scripts/workspace.mjs
           sparse-checkout-cone-mode: false
       - name: Check out the pinned fork in runner temp
         env:
@@ -156,7 +172,7 @@ jobs:
           SCRIPTS_ROOT: *workflow-scripts-root
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ inputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/common.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
+          key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ inputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/fleet.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/json-io.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/npm-registry.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/process.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/validation.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/workspace.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
       - name: Use the reviewed automation npm
         if: steps.package-cache.outputs.cache-hit != 'true'
         run: |

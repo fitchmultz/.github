@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   lstatSync,
@@ -14,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { drainStream, installDarwinMvShim, writeTool } from "./shell-test-helpers.mjs";
@@ -743,29 +745,71 @@ await test("falls through when dpkg-query exits 0 with empty stdout", (t) => {
 });
 
 for (const [signal, expectedCode] of /** @type {const} */ ([
-  ["HUP", 129],
-  ["INT", 130],
-  ["TERM", 143],
+  ["SIGHUP", 129],
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
 ])) {
-  await test(`cleans up staged ubuntu.sources temp file and exits ${expectedCode} on SIG${signal}`, (t) => {
-    const h = harness(t, { systemd: false, hosted: true });
-    const stagedFile = join(h.root, "staged-path");
-    writeTool(
-      h.bin,
-      "tee",
-      `[ -f "$2" ]
-printf '%s\\n' "$2" > "${stagedFile}"
-kill -s ${signal} "$PPID"
-exit 0`,
-    );
+  for (const tool of ["python3", "tee"]) {
+    await test(
+      `reaps live ${tool} child and exits ${expectedCode} on external ${signal}`,
+      { timeout: 5_000 },
+      async (t) => {
+        const h = harness(t, { systemd: false, hosted: true });
+        writeTool(
+          h.bin,
+          tool,
+          `[ -f "$${tool === "python3" ? 1 : 2}" ]
+printf 'ready %s\\n' "$$" >&2
+exec sleep 60`,
+        );
 
-    const result = h.run("zstd");
-    assert.equal(result.signal, null, result.stderr);
-    assert.equal(result.status, expectedCode, result.stderr);
-    const stagedPath = readFileSync(stagedFile, "utf8").trim();
-    assert.notEqual(stagedPath, "");
-    assert.equal(existsSync(stagedPath), false);
-    assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), []);
-    assert.deepEqual(h.events(), []);
-  });
+        const child = spawn("bash", [script, "zstd"], { env: h.env, stdio: "pipe" });
+        const lines = createInterface({ input: child.stderr });
+        /** @type {number | undefined} */
+        let toolPid;
+        t.after(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGKILL");
+          }
+          if (toolPid !== undefined) {
+            try {
+              process.kill(toolPid, "SIGKILL");
+            } catch (error) {
+              assert.ok(error instanceof Error && "code" in error);
+              assert.equal(error.code, "ESRCH");
+            }
+          }
+          lines.close();
+        });
+
+        for await (const line of lines) {
+          const match = /^ready ([1-9]\d*)$/.exec(line);
+          if (match === null) {
+            continue;
+          }
+          const pid = Number(match[1]);
+          toolPid = pid;
+          assert.equal(process.kill(pid, 0), true);
+          const sourcesDir = dirname(h.ubuntuSource);
+          if (tool === "tee") {
+            const [staged, ...rest] = readdirSync(sourcesDir);
+            assert.match(staged ?? "", /^ubuntu\.sources\./);
+            assert.deepEqual(rest, []);
+          }
+          const exited = once(child, "exit");
+          assert.equal(child.kill(signal), true);
+          assert.deepEqual(await exited, [expectedCode, null]);
+          assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+          toolPid = undefined;
+          assert.deepEqual(
+            readdirSync(sourcesDir),
+            tool === "tee" ? [] : ["google-chrome.sources"],
+          );
+          assert.deepEqual(h.events(), []);
+          return;
+        }
+        assert.fail(`${tool} exited before reporting readiness`);
+      },
+    );
+  }
 }

@@ -1,4 +1,4 @@
-import { readRecord } from "../scripts/common.mjs";
+import { readRecord } from "../scripts/validation.mjs";
 import { sourceMarker } from "../scripts/npm-release-core.mjs";
 import {
   changelogHeadings,
@@ -171,7 +171,7 @@ await test("a failed unpublished release can be replaced twice without changing 
   assert.equal(
     readRecord(
       JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${firstReplacement}:package.json`)),
-    ).version,
+    )["version"],
     "4.0.6",
   );
   assert.equal(git(f.root, "--git-dir", f.remote, "merge-base", fixed, firstReplacement), fixed);
@@ -332,7 +332,7 @@ await test("a failed unpublished release can be replaced twice without changing 
   assert.equal(
     readRecord(
       JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${ordinaryBump}:package.json`)),
-    ).version,
+    )["version"],
     "4.0.8",
   );
   assert.match(
@@ -349,13 +349,13 @@ await test("supersession recovers an unpublished release whose workflow conclude
     const s = f.state();
 
     assert.ok(s.runs[0]);
-    s.runs[0].conclusion = "success";
+    s.runs[0]["conclusion"] = "success";
     const runJobs = [
       { name: "plan / plan", status: "completed", conclusion: "success" },
       { name: "Release qualification", status: "completed", conclusion: "success" },
       { name: "release / publish", status: "completed", conclusion: "skipped" },
     ];
-    f.setState({ ...s, jobsByRun: { [String(s.runs[0].id)]: runJobs } });
+    f.setState({ ...s, jobsByRun: { [String(s.runs[0]["id"])]: runJobs } });
   }
   success(
     f.reconcile("workflow_dispatch", ["--supersede-version", "4.0.1", "--supersede-source", bump]),
@@ -365,7 +365,7 @@ await test("supersession recovers an unpublished release whose workflow conclude
   assert.equal(
     readRecord(
       JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${replacement}:package.json`)),
-    ).version,
+    )["version"],
     "4.0.2",
   );
   const changelog = git(f.root, "--git-dir", f.remote, "show", `${replacement}:CHANGELOG.md`);
@@ -445,14 +445,14 @@ await test("workflow_run finalization stops on invalid run_attempt values withou
   const f = fixture(t);
   const bump = failedRelease(f);
   const s = f.state();
-  s.registry["dist-tags"].latest = "4.0.1";
+  s.registry["dist-tags"]["latest"] = "4.0.1";
   s.registry.versions["4.0.1"] = {
     ...s.registry.versions["4.0.0"],
     version: "4.0.1",
     dist: { integrity: "sha512-verified-bytes" },
   };
   s.releases = [
-    ...s.releases.filter((release) => release.tag_name !== "v4.0.1"),
+    ...s.releases.filter((release) => release["tag_name"] !== "v4.0.1"),
     {
       tag_name: "v4.0.1",
       draft: true,
@@ -521,8 +521,8 @@ await test("a published stable release takes priority over a draft and must matc
   const main = f.advance("A queued source change");
   completeRelease(f, bump, "4.0.1", f.first);
   const s = f.state();
-  const stable = s.releases.find((release) => release.tag_name === "v4.0.1");
-  assert.ok(stable && typeof stable.body === "string");
+  const stable = s.releases.find((release) => release["tag_name"] === "v4.0.1");
+  assert.ok(stable && typeof stable["body"] === "string");
   s.releases.unshift({ tag_name: "v4.0.1", draft: true });
   f.setState({ ...s, pageSize: 1 });
   success(f.reconcile("workflow_run"));
@@ -535,7 +535,7 @@ await test("a published stable release takes priority over a draft and must matc
   assert.match(absent.stderr, /Published GitHub release v4\.0\.1 does not match/);
 
   completeRelease(f, bump, "4.0.1", f.first);
-  stable.body = stable.body.replace(sourceMarker(f.first), sourceMarker(main));
+  stable["body"] = stable["body"].replace(sourceMarker(f.first), sourceMarker(main));
   f.setState(s);
   const mismatch = f.reconcile("schedule");
   assert.equal(mismatch.status, 1);
@@ -549,9 +549,9 @@ await test("a published stable release takes priority over a draft and must matc
   ]) {
     completeRelease(f, bump, "4.0.1", f.first);
     const badState = f.state();
-    const publishedRelease = badState.releases.find((release) => release.tag_name === "v4.0.1");
+    const publishedRelease = badState.releases.find((release) => release["tag_name"] === "v4.0.1");
     assert.ok(publishedRelease);
-    publishedRelease.body = badBody;
+    publishedRelease["body"] = badBody;
     f.setState(badState);
     const bad = f.reconcile("schedule");
     assert.equal(bad.status, 1);
@@ -564,7 +564,7 @@ await test("a published stable release takes priority over a draft and must matc
     ...registryAhead.registry.versions["4.0.1"],
     version: "4.0.2",
   };
-  registryAhead.registry["dist-tags"].latest = "4.0.2";
+  registryAhead.registry["dist-tags"]["latest"] = "4.0.2";
   f.setState(registryAhead);
   success(f.reconcile("schedule"));
   assert.match(readFileSync(f.log, "utf8"), /generate-notes previous=v4\.0\.1/);
@@ -759,9 +759,19 @@ await test("pagination parses Link parameters, stays on the initial origin, and 
     outgoing.end(JSON.stringify([path]));
   });
   server.listen(0, "127.0.0.1");
-  t.after(() => {
-    server.close();
-  });
+  t.after(
+    () =>
+      new Promise((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve(undefined);
+          }
+        });
+        server.closeAllConnections();
+      }),
+  );
   await once(server, "listening");
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
@@ -1053,7 +1063,7 @@ await test("Git inspection preserves stderr and signals rather than classifying 
     () => isAncestor(f.writer, f.first, "missing-ref"),
     /merge-base.*missing-ref.*fatal/,
   );
-  const path = process.env.PATH ?? "";
+  const path = process.env["PATH"] ?? "";
   const bin = join(f.root, "bin");
   mkdirSync(bin);
   writeFileSync(
@@ -1068,16 +1078,16 @@ PATH="$ORIGINAL_PATH" exec git "$@"
 `,
     { mode: 0o755 },
   );
-  process.env.ORIGINAL_PATH = path;
-  process.env.PATH = `${bin}:${path}`;
+  process.env["ORIGINAL_PATH"] = path;
+  process.env["PATH"] = `${bin}:${path}`;
   try {
     assert.throws(
       () => versionOnly(f.writer, f.first, f.first),
       /git show .*: SIGTERM: could not read object/,
     );
   } finally {
-    process.env.PATH = path;
-    delete process.env.ORIGINAL_PATH;
+    process.env["PATH"] = path;
+    delete process.env["ORIGINAL_PATH"];
   }
 });
 
@@ -1280,7 +1290,7 @@ await test("reconciliation aborts if the project formatter reverts package-lock.
   const f = fixture(t);
   const originalLock = readFileSync(join(f.writer, "package-lock.json"), "utf8");
   const manifest = read(join(f.writer, "package.json"));
-  manifest.scripts = { format: "node format.cjs" };
+  manifest["scripts"] = { format: "node format.cjs" };
   write(join(f.writer, "package.json"), manifest);
   writeFileSync(
     join(f.writer, "format.cjs"),
@@ -1310,10 +1320,10 @@ await test("manifestAt strips a leading UTF-8 BOM on historical published tags a
   writeFileSync(manifestPath, original);
   f.advance("Post-BOM change");
 
-  assert.equal(manifestAt(f.writer, "v4.0.0", "package.json")?.version, "4.0.0");
+  assert.equal(manifestAt(f.writer, "v4.0.0", "package.json")?.["version"], "4.0.0");
   success(f.reconcile());
   const bump = f.ref("main");
-  assert.equal(manifestAt(f.source, bump, "package.json")?.version, "4.0.1");
+  assert.equal(manifestAt(f.source, bump, "package.json")?.["version"], "4.0.1");
 
   writeFileSync(manifestPath, "{");
   git(f.writer, "add", "package.json");

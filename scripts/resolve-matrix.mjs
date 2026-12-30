@@ -1,24 +1,21 @@
 import fleet from "../fleet.json" with { type: "json" };
 import { minimatch } from "minimatch";
 import assert from "node:assert/strict";
+import { entryFromManifest, fleetLanes, runnerPlatform } from "./fleet.mjs";
+import { appendGitHubOutput, githubHeaders } from "./github-actions.mjs";
 import {
-  appendGitHubOutput,
-  entryFromManifest,
-  fleetLanes,
   FULL_SHA_PATTERN,
-  githubHeaders,
   isRecord,
   present,
   readArray,
   readMatch,
   readRecord,
   REPO_SLUG_PATTERN,
-  runnerPlatform,
-} from "./common.mjs";
+} from "./validation.mjs";
 import { resolveHostTargets } from "./hosts.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
-/** @import { FleetEntry } from "./common.mjs" */
+/** @import { FleetEntry } from "./fleet.mjs" */
 /** @typedef {"auto" | "all" | "linux" | "fleet-pr"} Platforms */
 
 /** @param {readonly FleetEntry[]} inventory @param {string} requested @param {string} host */
@@ -32,7 +29,7 @@ function selectEntries(inventory, requested, host) {
     `No applicable fleet repository: ${requested} (host: ${host})`,
   );
   const byName = new Map(inventory.map((entry) => [`fitchmultz/${entry.repo}`, entry]));
-  const allowUnlisted = process.env.ALLOW_UNLISTED === "true" && names.length === 1;
+  const allowUnlisted = process.env["ALLOW_UNLISTED"] === "true" && names.length === 1;
   return [...new Set(names)].map((name) => {
     const entry = byName.get(name);
     if (entry) {
@@ -83,13 +80,13 @@ function matchesDarwinPath(file, patterns) {
 async function includeDarwin(entry, repository, ref) {
   const { darwinPaths } = entry;
   if (
-    process.env.EVENT !== "pull_request" ||
-    process.env.FLEET_RUN === "true" ||
+    process.env["EVENT"] !== "pull_request" ||
+    process.env["FLEET_RUN"] === "true" ||
     darwinPaths === undefined
   ) {
     return true;
   }
-  const pull = process.env.PR_NUMBER ?? "";
+  const pull = process.env["PR_NUMBER"] ?? "";
   if (!/^[1-9]\d*$/.test(pull)) {
     return true;
   }
@@ -121,8 +118,8 @@ async function pullNeedsDarwin(path, ref, darwinPaths) {
       // The files endpoint is live. Never omit lanes based on an incomplete list or a newer PR.
       const pr = await github(path);
       return (
-        pr.changed_files !== count ||
-        (pr.merge_commit_sha !== ref && readRecord(pr.head).sha !== ref)
+        pr["changed_files"] !== count ||
+        (pr["merge_commit_sha"] !== ref && readRecord(pr["head"])["sha"] !== ref)
       );
     }
   }
@@ -161,7 +158,7 @@ async function platformLanes(entry, host, platforms, repository, ref, hasStatic)
 }
 
 function selectedPlatforms() {
-  const platforms = process.env.PLATFORMS ?? "auto";
+  const platforms = process.env["PLATFORMS"] ?? "auto";
   assert.ok(
     platforms === "auto" ||
       platforms === "all" ||
@@ -175,16 +172,16 @@ function selectedPlatforms() {
 /** @param {Record<string, unknown>} file @param {string} source */
 function readManifest(file, source) {
   assert.ok(
-    typeof file.content === "string" &&
-      file.content.trim() !== "" &&
-      (file.encoding === undefined || file.encoding === "base64"),
+    typeof file["content"] === "string" &&
+      file["content"].trim() !== "" &&
+      (file["encoding"] === undefined || file["encoding"] === "base64"),
     `Invalid package.json content for ${source}`,
   );
   const message = `Invalid package.json for ${source}`;
   /** @type {unknown} */
   let parsed;
   try {
-    parsed = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+    parsed = JSON.parse(Buffer.from(file["content"], "base64").toString("utf8"));
   } catch (error) {
     if (error instanceof SyntaxError) {
       throw new SyntaxError(`${message}: ${error.message}`, { cause: error });
@@ -196,9 +193,9 @@ function readManifest(file, source) {
 
 /** @param {readonly FleetEntry[]} [inventory] */
 export async function resolveMatrix(inventory = fleet) {
-  const requested = process.env.REPOSITORY ?? "";
-  const docsOnly = process.env.DOCS_ONLY === "true";
-  const host = process.env.HOST ?? "both";
+  const requested = process.env["REPOSITORY"] ?? "";
+  const docsOnly = process.env["DOCS_ONLY"] === "true";
+  const host = process.env["HOST"] ?? "both";
   assert.ok(
     host === "both" || host === "official" || host === "fork",
     "Host must be both, official or fork",
@@ -217,32 +214,32 @@ export async function resolveMatrix(inventory = fleet) {
     ? { officialVersion: "", forkRef: "", officialInstallerSha256: "" }
     : await resolveHostTargets({
         host,
-        officialVersion: process.env.OFFICIAL_VERSION,
-        forkRef: process.env.FORK_REF,
-        officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
-        officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
+        officialVersion: process.env["OFFICIAL_VERSION"],
+        forkRef: process.env["FORK_REF"],
+        officialInstallerCache: process.env["PI_OFFICIAL_INSTALLER_CACHE"],
+        officialInstallerSha256: process.env["PI_OFFICIAL_INSTALLER_SHA256"],
       });
-  const sourceRef = process.env.SOURCE_REF;
+  const sourceRef = process.env["SOURCE_REF"];
   const requestedRef = present(sourceRef) ? sourceRef : "main";
   const targets = await Promise.all(
     selected.map(async (rawEntry) => {
       const repository = `fitchmultz/${rawEntry.repo}`;
       const commit = await github(`${repository}/commits/${encodeURIComponent(requestedRef)}`);
       const ref = readMatch(
-        commit.sha,
+        commit["sha"],
         FULL_SHA_PATTERN,
         `Invalid commit SHA for ${repository}@${requestedRef}`,
       );
       const treeMessage = `Invalid tree SHA for ${repository}@${requestedRef}`;
       const tree = readMatch(
-        readRecord(readRecord(commit.commit, treeMessage).tree, treeMessage).sha,
+        readRecord(readRecord(commit["commit"], treeMessage)["tree"], treeMessage)["sha"],
         FULL_SHA_PATTERN,
         treeMessage,
       );
       const file = await github(`${repository}/contents/package.json?ref=${ref}`);
       const manifest = readManifest(file, `${repository}@${ref}`);
       const scripts = readRecord(
-        manifest.scripts ?? {},
+        manifest["scripts"] ?? {},
         `Invalid package.json scripts for ${repository}@${ref}`,
       );
       const entry = "unlisted" in rawEntry ? entryFromManifest(rawEntry.repo, manifest) : rawEntry;

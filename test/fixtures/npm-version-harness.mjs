@@ -1,13 +1,11 @@
 import {
   readObject as read,
-  writeJson as write,
-  readRecord,
-  readArray,
-  records,
-  codingAgent,
-  isolatedEnvironment,
   sha512Sri as integrity,
-} from "../../scripts/common.mjs";
+  writeJson as write,
+} from "../../scripts/json-io.mjs";
+import { codingAgent } from "../../scripts/npm-registry.mjs";
+import { readArray, readRecord, records } from "../../scripts/validation.mjs";
+import { isolatedEnvironment } from "../../scripts/workspace.mjs";
 import { sourceMarker } from "../../scripts/npm-release-core.mjs";
 import { packPackage } from "../../scripts/npm-package.mjs";
 import assert from "node:assert/strict";
@@ -140,17 +138,20 @@ function fixture(
   };
   const state = () => {
     const data = read(statePath);
-    const registry = readRecord(data.registry);
+    const registry = readRecord(data["registry"]);
     const versions = Object.fromEntries(
-      Object.entries(readRecord(registry.versions)).map(([key, value]) => [key, readRecord(value)]),
+      Object.entries(readRecord(registry["versions"])).map(([key, value]) => [
+        key,
+        readRecord(value),
+      ]),
     );
     return {
       ...data,
       registry: { ...registry, versions, "dist-tags": readRecord(registry["dist-tags"]) },
-      releases: records(data.releases),
-      runs: records(data.runs),
-      artifacts: records(data.artifacts ?? []),
-      botCommits: readArray(data.botCommits),
+      releases: records(data["releases"]),
+      runs: records(data["runs"]),
+      artifacts: records(data["artifacts"] ?? []),
+      botCommits: readArray(data["botCommits"]),
     };
   };
   /** @param {Record<string,unknown>} value */
@@ -276,9 +277,9 @@ function completeRelease(f, bump, version, source, sri = `sha512-${version}`) {
       version,
       dist: { integrity: sri },
     };
-    s.registry["dist-tags"].latest = version;
+    s.registry["dist-tags"]["latest"] = version;
     s.releases = [
-      ...s.releases.filter((release) => release.tag_name !== `v${version}`),
+      ...s.releases.filter((release) => release["tag_name"] !== `v${version}`),
       {
         tag_name: `v${version}`,
         draft: false,

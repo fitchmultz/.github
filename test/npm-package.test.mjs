@@ -16,7 +16,9 @@ import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
-import { codingAgent, run, writeJson } from "../scripts/common.mjs";
+import { writeJson } from "../scripts/json-io.mjs";
+import { codingAgent } from "../scripts/npm-registry.mjs";
+import { run } from "../scripts/process.mjs";
 import { hostIdentity } from "../scripts/hosts.mjs";
 import {
   buildPackage,
@@ -333,7 +335,7 @@ await test("packResult validates npm report shape, safe basenames, and case-inse
 function fakeNpm(root, script) {
   const npm = join(root, "npm");
   writeFileSync(npm, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  return { ...process.env, PATH: [root, process.env.PATH ?? ""].join(delimiter) };
+  return { ...process.env, PATH: [root, process.env["PATH"] ?? ""].join(delimiter) };
 }
 
 await test("packPackage deletes rejected tarballs without following reported paths out of the destination", (t) => {
@@ -406,7 +408,7 @@ await test("packPackage forwards invalid npm JSON and names the checkout without
   assert.ok(stdout.mock.calls.some((call) => call.arguments[0] === "{not json}\n"));
 });
 
-await test("buildPackage checks npm configuration and runs the required build and install commands", (t) => {
+await test("buildPackage checks npm configuration and runs the required build and install commands", async (t) => {
   const root = workspace(t);
   const source = join(root, "source");
   mkdirSync(source);
@@ -450,7 +452,7 @@ await test("buildPackage checks npm configuration and runs the required build an
     ["username-only", "test:"],
   ])) {
     writeFileSync(npmrc, `registry=https://${userinfo}@example.invalid/npm\n`);
-    assert.throws(
+    await assert.rejects(
       () => buildPackage(source, join(root, `userinfo-${label}`), host, env),
       /must not contain credentials/,
       label,
@@ -458,7 +460,7 @@ await test("buildPackage checks npm configuration and runs the required build an
   }
   for (const key of ["_authToken", "password", "certfile", "TOKEN"]) {
     writeFileSync(npmrc, `${key}=fixture\n`);
-    assert.throws(
+    await assert.rejects(
       () => buildPackage(source, join(root, `credential-${key}`), host, env),
       /must not contain credentials/,
       key,
@@ -466,20 +468,23 @@ await test("buildPackage checks npm configuration and runs the required build an
   }
   rmSync(npmrc);
   symlinkSync("missing-npmrc", npmrc);
-  assert.throws(
+  await assert.rejects(
     () => buildPackage(source, join(root, "symbolic"), host, env),
     /must be a regular file/,
   );
   rmSync(npmrc);
   mkdirSync(npmrc);
   writeFileSync(join(npmrc, "nested"), "");
-  assert.throws(
+  await assert.rejects(
     () => buildPackage(source, join(root, "directory"), host, env),
     /must be a regular file/,
   );
   rmSync(npmrc, { recursive: true });
   writeFileSync(npmrc, "registry=https://example.invalid:8443/@scope\n");
-  assert.throws(() => buildPackage(source, join(root, "anonymous"), host, env), /npm exited 42/);
+  await assert.rejects(
+    () => buildPackage(source, join(root, "anonymous"), host, env),
+    /npm exited 42/,
+  );
 
   writeJson(join(source, "package.json"), { name: "fixture" });
   const hostRoot = join(root, "host");
@@ -508,7 +513,7 @@ await test("buildPackage checks npm configuration and runs the required build an
   };
   const official = hostIdentity(hostRoot, buildEnv);
   rmSync(argv);
-  buildPackage(source, join(root, "built"), official, buildEnv);
+  await buildPackage(source, join(root, "built"), official, buildEnv);
   assert.deepEqual(readFileSync(argv, "utf8").trimEnd().split("\n"), [
     "ci",
     "--ignore-scripts",

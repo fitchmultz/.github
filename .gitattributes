@@ -1,0 +1,7 @@
+package-lock.json linguist-generated
+.github/readme/qualification.png binary
+test/fixtures/fork-pack/scripts/local-package-install.mjs linguist-vendored
+test/fixtures/fork-pack/scripts/npm-command.mjs linguist-vendored
+test/fixtures/fork-pack/scripts/package-artifacts.mjs linguist-vendored
+test/fixtures/fork-pack/scripts/package-workspaces.mjs linguist-vendored
+test/fixtures/fork-pack/scripts/release-packages.mjs linguist-vendored

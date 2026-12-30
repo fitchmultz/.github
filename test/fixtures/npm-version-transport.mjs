@@ -14,7 +14,7 @@ server.unref();
 
 globalThis.fetch = (input, options) => {
   const url = new URL(input instanceof Request ? input.url : input);
-  if (url.pathname === process.env.FAKE_TRANSPORT_PATH) {
+  if (url.pathname === process.env["FAKE_TRANSPORT_PATH"]) {
     return nativeFetch(
       `http://127.0.0.1:${address.port}${url.pathname}?private=sentinel-query#sentinel-fragment`,
       options,

@@ -82,6 +82,7 @@ function readArgvLog(file) {
 /**
  * @param {import("node:test").TestContext} t
  * @param {{
+ *   os?: string,
  *   arch?: string,
  *   failShaArchive?: string,
  *   blockCurl?: boolean,
@@ -92,6 +93,7 @@ function readArgvLog(file) {
 function harness(
   t,
   {
+    os = "Linux",
     arch = "x86_64",
     failShaArchive = "",
     blockCurl = false,
@@ -125,7 +127,11 @@ function harness(
     bin,
     "uname",
     `printf '%s\\n' "$*" >> "${unameLog}"
-printf '%s\\n' "${arch}"`,
+case "$*" in
+  -s) printf '%s\\n' "${os}" ;;
+  -m) printf '%s\\n' "${arch}" ;;
+  *) exit 99 ;;
+esac`,
   );
 
   if (blockCurl) {
@@ -229,7 +235,7 @@ for (const [arch, family] of /** @type {const} */ ([
     });
     const result = h.run();
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(h.unameCalls(), ["-m"]);
+    assert.deepEqual(h.unameCalls(), ["-s", "-m"]);
 
     const expected = expectedDownloads[family];
     assert.deepEqual(
@@ -337,12 +343,22 @@ await test("downloads and verifies only tools whose PATH probes fail or do not m
   );
 });
 
-await test("fails fast on unsupported architecture with a single uname call and zero curl calls", (t) => {
+await test("rejects non-Linux hosts before checking architecture or downloading tools", (t) => {
+  const h = harness(t, { os: "Darwin" });
+  const result = h.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /requires Linux.*Darwin/);
+  assert.deepEqual(h.unameCalls(), ["-s"]);
+  assert.deepEqual(h.curlCalls(), []);
+  assert.deepEqual(readdirSync(h.runnerTemp), []);
+});
+
+await test("fails fast on unsupported Linux architecture without downloading tools", (t) => {
   const h = harness(t, { arch: "riscv64" });
   const result = h.run();
   assert.equal(result.status, 1);
   assert.equal(result.stderr, "Unsupported Linux architecture: riscv64\n");
-  assert.deepEqual(h.unameCalls(), ["-m"]);
+  assert.deepEqual(h.unameCalls(), ["-s", "-m"]);
   assert.deepEqual(h.curlCalls(), []);
   assert.deepEqual(readdirSync(h.runnerTemp), []);
 });

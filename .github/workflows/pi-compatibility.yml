@@ -83,6 +83,16 @@ jobs:
       official-version: ${{ steps.targets.outputs.officialVersion }}
       official-installer-sha256: ${{ steps.targets.outputs.officialInstallerSha256 }}
     steps:
+      - name: Validate automation ref
+        env:
+          LC_ALL: C
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+        shell: bash
+        run: |
+          if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
+            printf 'AUTOMATION_REF must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -186,11 +196,17 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /scripts/apt-install.sh
+            /scripts/apt_wait_locks.py
             /scripts/checkout-fork-temp.sh
-            /scripts/common.mjs
+            /scripts/fleet.mjs
             /scripts/install-baseline-tools.sh
+            /scripts/json-io.mjs
+            /scripts/npm-registry.mjs
             /scripts/pack-fork.mjs
+            /scripts/process.mjs
             /scripts/setup-linux-dns.sh
+            /scripts/validation.mjs
+            /scripts/workspace.mjs
           sparse-checkout-cone-mode: false
       - &linux-setup
         name: Configure hosted Linux DNS
@@ -220,18 +236,41 @@ jobs:
           INSTALL_ROOT: *workflow-scripts-root
         run: &linux-linters-run bash "$INSTALL_ROOT/scripts/install-baseline-tools.sh"
       - &macos-prerequisites
-        name: Install native offline test prerequisites (macOS)
+        name: Install native offline test prerequisites and verified linters (macOS)
         if: runner.os == 'macOS'
+        shell: bash
         run: |
           missing=()
           command -v fd >/dev/null 2>&1 || missing+=(fd)
           command -v rg >/dev/null 2>&1 || missing+=(ripgrep)
           command -v zstd >/dev/null 2>&1 || missing+=(zstd)
-          command -v actionlint >/dev/null 2>&1 || missing+=(actionlint)
-          command -v shellcheck >/dev/null 2>&1 || missing+=(shellcheck)
           if [ "${#missing[@]}" -gt 0 ]; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"
           fi
+          bin_dir="$(mktemp -d "$RUNNER_TEMP/macos-linters.XXXXXXXX")"
+          cleanup() {
+            trap - EXIT INT TERM
+            rm -f -- "$bin_dir/shellcheck.tar.xz" "$bin_dir/actionlint.tar.gz"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          fetch() {
+            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
+              -o "$1" -- "$2"
+            printf '%s  %s\n' "$3" "$1" | shasum -a 256 -c -
+          }
+          fetch "$bin_dir/shellcheck.tar.xz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.aarch64.tar.xz \
+            4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a
+          fetch "$bin_dir/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_darwin_arm64.tar.gz \
+            aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f
+          tar --no-same-owner -xOf "$bin_dir/shellcheck.tar.xz" shellcheck-v0.12.0/shellcheck > "$bin_dir/shellcheck"
+          tar --no-same-owner -xOf "$bin_dir/actionlint.tar.gz" actionlint > "$bin_dir/actionlint"
+          chmod 755 "$bin_dir/shellcheck" "$bin_dir/actionlint"
+          printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
       - name: Install native skills packages
         if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
         timeout-minutes: 5
@@ -241,18 +280,11 @@ jobs:
       # The renderer and code-smell tooling belongs to the static suite, or to
       # each full check:compat lane for older sources without split contracts.
       - &skills-assets
-        name: Resolve the latest PMD distribution
+        name: Select pinned D2 and PMD archives
         id: skills-assets
         if: &skills-tools runner.os == 'Linux' && matrix.repo == 'pi-agent-skills' && !matrix.hasStatic
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh api repos/pmd/pmd/releases/latest > "$RUNNER_TEMP/release.json"
-          jq -e '[.assets[] | select(.name | startswith("pmd-dist-")) | select(.name | endswith("-bin.zip"))] |
-            if length == 1 then .[0] else error("Expected one PMD binary distribution") end' \
-            "$RUNNER_TEMP/release.json" > "$RUNNER_TEMP/asset.json"
-          digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/asset.json")"
-          echo "pmd=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+          echo "pmd=bbffa3d79e76af8079b2c879ef47d1dff083f42b15384d08b54b15263c077925" >> "$GITHUB_OUTPUT"
           arch="$(dpkg --print-architecture)"
           case "$arch" in
             amd64) d2=8daa31858e841345798c8b1ab54ef815f07b3f4318f39e764784d23178124001 ;;
@@ -271,6 +303,7 @@ jobs:
         name: Verify and install D2 and PMD
         if: *skills-tools
         timeout-minutes: 5
+        shell: bash
         env:
           D2_ARCH: ${{ steps.skills-assets.outputs.arch }}
           D2_SHA: ${{ steps.skills-assets.outputs.d2 }}
@@ -284,22 +317,24 @@ jobs:
           fi
           if [[ ! -f "$dir/pmd.zip" ]]; then
             curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
-              -o "$dir/pmd.zip" -- "$(jq -er .browser_download_url "$RUNNER_TEMP/asset.json")"
+              -o "$dir/pmd.zip" -- https://github.com/pmd/pmd/releases/download/pmd_releases/7.31.0/pmd-dist-7.31.0-bin.zip
           fi
           printf '%s  %s\n' "$D2_SHA" "$dir/d2.tar.gz" "$PMD_SHA" "$dir/pmd.zip" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/d2"
-          tar -xzf "$dir/d2.tar.gz" -C "$RUNNER_TEMP/d2"
+          mkdir -p "$RUNNER_TEMP/d2"
+          tar --no-same-owner -xzf "$dir/d2.tar.gz" -C "$RUNNER_TEMP/d2"
           d2_bin="$(find "$RUNNER_TEMP/d2" -type f -name d2 -print -quit)"
           test -n "$d2_bin"
           sudo install -m 755 "$d2_bin" /usr/local/bin/d2
-          unzip -q "$dir/pmd.zip" -d "$RUNNER_TEMP/code-smells-pmd"
-          bin="$(find "$RUNNER_TEMP/code-smells-pmd" -type f -path '*/bin/pmd' -print -quit)"
+          pmd_dir="$(mktemp -d "$RUNNER_TEMP/code-smells-pmd.XXXXXXXX")"
+          unzip -q "$dir/pmd.zip" -d "$pmd_dir"
+          bin="$(find "$pmd_dir" -type f -path '*/bin/pmd' -print -quit)"
           test -n "$bin"
           dirname "$bin" >> "$GITHUB_PATH"
       - &skills-uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: *skills-tools
         with:
+          version: '0.14.0'
           enable-cache: true
       - &verify-skills
         name: Verify native skills tools before qualification
@@ -405,7 +440,7 @@ jobs:
           SCRIPTS_ROOT: *workflow-scripts-root
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/common.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
+          key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/fleet.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/json-io.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/npm-registry.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/process.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/validation.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/workspace.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
       - name: Cache npm tarballs only when rebuilding the fork
         if: steps.package-cache.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -556,7 +591,7 @@ jobs:
             curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
               -o "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -- "https://github.com/tmux/tmux/releases/download/$TMUX_VERSION/tmux-$TMUX_VERSION.tar.gz"
             echo "fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9  $RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" | sha256sum -c -
-            tar -xzf "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -C "$RUNNER_TEMP"
+            tar --no-same-owner -xzf "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -C "$RUNNER_TEMP"
             (cd "$RUNNER_TEMP/tmux-$TMUX_VERSION" && ./configure --prefix=/usr/local && make -j"$(nproc)")
             install -m 755 "$RUNNER_TEMP/tmux-$TMUX_VERSION/tmux" "$bin_dir/tmux"
           fi
@@ -626,7 +661,7 @@ jobs:
             --host "$HOST" --target "$target" --output "$GITHUB_WORKSPACE/evidence" "${extra[@]}" \
             2>&1 | tee "$GITHUB_WORKSPACE/evidence/qualification.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && (inputs.check-published || toJSON(github.event.repository.private) == 'false')
+        if: ${{ !cancelled() && (inputs.check-published || toJSON(github.event.repository.private) == 'false') }}
         with:
           name: qualification-${{ matrix.repo }}-${{ matrix.label }}-${{ matrix.os }}-${{ matrix.node }}
           path: evidence

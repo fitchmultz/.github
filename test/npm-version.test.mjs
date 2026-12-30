@@ -1,5 +1,6 @@
 import fleet from "../fleet.json" with { type: "json" };
-import { isolatedEnvironment, readRecord } from "../scripts/common.mjs";
+import { readRecord } from "../scripts/validation.mjs";
+import { isolatedEnvironment } from "../scripts/workspace.mjs";
 import { sourceMarker } from "../scripts/npm-release-core.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -42,7 +43,7 @@ await test("formatting reuses the comparison install without importing build out
   writeFileSync(join(modules, "formatter", "index.js"), 'module.exports = "Formatted notes";');
   writeFileSync(join(f.root, "development", "generated.txt"), "build output");
   const manifest = read(join(f.writer, "package.json"));
-  manifest.scripts = { format: "node format.cjs" };
+  manifest["scripts"] = { format: "node format.cjs" };
   write(join(f.writer, "package.json"), manifest);
   writeFileSync(
     join(f.writer, "format.cjs"),
@@ -60,7 +61,7 @@ fs.writeFileSync("integration.txt", "unrelated edit");
 await test("direct release commits apply the project formatter across releases", (t) => {
   const f = fixture(t);
   const manifest = read(join(f.writer, "package.json"));
-  manifest.scripts = { format: "node format.cjs" };
+  manifest["scripts"] = { format: "node format.cjs" };
   write(join(f.writer, "package.json"), manifest);
   writeFileSync(
     join(f.writer, "format.cjs"),
@@ -121,7 +122,10 @@ await test("the signed version commit synchronizes the declared Roam plugin with
     "CHANGELOG.md\npackage-lock.json\npackage.json\nroam/package.json\nroam/plugin.json",
   );
   for (const file of ["package.json", "package-lock.json", plugin, pluginPackage]) {
-    assert.equal(readRecord(JSON.parse(git(f.source, "show", `${bump}:${file}`))).version, "4.0.1");
+    assert.equal(
+      readRecord(JSON.parse(git(f.source, "show", `${bump}:${file}`)))["version"],
+      "4.0.1",
+    );
   }
   assert.equal(
     readFileSync(join(f.source, plugin), "utf8"),
@@ -232,16 +236,16 @@ await test("only declared, versioned plugin files inside the checkout are update
     fragmentNotes: [],
   });
   assert.equal(staged.filter((file) => file === "package.json").length, 1);
-  assert.equal(read(join(f.writer, "plugin.json")).version, "4.0.1");
+  assert.equal(read(join(f.writer, "plugin.json"))["version"], "4.0.1");
   for (const dir of ["roam", "plugins/one", "literal/widget[1]"]) {
-    assert.equal(read(join(f.writer, dir, "plugin.json")).version, "4.0.1");
+    assert.equal(read(join(f.writer, dir, "plugin.json"))["version"], "4.0.1");
   }
-  assert.equal(read(join(f.writer, "roam/package.json")).version, "4.0.1");
+  assert.equal(read(join(f.writer, "roam/package.json"))["version"], "4.0.1");
   assert.deepEqual(read(join(f.writer, "plugins/two/package.json")), { name: "unversioned-pkg" });
-  assert.equal(read(join(f.writer, "plugins/helper/package.json")).version, "1.0.0");
+  assert.equal(read(join(f.writer, "plugins/helper/package.json"))["version"], "1.0.0");
   assert.deepEqual(read(join(f.writer, "plugins/two/plugin.json")), { name: "unversioned" });
   for (const dir of ["literal/widget1", "other", "../outside"]) {
-    assert.equal(read(join(f.writer, dir, "plugin.json")).version, "4.0.0");
+    assert.equal(read(join(f.writer, dir, "plugin.json"))["version"], "4.0.0");
   }
 });
 
@@ -251,7 +255,7 @@ await test("an undeclared plugin.json is ordinary package content", (t) => {
   write(plugin, { version: "4.0.0" });
   const parent = f.advance("Add unrelated manifest");
   success(f.reconcile());
-  assert.equal(read(join(f.source, "plugin.json")).version, "4.0.0");
+  assert.equal(read(join(f.source, "plugin.json"))["version"], "4.0.0");
   write(plugin, { version: "4.0.1" });
   git(f.writer, "commit", "-am", "Change unrelated manifest");
   assert.equal(versionOnly(f.writer, parent, "HEAD"), false);
@@ -270,8 +274,9 @@ await test("manual releases ship current main and queued merges wait for the nex
   const bump = f.ref("main");
   assert.equal(git(f.root, "--git-dir", f.remote, "merge-base", second, bump), second);
   assert.equal(
-    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)))
-      .version,
+    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)))[
+      "version"
+    ],
     "4.0.1",
   );
   assert.equal(
@@ -279,9 +284,9 @@ await test("manual releases ship current main and queued merges wait for the nex
       readRecord(
         readRecord(
           JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package-lock.json`)),
-        ).packages,
+        )["packages"],
       )[""],
-    ).version,
+    )["version"],
     "4.0.1",
   );
   assert.match(
@@ -322,7 +327,7 @@ await test("manual releases ship current main and queued merges wait for the nex
         conclusion: "failure",
       },
     ];
-    s.artifacts = [{ run_id: s.runs[0]?.id, name: `npm-candidate-${bump}`, expired: false }];
+    s.artifacts = [{ run_id: s.runs[0]?.["id"], name: `npm-candidate-${bump}`, expired: false }];
 
     f.setState(s);
   }
@@ -351,7 +356,7 @@ await test("manual releases ship current main and queued merges wait for the nex
   {
     const s = f.state();
     assert.ok(s.artifacts[0]);
-    s.artifacts[0].expired = true;
+    s.artifacts[0]["expired"] = true;
     f.setState(s);
   }
   success(f.reconcile("schedule"));
@@ -393,7 +398,7 @@ await test("manual releases ship current main and queued merges wait for the nex
         run_attempt: 1,
       },
     ];
-    s.artifacts = [{ run_id: s.runs[0]?.id, name: `npm-candidate-${bump}`, expired: false }];
+    s.artifacts = [{ run_id: s.runs[0]?.["id"], name: `npm-candidate-${bump}`, expired: false }];
     s.releases = [
       {
         tag_name: "v4.0.1",
@@ -401,7 +406,7 @@ await test("manual releases ship current main and queued merges wait for the nex
         body: `${sourceMarker(f.first)}\n<!-- pi-npm-release: ${bump} sha512-verified-bytes -->`,
       },
     ];
-    s.registry["dist-tags"].latest = "4.0.1";
+    s.registry["dist-tags"]["latest"] = "4.0.1";
     s.registry.versions["4.0.1"] = {
       ...s.registry.versions["4.0.0"],
       version: "4.0.1",
@@ -499,8 +504,9 @@ await test("manual releases ship current main and queued merges wait for the nex
   const nextBump = f.ref("main");
   assert.notEqual(nextBump, later);
   assert.equal(
-    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${nextBump}:package.json`)))
-      .version,
+    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${nextBump}:package.json`)))[
+      "version"
+    ],
     "4.0.2",
   );
   assert.match(
@@ -530,8 +536,9 @@ await test("concurrent pushes to main during versioning retry cleanly on the fas
   );
   const bump = f.ref("main");
   assert.equal(
-    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)))
-      .version,
+    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)))[
+      "version"
+    ],
     "4.0.1",
   );
   assert.equal(
@@ -565,8 +572,9 @@ await test("an unverified Bot cannot issue a version commit", (t) => {
     "An unsigned Bot commit with a release subject and marker must not halt versioning",
   );
   assert.equal(
-    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${realBump}:package.json`)))
-      .version,
+    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${realBump}:package.json`)))[
+      "version"
+    ],
     "4.0.1",
   );
 });
@@ -590,7 +598,7 @@ await test("nothing is released when main matches the published release apart fr
   assert.equal(f.ref("main"), reverted);
 
   const manifest = read(join(f.writer, "package.json"));
-  manifest.exports = {
+  manifest["exports"] = {
     ".": { default: "./index.cjs", import: "./index.js", types: "./index.d.ts" },
   };
   write(join(f.writer, "package.json"), manifest);
@@ -605,8 +613,9 @@ await test("nothing is released when main matches the published release apart fr
     "Reordered package.json exports conditions must trigger a release",
   );
   assert.equal(
-    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${released}:package.json`)))
-      .version,
+    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${released}:package.json`)))[
+      "version"
+    ],
     "4.0.1",
   );
 });
@@ -614,8 +623,8 @@ await test("nothing is released when main matches the published release apart fr
 await test("the published tarball comparison builds against the verified official host", (t) => {
   const f = fixture(t);
   const manifest = read(join(f.writer, "package.json"));
-  manifest.files = ["index.js"];
-  manifest.scripts = { build: "node build.cjs" };
+  manifest["files"] = ["index.js"];
+  manifest["scripts"] = { build: "node build.cjs" };
   write(join(f.writer, "package.json"), manifest);
   const index = join(f.writer, "index.js");
   writeFileSync(index, "module.exports = true;\n");
@@ -807,7 +816,7 @@ await test("a package is the published one only when every installed file and ma
       packageDifference(changed, old, join(root, "edit"), process.env),
       "roam/plugin.json differs",
     );
-    assert.equal(packedManifest(next).version, "4.0.1");
+    assert.equal(packedManifest(next)["version"], "4.0.1");
     assert.throws(() => packedManifest(stale), /roam\/plugin\.json/);
     assert.throws(() => packedManifest(stalePkg), /roam\/package\.json/);
     for (const [label, text] of Object.entries({ syntax: "{", shape: "[]" })) {
@@ -927,7 +936,7 @@ await test("release notes keep fenced code intact inside Markdown lists and quot
 await test("changelog.d/*.md fragments sort deterministically, keep README.md, and nest level-2 headings", (t) => {
   const f = fixture(t, { unreleased: false });
   const manifest = read(join(f.writer, "package.json"));
-  manifest.scripts = { format: "node format.cjs" };
+  manifest["scripts"] = { format: "node format.cjs" };
   write(join(f.writer, "package.json"), manifest);
   writeFileSync(
     join(f.writer, "format.cjs"),
@@ -1019,8 +1028,9 @@ await test("a qualified caller versions its package on main", (t) => {
   const head = f.ref("main");
   assert.notEqual(head, f.first);
   assert.equal(
-    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${head}:package.json`)))
-      .version,
+    readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${head}:package.json`)))[
+      "version"
+    ],
     "4.0.1",
   );
   assert.equal(
@@ -1047,8 +1057,9 @@ await test("first automatic release succeeds when the version workflow was insta
       const bump = f.ref("main");
       assert.equal(git(f.root, "--git-dir", f.remote, "merge-base", later, bump), later);
       assert.equal(
-        readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)))
-          .version,
+        readRecord(JSON.parse(git(f.root, "--git-dir", f.remote, "show", `${bump}:package.json`)))[
+          "version"
+        ],
         "4.0.1",
       );
       assert.match(
@@ -1070,7 +1081,7 @@ await test("scheduled reconciliation dispatches npm-release.yml when no draft or
   const logOffset = readFileSync(f.log, "utf8").length;
   const s = f.state();
   s.runs = [];
-  s.releases = s.releases.filter((release) => release.tag_name !== "v4.0.1");
+  s.releases = s.releases.filter((release) => release["tag_name"] !== "v4.0.1");
   f.setState(s);
 
   const dispatched = f.reconcile("schedule");

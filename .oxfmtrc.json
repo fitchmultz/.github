@@ -13,5 +13,12 @@
   "sortPackageJson": true,
   "sortTailwindcss": false,
   "jsdoc": false,
-  "ignorePatterns": ["package-lock.json", "test/fixtures/fork-pack/scripts/**"]
+  "ignorePatterns": [
+    "package-lock.json",
+    "test/fixtures/fork-pack/scripts/local-package-install.mjs",
+    "test/fixtures/fork-pack/scripts/npm-command.mjs",
+    "test/fixtures/fork-pack/scripts/package-artifacts.mjs",
+    "test/fixtures/fork-pack/scripts/package-workspaces.mjs",
+    "test/fixtures/fork-pack/scripts/release-packages.mjs"
+  ]
 }

@@ -17,20 +17,17 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import {
-  codingAgent,
-  FORK_INSTALL_FILES,
-  readRecord,
-  readObject,
-  records,
-  isolatedEnvironment,
-  writeJson,
-} from "../scripts/common.mjs";
+import { readObject, writeJson } from "../scripts/json-io.mjs";
+import { codingAgent } from "../scripts/npm-registry.mjs";
+import { readRecord, records } from "../scripts/validation.mjs";
+import { FORK_INSTALL_FILES, isolatedEnvironment } from "../scripts/workspace.mjs";
 import { prepareHost, verifyForkArtifact } from "../scripts/hosts.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-const hasTypeScript = existsSync(join(repoRoot, "node_modules/typescript/package.json"));
-const testOptions = { skip: !hasTypeScript && "Requires npm ci devDependencies" };
+const hasDevDependencies =
+  existsSync(join(repoRoot, "node_modules/typescript/package.json")) &&
+  existsSync(join(repoRoot, "node_modules/yaml/package.json"));
+const testOptions = { skip: !hasDevDependencies && "Requires npm ci devDependencies" };
 
 await test("pack-fork help prints usage without requiring arguments", () => {
   const cli = fileURLToPath(new URL("../scripts/pack-fork.mjs", import.meta.url));
@@ -56,7 +53,10 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "core.fsmonitor",
     GIT_CONFIG_VALUE_0: "false",
-    ...(process.env.npm_execpath !== undefined ? { npm_execpath: process.env.npm_execpath } : {}),
+    npm_config_offline: "true",
+    ...(process.env["npm_execpath"] !== undefined
+      ? { npm_execpath: process.env["npm_execpath"] }
+      : {}),
   };
   /** @param {string} command @param {string[]} args */
   const exec = (command, args, cwd = root) => {
@@ -128,11 +128,8 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
     version: "9.9.9",
   });
   writeFileSync(join(callerDirectory, "payload.txt"), "must not be packed\n");
-  exec(
-    "npm",
-    ["install", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund"],
-    source,
-  );
+  mkdirSync(join(source, "node_modules"), { recursive: true });
+  symlinkSync(join(repoRoot, "node_modules/yaml"), join(source, "node_modules/yaml"), "dir");
 
   exec("git", ["init", "--quiet", "--initial-branch=main"], source);
   exec(
@@ -207,29 +204,29 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
   exec(process.execPath, [cli, "fork", "artifacts", ref]);
   const receipt = readObject(join(output, "receipt.json"));
   assert.deepEqual(verifyForkArtifact(output), receipt);
-  assert.equal(receipt.ref, ref);
-  assert.equal(receipt.node, process.version);
-  assert.equal(receipt.npm, exec("npm", ["--version"], source));
-  assert.equal(receipt.lockSha256, hash(join(source, "package-lock.json")));
-  assert.equal(receipt.modelDataManifestSha256, hash(join(data, ".manifest.json")));
+  assert.equal(receipt["ref"], ref);
+  assert.equal(receipt["node"], process.version);
+  assert.equal(receipt["npm"], exec("npm", ["--version"], source));
+  assert.equal(receipt["lockSha256"], hash(join(source, "package-lock.json")));
+  assert.equal(receipt["modelDataManifestSha256"], hash(join(data, ".manifest.json")));
   assert.deepEqual(
-    records(receipt.packages).map(({ name, version }) => ({ name, version })),
+    records(receipt["packages"]).map(({ name, version }) => ({ name, version })),
     [{ name: codingAgent, version: "1.2.3" }],
   );
-  const [pkg] = records(receipt.packages);
-  assert.ok(pkg && typeof pkg.file === "string");
-  assert.match(pkg.file, /^tarballs\/earendil-works-pi-coding-agent-1\.2\.3-[a-f0-9]{12}\.tgz$/);
-  const tarball = join(output, pkg.file);
+  const [pkg] = records(receipt["packages"]);
+  assert.ok(pkg && typeof pkg["file"] === "string");
+  assert.match(pkg["file"], /^tarballs\/earendil-works-pi-coding-agent-1\.2\.3-[a-f0-9]{12}\.tgz$/);
+  const tarball = join(output, pkg["file"]);
   const expectedIntegrity = `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`;
-  assert.equal(pkg.sha256, hash(tarball));
-  assert.equal(pkg.integrity, expectedIntegrity);
+  assert.equal(pkg["sha256"], hash(tarball));
+  assert.equal(pkg["integrity"], expectedIntegrity);
   const manifest = readObject(join(output, "manifest.json"));
-  assert.deepEqual(manifest.source, { commit: ref, dirty: false });
-  assert.deepEqual(manifest.packages, [
+  assert.deepEqual(manifest["source"], { commit: ref, dirty: false });
+  assert.deepEqual(manifest["packages"], [
     {
       name: codingAgent,
       version: "1.2.3",
-      tarball: pkg.file,
+      tarball: pkg["file"],
       integrity: expectedIntegrity,
     },
   ]);
@@ -242,22 +239,25 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
     "tarballs",
   ]);
   assert.deepEqual(readFileSync(join(output, "install-lock/package-lock.json")), sourceLockBytes);
-  assert.equal(receipt.artifactManifestSha256, hash(join(output, "manifest.json")));
+  assert.equal(receipt["artifactManifestSha256"], hash(join(output, "manifest.json")));
   assert.deepEqual(
-    Object.keys(readRecord(receipt.installFiles)).sort(),
+    Object.keys(readRecord(receipt["installFiles"])).sort(),
     [...FORK_INSTALL_FILES].sort(),
   );
-  for (const [file, digest] of Object.entries(readRecord(receipt.installFiles))) {
+  for (const [file, digest] of Object.entries(readRecord(receipt["installFiles"]))) {
     assert.equal(hash(join(output, file)), digest);
   }
   const consumerLock = readObject(join(output, "package-lock.json"));
-  const installed = readRecord(consumerLock.packages);
+  const installed = readRecord(consumerLock["packages"]);
   assert.deepEqual(installed["node_modules/fixture-optional"], optional);
   assert.equal(
-    readRecord(installed[`node_modules/${codingAgent}`]).integrity,
-    readRecord(records(manifest.packages)[0]).integrity,
+    readRecord(installed[`node_modules/${codingAgent}`])["integrity"],
+    readRecord(records(manifest["packages"])[0])["integrity"],
   );
-  assert.equal(readRecord(installed[`node_modules/${codingAgent}`]).resolved, `file:./${pkg.file}`);
+  assert.equal(
+    readRecord(installed[`node_modules/${codingAgent}`])["resolved"],
+    `file:./${pkg["file"]}`,
+  );
   assert.equal(readdirSync(join(output, "tarballs")).length, 1);
   assert.equal(
     exec("tar", ["-xOf", tarball, "package/payload.txt"]),
@@ -267,8 +267,8 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
   const packedManifest = readRecord(
     JSON.parse(exec("tar", ["-xOf", tarball, "package/package.json"])),
   );
-  assert.equal(packedManifest.name, codingAgent);
-  assert.equal(packedManifest.version, "1.2.3");
+  assert.equal(packedManifest["name"], codingAgent);
+  assert.equal(packedManifest["version"], "1.2.3");
   assert.equal(exec("git", ["status", "--porcelain"], source), "");
   assert.deepEqual(readdirSync(callerDirectory).sort(), ["package.json", "payload.txt"]);
 
@@ -293,7 +293,7 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
   );
   assert.deepEqual(readFileSync(join(output, "receipt.json")), receiptBytes);
   assert.deepEqual(readFileSync(join(output, "manifest.json")), manifestBytes);
-  assert.equal(hash(tarball), pkg.sha256);
+  assert.equal(hash(tarball), pkg["sha256"]);
   const installedLock = join(output, "package-lock.json");
   const installedLockBytes = readFileSync(installedLock);
   writeFileSync(installedLock, "{}\n");
@@ -421,7 +421,16 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
     const workflowScripts = join(root, "workflow-source/scripts");
     mkdirSync(workflowScripts, { recursive: true });
     cpSync(cli, join(workflowScripts, "pack-fork.mjs"));
-    cpSync(new URL("../scripts/common.mjs", import.meta.url), join(workflowScripts, "common.mjs"));
+    for (const file of [
+      "fleet.mjs",
+      "json-io.mjs",
+      "npm-registry.mjs",
+      "process.mjs",
+      "validation.mjs",
+      "workspace.mjs",
+    ]) {
+      cpSync(new URL(`../scripts/${file}`, import.meta.url), join(workflowScripts, file));
+    }
     exec(process.execPath, [join(workflowScripts, "pack-fork.mjs"), "fork", "sparse", ref]);
     assert.ok(existsSync(join(root, "sparse/receipt.json")));
   });
@@ -429,9 +438,9 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
   await t.test("accepts a packed declaration with a bracketed filename", () => {
     withDeclaration("dist/[id].d.ts", "export type Id = string;", () => {
       exec(process.execPath, [cli, "fork", "bracketed", ref]);
-      const [entry] = records(readObject(join(root, "bracketed", "receipt.json")).packages);
-      assert.ok(entry !== undefined && typeof entry.file === "string");
-      const archive = exec("tar", ["-tf", join(root, "bracketed", entry.file)]);
+      const [entry] = records(readObject(join(root, "bracketed", "receipt.json"))["packages"]);
+      assert.ok(entry !== undefined && typeof entry["file"] === "string");
+      const archive = exec("tar", ["-tf", join(root, "bracketed", entry["file"])]);
       assert.ok(archive.split("\n").includes("package/dist/[id].d.ts"));
     });
   });

@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { codingAgent, sha256Hex, sha512Sri, writeJson } from "../scripts/common.mjs";
+import { sha256Hex, sha512Sri, writeJson } from "../scripts/json-io.mjs";
+import { codingAgent } from "../scripts/npm-registry.mjs";
 
 const verifier = fileURLToPath(new URL("../scripts/npm-release.mjs", import.meta.url));
 const source = "a".repeat(40);

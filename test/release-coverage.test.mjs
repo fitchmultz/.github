@@ -620,13 +620,13 @@ await test("unchanged versions, mismatched lock versions and a different source 
 await test("inspection diagnostics sanitize the message and cause name and code without logging cause contents", async (t) => {
   const { plan, api, pullPath } = fixture(t);
   const token = "private-coverage-token";
-  const previous = process.env.GH_TOKEN;
-  process.env.GH_TOKEN = token;
+  const previous = process.env["GH_TOKEN"];
+  process.env["GH_TOKEN"] = token;
   t.after(() => {
     if (previous === undefined) {
-      delete process.env.GH_TOKEN;
+      delete process.env["GH_TOKEN"];
     } else {
-      process.env.GH_TOKEN = previous;
+      process.env["GH_TOKEN"] = previous;
     }
   });
   const log = t.mock.method(console, "error", () => {});
@@ -674,6 +674,40 @@ async function listen(t, server, host) {
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
   return address.port;
+}
+
+/** @param {import("node:test").TestContext} t @param {string} root @param {import("node:http").RequestListener} handler */
+async function serveHttps(t, root, handler) {
+  const dir = mkdtempSync(join(root, "tls-"));
+  const keyPath = join(dir, "key.pem");
+  const certPath = join(dir, "cert.pem");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=127.0.0.1",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+    ],
+    { timeout: 10_000, stdio: "pipe" },
+  );
+  const port = await listen(
+    t,
+    createHttpsServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, handler),
+    "127.0.0.1",
+  );
+  return { url: `https://127.0.0.1:${port}`, certPath };
 }
 
 /** @param {import("node:test").TestContext} t @param {import("node:http").RequestListener} handler */
@@ -941,7 +975,7 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
   let fullListingPage;
   /** @type {Array<{auth:string|undefined,version:string|string[]|undefined,path:string}>} */
   const githubRequests = [];
-  const github = await serve(t, (request, response) => {
+  const { url: github, certPath } = await serveHttps(t, root, (request, response) => {
     const url = request.url ?? "";
     const path = url.startsWith(prefix) ? url.slice(prefix.length) : url;
     githubRequests.push({
@@ -972,6 +1006,7 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
   const script = fileURLToPath(new URL("../scripts/release-coverage.mjs", import.meta.url));
   const env = {
     ...process.env,
+    NODE_EXTRA_CA_CERTS: certPath,
     TMPDIR: downloadDir,
     GITHUB_REPOSITORY: plan.repository,
     GITHUB_API_URL: github,
@@ -1173,4 +1208,39 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     };
     await assertArtifactFailure(zipLimit);
   });
+
+  await t.test(
+    "CLI rejects non-HTTPS GITHUB_API_URL with exit code 1 before sending bearer credentials",
+    async () => {
+      let leaked = false;
+      const insecure = await serve(t, (_request, response) => {
+        leaked = true;
+        response.writeHead(200).end("{}");
+      });
+      for (const badApiUrl of [
+        insecure,
+        "http://api.github.com",
+        "https://user:pass@api.github.com",
+      ]) {
+        await assert.rejects(
+          promisify(execFile)(process.execPath, [script], {
+            cwd: root,
+            env: { ...env, GITHUB_API_URL: badApiUrl },
+            timeout: 15_000,
+          }),
+          (error) => {
+            assert.ok(error instanceof Error && "code" in error && error.code === 1);
+            assert.ok(
+              "stderr" in error &&
+                typeof error.stderr === "string" &&
+                error.stderr.includes("GITHUB_API_URL must be an HTTPS URL without credentials"),
+            );
+            assert.ok(!error.stderr.includes(token));
+            return true;
+          },
+        );
+      }
+      assert.equal(leaked, false);
+    },
+  );
 });

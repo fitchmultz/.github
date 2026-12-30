@@ -1,6 +1,6 @@
 import { definePlugin } from "@oxlint/plugins";
 
-const typeTest = /\.(?:test|spec)-d\.[cm]?ts$/;
+const typeTest = /\.(?:test|spec)-d\.(?:[cm]?ts|tsx)$/;
 const directive = /^[\s/*]*@ts-(ignore|nocheck|expect-error)(.*)$/i;
 const lineBreak = /\r\n|[\r\n\u2028\u2029]/;
 const violationMessage =
