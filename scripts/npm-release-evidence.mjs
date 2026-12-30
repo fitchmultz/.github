@@ -1,17 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash, hash as digestBytes } from "node:crypto";
-import {
-  cpSync,
-  createReadStream,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { pipeline } from "node:stream/promises";
+import { cpSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  FULL_SHA_PATTERN,
   isRecord,
   readObject,
   readRecord,
@@ -19,6 +11,8 @@ import {
   records,
   run,
   sha256,
+  sha256Hex,
+  sha512Sri,
   string,
   writeJson,
 } from "./common.mjs";
@@ -29,11 +23,15 @@ import {
   parseReleaseMarker,
   versionParts,
 } from "./npm-release-core.mjs";
+import {
+  changelogHeadings,
+  changelogSection,
+  versionHeadingPattern,
+} from "./npm-version-files.mjs";
 
 /** @typedef {ReturnType<typeof import("./npm-release-core.mjs").githubRelease>} Release */
 /** @typedef {(args:string[], options?:import("./common.mjs").RunOptions)=>string} Gh */
 
-const sha40 = /^[a-f0-9]{40}$/;
 const positiveInt = /^[1-9]\d*$/;
 const isoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -58,14 +56,11 @@ function assertRunIdentity() {
 function validateReleaseFilename(value, message = "Invalid release filename") {
   const filename = string(value, message);
   assert.ok(
-    filename !== "" &&
-      basename(filename) === filename &&
+    basename(filename) === filename &&
       filename.endsWith(".tgz") &&
       !filename.startsWith("-") &&
       !filename.startsWith(".") &&
-      !/[/\\*?[\]\x00-\x1f\x7f]/.test(filename) &&
-      filename !== "release.json" &&
-      filename !== "release-notes.md",
+      !/[/\\*?[\]\x00-\x1f\x7f]/.test(filename),
     message,
   );
   return filename;
@@ -77,7 +72,7 @@ function validateArchiveEntry(entry) {
   const relative = entry.slice("package/".length);
   const segments = relative.split("/");
   assert.ok(!segments.includes(".."), `Archive entry contains parent traversal: ${entry}`);
-  return relative;
+  return segments.filter((segment) => segment !== "" && segment !== ".").join("/");
 }
 
 /** @param {string} path */
@@ -100,16 +95,28 @@ function validateDeterministicMember(member) {
   );
 }
 
-/** @param {string} path @returns {Promise<string>} */
-export async function sha256File(path) {
-  const hash = createHash("sha256");
-  await pipeline(createReadStream(path), hash);
-  return hash.digest("hex");
+/** @param {string} path @param {string} message */
+function assertRegularFile(path, message) {
+  assert.ok(lstatSync(path).isFile(), message);
+}
+
+/** @param {NodeJS.ProcessEnv} [env] */
+function withoutTarOptions(env) {
+  const next = { ...(env ?? process.env) };
+  delete next.TAR_OPTIONS;
+  return next;
 }
 
 /** @param {string} rootDir @param {readonly string[]} members @param {string} destination @param {NodeJS.ProcessEnv} env */
 export function deterministicTgz(rootDir, members, destination, env) {
-  const uniqueSorted = [...new Set(members)].sort((a, b) => {
+  const uniqueSorted = [
+    ...new Set(
+      members.map((member) => {
+        validateDeterministicMember(member);
+        return posix.normalize(member);
+      }),
+    ),
+  ].sort((a, b) => {
     if (a < b) {
       return -1;
     }
@@ -117,14 +124,8 @@ export function deterministicTgz(rootDir, members, destination, env) {
   });
   assert.ok(uniqueSorted.length > 0, "Archive must include at least one member");
   for (const member of uniqueSorted) {
-    validateDeterministicMember(member);
-    assert.ok(
-      lstatSync(join(rootDir, member)).isFile(),
-      `Archive member must be a regular file: ${member}`,
-    );
+    assertRegularFile(join(rootDir, member), `Archive member must be a regular file: ${member}`);
   }
-  const tarEnv = { ...env };
-  delete tarEnv.TAR_OPTIONS;
   run(
     "tar",
     [
@@ -144,36 +145,35 @@ export function deterministicTgz(rootDir, members, destination, env) {
       "--",
       ...uniqueSorted,
     ],
-    { cwd: dirname(destination), env: tarEnv, quiet: true },
+    { cwd: dirname(destination), env: withoutTarOptions(env), quiet: true },
   );
 }
 
 /** @param {string} tarball @param {NodeJS.ProcessEnv} [env] */
 export function packedManifest(tarball, env) {
-  const options = { cwd: dirname(tarball), ...(env ? { env } : {}), quiet: true };
+  const options = { cwd: dirname(tarball), env: withoutTarOptions(env), quiet: true };
   const archive = `./${basename(tarball)}`;
   const rawEntries = run("tar", ["-tf", archive], options)
     .split(/\r?\n/)
     .filter((line) => line !== "");
-  const seen = new Set();
+  /** @type {Map<string, string>} */
+  const members = new Map();
   /** @type {string[]} */
   const entries = [];
   for (const entry of rawEntries) {
-    const relative = validateArchiveEntry(entry);
-    const normalized = relative
-      .split("/")
-      .filter((segment) => segment !== "" && segment !== ".")
-      .join("/");
-    assert.ok(!seen.has(normalized), `Duplicate archive entry: ${entry}`);
-    seen.add(normalized);
-    if (relative !== "" && !relative.endsWith("/")) {
-      entries.push(relative);
+    const normalized = validateArchiveEntry(entry);
+    assert.ok(!members.has(normalized), `Duplicate archive entry: ${entry}`);
+    members.set(normalized, entry);
+    if (normalized !== "" && !entry.endsWith("/")) {
+      entries.push(normalized);
     }
   }
   /** @param {string} path */
   const extract = (path) => {
     validateExtractPath(path);
-    return readRecord(JSON.parse(run("tar", ["-xOf", archive, `package/${path}`], options)));
+    const member = members.get(path);
+    assert.ok(member !== undefined, `Missing archive entry: package/${path}`);
+    return readRecord(JSON.parse(run("tar", ["-xOf", archive, member], options)));
   };
   const manifest = extract("package.json");
   const plugins = pluginFiles(manifest, () => entries);
@@ -188,19 +188,16 @@ export function packedManifest(tarball, env) {
 
 /** @param {string} source @param {string} version */
 export function releaseNotes(source, version) {
-  const lines = readFileSync(join(source, "CHANGELOG.md"), "utf8").split(/\r?\n/);
-  const heading = new RegExp(`^##\\s+\\[?v?${version.replaceAll(".", "\\.")}\\]?(?:\\s|$)`);
-  const starts = lines.flatMap((line, index) => (heading.test(line) ? [index] : []));
-  const [start] = starts;
+  const path = join(source, "CHANGELOG.md");
+  assertRegularFile(path, "CHANGELOG.md must be a regular file");
+  const text = readFileSync(path, "utf8");
+  const headings = changelogHeadings(text);
+  const heading = versionHeadingPattern(version);
   assert.ok(
-    starts.length === 1 && start !== undefined,
+    headings.filter(({ line }) => heading.test(line)).length === 1,
     `CHANGELOG.md needs one versioned section for ${version}, not just Unreleased`,
   );
-  const end = lines.findIndex((line, index) => index > start && /^##\s/.test(line));
-  const notes = lines
-    .slice(start + 1, end === -1 ? undefined : end)
-    .join("\n")
-    .trim();
+  const notes = changelogSection(text, headings, heading)?.body.trim() ?? "";
   assert.ok(notes !== "", "Release notes are empty");
   return notes;
 }
@@ -229,14 +226,12 @@ function assertJobTimestamps(job) {
 
 /** @param {Record<string,unknown>[]} pages @param {number} totalJobs */
 function assertJobsTotalCount(pages, totalJobs) {
-  const totalCounts = pages.map((page) => page.total_count).filter((count) => count !== undefined);
-  if (totalCounts.length === 0) {
-    return;
-  }
+  const totalCounts = pages.map((page) => page.total_count);
   assert.ok(
-    totalCounts.every(
-      (count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0,
-    ),
+    pages.length > 0 &&
+      totalCounts.every(
+        (count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0,
+      ),
     "Invalid workflow jobs total_count",
   );
   assert.ok(
@@ -247,20 +242,17 @@ function assertJobsTotalCount(pages, totalJobs) {
 
 /** @param {Record<string,unknown>} candidate @param {string|undefined} expected @param {boolean} legacy */
 function verifyReleaseSource(candidate, expected, legacy) {
+  if (expected !== undefined) {
+    assert.match(expected, FULL_SHA_PATTERN, "Invalid --release-source");
+  }
   if (!legacy || candidate.releaseSource !== undefined) {
     const releaseSource = string(
       candidate.releaseSource,
       "Artifact is missing a valid release source",
     );
-    assert.match(releaseSource, sha40, "Artifact has an invalid release source");
-    if (present(expected)) {
-      assert.match(expected, sha40, "Invalid --release-source");
-    }
+    assert.match(releaseSource, FULL_SHA_PATTERN, "Artifact has an invalid release source");
     assert.equal(releaseSource, expected, "Artifact came from a different release source");
     return releaseSource;
-  }
-  if (present(expected)) {
-    assert.match(expected, sha40, "Invalid --release-source");
   }
   return;
 }
@@ -278,14 +270,14 @@ export function releaseEvidence(repository, entry, values) {
   function sourceIdentity(source) {
     const manifest = identity(readObject(join(source, "package.json")));
     const ref = run("git", ["rev-parse", "HEAD"], { cwd: source, quiet: true }).trim();
-    assert.match(ref, sha40);
+    assert.match(ref, FULL_SHA_PATTERN);
     assert.equal(
       run("git", ["status", "--porcelain"], { cwd: source, quiet: true }).trim(),
       "",
       "Release source must be a clean commit",
     );
     if (values["source-ref"] !== undefined) {
-      assert.match(values["source-ref"], sha40, "Invalid --source-ref");
+      assert.match(values["source-ref"], FULL_SHA_PATTERN, "Invalid --source-ref");
       assert.ok(ref === values["source-ref"], "Release source changed");
     }
     return { manifest, ref };
@@ -293,16 +285,18 @@ export function releaseEvidence(repository, entry, values) {
 
   /** @param {string} directory @param {NodeJS.ProcessEnv} [env] */
   function verifyArtifact(directory, env, currentHosts = true, legacy = false) {
-    const releaseBytes = readFileSync(join(directory, "release.json"));
-    const releaseSha256 = digestBytes("sha256", releaseBytes, "hex");
+    const releasePath = join(directory, "release.json");
+    assertRegularFile(releasePath, "Release receipt must be a regular file");
+    const releaseBytes = readFileSync(releasePath);
+    const releaseSha256 = sha256Hex(releaseBytes);
     const candidate = readRecord(JSON.parse(releaseBytes.toString("utf8")));
     assert.equal(candidate.repository, repository);
     assert.equal(candidate.name, entry?.npmPackage);
     versionParts(candidate.version);
     const source = string(candidate.source);
-    assert.match(source, sha40);
-    if (present(values["source-ref"])) {
-      assert.match(values["source-ref"], sha40, "Invalid --source-ref");
+    assert.match(source, FULL_SHA_PATTERN);
+    if (values["source-ref"] !== undefined) {
+      assert.match(values["source-ref"], FULL_SHA_PATTERN, "Invalid --source-ref");
     }
     assert.equal(
       candidate.source,
@@ -312,18 +306,10 @@ export function releaseEvidence(repository, entry, values) {
     const releaseSource = verifyReleaseSource(candidate, values["release-source"], legacy);
     const filename = validateReleaseFilename(candidate.filename, "Invalid release filename");
     const tarball = join(directory, filename);
-    assert.ok(lstatSync(tarball).isFile(), "Release tarball must be a regular file");
+    assertRegularFile(tarball, "Release tarball must be a regular file");
     const tarballBytes = readFileSync(tarball);
-    assert.equal(
-      digestBytes("sha256", tarballBytes, "hex"),
-      candidate.sha256,
-      "Release tarball checksum changed",
-    );
-    assert.equal(
-      `sha512-${digestBytes("sha512", tarballBytes, "base64")}`,
-      candidate.integrity,
-      "Release tarball integrity changed",
-    );
+    assert.equal(sha256Hex(tarballBytes), candidate.sha256, "Release tarball checksum changed");
+    assert.equal(sha512Sri(tarballBytes), candidate.integrity, "Release tarball integrity changed");
     const manifest = packedManifest(tarball, env);
     identity(manifest);
     assert.ok(
@@ -335,8 +321,10 @@ export function releaseEvidence(repository, entry, values) {
       notes.trim() !== "" && notes === notes.trim(),
       "Release notes are empty or untrimmed",
     );
+    const notesPath = join(directory, "release-notes.md");
+    assertRegularFile(notesPath, "Release notes must be a regular file");
     assert.ok(
-      readFileSync(join(directory, "release-notes.md"), "utf8").trim() === notes,
+      readFileSync(notesPath, "utf8").trim() === notes,
       "Release notes differ from the candidate",
     );
     const hosts = readRecord(candidate.hosts);
@@ -366,6 +354,7 @@ export function releaseEvidence(repository, entry, values) {
     }
     /** @param {string} flavor @param {Record<string,unknown>} host */
     function verifyObservation(flavor, host) {
+      assert.ok(present(host.version), `Missing ${flavor} host version`);
       for (const key of ["indexSha256", "cliSha256", "runtimeLockSha256", "runtimeGraphSha256"]) {
         assert.match(string(host[key] ?? ""), /^[a-f0-9]{64}$/, `Missing ${flavor} ${key}`);
       }
@@ -391,7 +380,7 @@ export function releaseEvidence(repository, entry, values) {
     const official = readRecord(hosts.official);
     const fork = readRecord(readRecord(hosts.fork).provenance ?? {});
     assertOfficialVersion(official.version, "Missing exact official host identity");
-    assert.match(string(fork.ref ?? ""), sha40, "Missing exact fork host identity");
+    assert.match(string(fork.ref ?? ""), FULL_SHA_PATTERN, "Missing exact fork host identity");
     if (!legacy) {
       assert.ok(
         readRecord(official.provenance).version === official.version,
@@ -408,14 +397,14 @@ export function releaseEvidence(repository, entry, values) {
   }
   /** @param {Record<string,unknown>} official @param {Record<string,unknown>} fork */
   function verifySelectedHosts(official, fork) {
-    if (present(values["official-version"])) {
+    if (values["official-version"] !== undefined) {
       assert.equal(
         official.version,
         values["official-version"],
         "Official artifact differs from this run's resolved host",
       );
     }
-    if (present(values["fork-ref"])) {
+    if (values["fork-ref"] !== undefined) {
       assert.equal(
         fork.ref,
         values["fork-ref"],
@@ -441,28 +430,16 @@ export function releaseEvidence(repository, entry, values) {
       repository,
       "Caller repository differs from GITHUB_REPOSITORY",
     );
-    assert.ok(
-      present(values.artifact) &&
-        present(values.fork) &&
-        present(values.output) &&
-        present(values["source-ref"]) &&
-        present(values["release-source"]),
-      "qualify requires --artifact, --fork, --output, --source-ref and --release-source",
-    );
-    assert.match(values["source-ref"], sha40, "qualify requires exact --source-ref");
-    assert.match(values["release-source"], sha40, "qualify requires exact --release-source");
-    assertOfficialVersion(values["official-version"], "qualify requires exact --official-version");
-    assert.match(values["fork-ref"] ?? "", sha40, "qualify requires exact --fork-ref");
+    const { directory, forkDirectory } = candidateInputs("qualify");
+    const destination = resolve(string(values.output));
     const { runId, runAttempt } = assertRunIdentity();
-    const directory = resolve(values.artifact);
     const candidate = verifyArtifact(directory, env);
     assert.equal(
       process.env.GITHUB_SHA,
       candidate.source,
       "Caller commit differs from the verified artifact",
     );
-    verifyFork(resolve(values.fork), candidate);
-    const destination = resolve(values.output);
+    verifyFork(forkDirectory, candidate);
     mkdirSync(destination, { recursive: true });
     writeJson(join(destination, "qualification.json"), {
       schema: 1,
@@ -476,6 +453,7 @@ export function releaseEvidence(repository, entry, values) {
 
   /** @param {string} path @param {Candidate} candidate @param {Gh} gh */
   function verifyQualification(path, candidate, gh) {
+    const { runId, runAttempt } = assertRunIdentity();
     const receipt = readObject(path);
     assert.equal(receipt.schema, 1, "Unexpected release qualification schema");
     assert.equal(
@@ -483,18 +461,14 @@ export function releaseEvidence(repository, entry, values) {
       candidate.source,
       "Qualification came from a different source commit",
     );
-    assert.equal(
-      receipt.run_id,
-      process.env.GITHUB_RUN_ID,
-      "Qualification came from a different workflow run",
-    );
+    assert.equal(receipt.run_id, runId, "Qualification came from a different workflow run");
     assert.match(
       string(receipt.run_attempt ?? ""),
       positiveInt,
       "Qualification has no run attempt",
     );
     assert.ok(
-      BigInt(string(receipt.run_attempt)) <= BigInt(string(process.env.GITHUB_RUN_ATTEMPT)),
+      BigInt(string(receipt.run_attempt)) <= BigInt(runAttempt),
       "Qualification came from a later run attempt",
     );
     assert.equal(receipt.sha256, candidate.sha256, "Qualification tested a different tarball");
@@ -510,7 +484,7 @@ export function releaseEvidence(repository, entry, values) {
         JSON.parse(
           gh([
             "api",
-            `repos/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)}/attempts/${attempt}/jobs?per_page=100`,
+            `repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`,
             "--paginate",
             "--slurp",
           ]),
@@ -522,11 +496,7 @@ export function releaseEvidence(repository, entry, values) {
       assert.equal(jobs.length, 1, "Expected one Release qualification job in the workflow run");
       const [job] = jobs;
       assert.ok(job);
-      assert.equal(
-        String(job.run_id),
-        process.env.GITHUB_RUN_ID,
-        "Qualification job came from a different run",
-      );
+      assert.ok(String(job.run_id) === runId, "Qualification job came from a different run");
       assert.ok(
         String(job.run_attempt) === attempt,
         "Qualification job came from a different attempt",
@@ -541,8 +511,8 @@ export function releaseEvidence(repository, entry, values) {
       assertJobTimestamps(job);
       return job;
     }
-    const current = gate(string(process.env.GITHUB_RUN_ATTEMPT));
-    if (receipt.run_attempt !== process.env.GITHUB_RUN_ATTEMPT) {
+    const current = gate(runAttempt);
+    if (receipt.run_attempt !== runAttempt) {
       const original = gate(string(receipt.run_attempt));
       assert.ok(
         typeof original.runner_id === "number" &&
@@ -570,13 +540,8 @@ export function releaseEvidence(repository, entry, values) {
     const receipts = release.assets.filter((asset) =>
       /^verification-\d+-\d+\.json$/.test(string(asset.name)),
     );
-    for (const receipt of receipts) {
-      assert.ok(
-        typeof receipt.id === "number" && Number.isSafeInteger(receipt.id) && receipt.id > 0,
-        "Invalid GitHub release receipt asset id",
-      );
-      const directory = join(root, `recovery-${String(receipt.id)}`);
-      mkdirSync(directory);
+    /** @param {string} name @param {string} directory */
+    function downloadAsset(name, directory) {
       gh([
         "release",
         "download",
@@ -584,11 +549,21 @@ export function releaseEvidence(repository, entry, values) {
         "--repo",
         repository,
         "--pattern",
-        string(receipt.name),
+        name,
         "--dir",
         directory,
       ]);
-      const receiptPath = join(directory, string(receipt.name));
+      return join(directory, name);
+    }
+    for (const receipt of receipts) {
+      assert.ok(
+        typeof receipt.id === "number" && Number.isSafeInteger(receipt.id) && receipt.id > 0,
+        "Invalid GitHub release receipt asset id",
+      );
+      const directory = join(root, `recovery-${String(receipt.id)}`);
+      mkdirSync(directory);
+      const receiptPath = downloadAsset(string(receipt.name), directory);
+      assertRegularFile(receiptPath, "Saved release receipt must be a regular file");
       assert.equal(
         receipt.digest,
         `sha256:${sha256(receiptPath)}`,
@@ -601,26 +576,16 @@ export function releaseEvidence(repository, entry, values) {
         saved.version !== prepared.version ||
         saved.source !== prepared.source ||
         (saved.releaseSource !== undefined && saved.releaseSource !== prepared.releaseSource) ||
-        !ownsRelease(release, saved.source, string(saved.integrity))
+        typeof saved.integrity !== "string" ||
+        !ownsRelease(release, saved.source, saved.integrity)
       ) {
         continue;
       }
       const filename = validateReleaseFilename(saved.filename, "Invalid saved tarball name");
       const tarball = release.assets.find((asset) => asset.name === filename);
       assert.ok(tarball, "Saved release candidate tarball is missing");
-      gh([
-        "release",
-        "download",
-        release.tag_name,
-        "--repo",
-        repository,
-        "--pattern",
-        filename,
-        "--dir",
-        directory,
-      ]);
-      const tarballPath = join(directory, filename);
-      assert.ok(lstatSync(tarballPath).isFile(), "Saved release tarball must be a regular file");
+      const tarballPath = downloadAsset(filename, directory);
+      assertRegularFile(tarballPath, "Saved release tarball must be a regular file");
       assert.equal(
         tarball.digest,
         `sha256:${sha256(tarballPath)}`,
@@ -660,23 +625,35 @@ export function releaseEvidence(repository, entry, values) {
       "OIDC permission is missing",
     );
     assertRunIdentity();
+    return candidateInputs("publish");
+  }
+
+  /** @param {"qualify" | "publish"} command */
+  function candidateInputs(command) {
+    const qualifies = command === "qualify";
     assert.ok(
       present(values.artifact) &&
         present(values.fork) &&
+        (!qualifies || present(values.output)) &&
         present(values["source-ref"]) &&
         present(values["release-source"]),
-      "publish requires --artifact, --fork, --source-ref and --release-source",
+      `${command} requires --artifact, --fork, ${qualifies ? "--output, " : ""}--source-ref and --release-source`,
     );
-    assert.match(values["source-ref"], sha40, "publish requires exact --source-ref");
-    assert.match(values["release-source"], sha40, "publish requires exact --release-source");
+    const planner = qualifies ? "" : " from this run's planner";
+    assert.match(values["source-ref"], FULL_SHA_PATTERN, `${command} requires exact --source-ref`);
+    assert.match(
+      values["release-source"],
+      FULL_SHA_PATTERN,
+      `${command} requires exact --release-source`,
+    );
     assertOfficialVersion(
       values["official-version"],
-      "publish requires exact --official-version from this run's planner",
+      `${command} requires exact --official-version${planner}`,
     );
     assert.match(
       values["fork-ref"] ?? "",
-      sha40,
-      "publish requires exact --fork-ref from this run's planner",
+      FULL_SHA_PATTERN,
+      `${command} requires exact --fork-ref${planner}`,
     );
     return { directory: resolve(values.artifact), forkDirectory: resolve(values.fork) };
   }

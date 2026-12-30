@@ -1,6 +1,5 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { hash as digestBytes } from "node:crypto";
 import {
   appendFileSync,
   cpSync,
@@ -16,7 +15,9 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkResources, probeCli } from "./cli-probe.mjs";
 import {
+  appendGitHubOutput,
   awaitsFirstPublication,
+  FULL_SHA_PATTERN,
   isolatedEnvironment,
   readObject,
   readRecord,
@@ -25,9 +26,12 @@ import {
   records,
   string,
   githubHeaders,
+  parseJsonResponse,
   errorMessage,
   run,
   sha256,
+  sha256Hex,
+  sha512Sri,
   writeJson,
 } from "./common.mjs";
 import { prepareHost, resolveHostTargets } from "./hosts.mjs";
@@ -49,63 +53,50 @@ import {
   packedManifest,
   releaseEvidence,
   releaseNotes,
-  sha256File,
 } from "./npm-release-evidence.mjs";
 import { history, isVersionCommit } from "./npm-version.mjs";
 import { isAncestor } from "./npm-version-files.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
-/** @typedef {ReturnType<typeof githubRelease>} Release */
-/** @typedef {ReturnType<typeof verifyArtifact>} Candidate */
-/** @typedef {(args:string[], options?:import("./common.mjs").RunOptions)=>string} Gh */
-/** @typedef {(path:string,body?:object,options?:import("./common.mjs").RunOptions)=>unknown} Api */
+/** @typedef {import("./npm-release-evidence.mjs").Release} Release */
+/** @typedef {import("./npm-release-evidence.mjs").Gh} Gh */
+/** @typedef {ReturnType<ReleaseContext["verifyArtifact"]>} Candidate */
+/** @typedef {(path:string,body?:Readonly<Record<string, unknown>>,options?:import("./common.mjs").RunOptions)=>unknown} Api */
 
-const { values, positionals } = parseArgs({
-  allowPositionals: true,
-  options: {
-    source: { type: "string" },
-    repository: { type: "string" },
-    output: { type: "string" },
-    fork: { type: "string" },
-    artifact: { type: "string" },
-    "source-ref": { type: "string" },
-    "release-source": { type: "string" },
-    recovered: { type: "string" },
-    "recovered-sha256": { type: "string" },
-    "recovered-receipt-sha256": { type: "string" },
-    qualification: { type: "string" },
-    "official-version": { type: "string" },
-    "fork-ref": { type: "string" },
-    help: { type: "boolean", short: "h" },
-  },
+// These comparisons check exact values without narrowing the operands' types.
+/** @type {typeof import("node:assert").equal} */
+const assertEqual = assert.equal;
+
+const cliOptions = /** @type {const} */ ({
+  source: { type: "string" },
+  repository: { type: "string" },
+  output: { type: "string" },
+  fork: { type: "string" },
+  artifact: { type: "string" },
+  "source-ref": { type: "string" },
+  "release-source": { type: "string" },
+  recovered: { type: "string" },
+  "recovered-sha256": { type: "string" },
+  "recovered-receipt-sha256": { type: "string" },
+  qualification: { type: "string" },
+  "official-version": { type: "string" },
+  "fork-ref": { type: "string" },
+  help: { type: "boolean", short: "h" },
 });
-const [command] = positionals;
-const repository = values.repository ?? process.env.GITHUB_REPOSITORY ?? "";
-const entry = fleet.find((item) => `fitchmultz/${item.repo}` === repository);
-const {
-  sourceIdentity,
-  publicationInputs,
-  identity,
-  verifyArtifact,
-  verifyFork,
-  verifyQualification,
-  recoverDraft,
-  qualify,
-} = releaseEvidence(repository, entry, values);
+
+/** @typedef {ReturnType<typeof parseArgs<{allowPositionals: true, options: typeof cliOptions}>>["values"]} CliValues */
+/** @typedef {ReturnType<typeof releaseContext>} ReleaseContext */
+/** @param {CliValues} values */
+function releaseContext(values) {
+  const repository = values.repository ?? process.env.GITHUB_REPOSITORY ?? "";
+  const entry = fleet.find((item) => `fitchmultz/${item.repo}` === repository);
+  return { values, repository, entry, ...releaseEvidence(repository, entry, values) };
+}
+
 const VISIBILITY_BUDGET_MS = 900_000;
 const MIN_VISIBILITY_ATTEMPT_MS = 5_000;
 const GH_API_TIMEOUT_MS = 60_000;
 const GH_RELEASE_TIMEOUT_MS = 180_000;
-const sha40 = /^[a-f0-9]{40}$/;
-
-/** @param {Record<string,string>} fields */
-function output(fields) {
-  for (const [key, value] of Object.entries(fields)) {
-    if (present(process.env.GITHUB_OUTPUT)) {
-      appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
-    }
-  }
-}
 
 /** @param {string} cwd @param {NodeJS.ProcessEnv} env @returns {Gh} */
 function createGh(cwd, env) {
@@ -121,8 +112,8 @@ function createGh(cwd, env) {
   };
 }
 
-/** @param {Gh} gh */
-function ghReleases(gh) {
+/** @param {Gh} gh @param {string} repository */
+function ghReleases(gh, repository) {
   return readArray(
     JSON.parse(gh(["api", `repos/${repository}/releases?per_page=100`, "--paginate", "--slurp"])),
   ).flatMap((page) => readArray(page).map(githubRelease));
@@ -145,27 +136,33 @@ function visibilityRemaining(deadline) {
   return remaining;
 }
 
-/** @param {string} url @param {number|undefined} deadline */
+/** @param {URL} url @param {number|undefined} deadline */
 async function visibilityFetch(url, deadline) {
-  const timeoutMs =
-    deadline === undefined
-      ? 30_000
-      : Math.min(30_000, Math.max(MIN_VISIBILITY_ATTEMPT_MS, visibilityRemaining(deadline)));
   try {
+    if (deadline === undefined) {
+      return await releaseFetch("npm", url, { attemptTimeoutMs: 30_000 });
+    }
+    const timeoutMs = Math.min(
+      30_000,
+      Math.max(MIN_VISIBILITY_ATTEMPT_MS, visibilityRemaining(deadline)),
+    );
     return await releaseFetch("npm", url, { signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     if (!(error instanceof Error && error.cause instanceof Error)) {
       throw error;
     }
-    if (deadline !== undefined && error.cause.name === "TimeoutError") {
-      visibilityRemaining(deadline);
+    if (error.cause.name === "TimeoutError") {
+      if (deadline !== undefined) {
+        visibilityRemaining(deadline);
+      }
+      throw error.cause;
     }
-    throw error.cause;
+    throw new Error(`${error.message}: ${error.cause.message}`, { cause: error });
   }
 }
 
-/** @param {ReturnType<typeof registryData>} data */
-function nativeStagingLatest(data) {
+/** @param {ReleaseContext["entry"]} entry @param {ReturnType<typeof registryData>} data */
+function nativeStagingLatest(entry, data) {
   const stub = data.versions["0.0.0-stage"];
   if (data.latest !== "0.0.0-stage" || stub === undefined) {
     return false;
@@ -180,26 +177,31 @@ function nativeStagingLatest(data) {
   );
 }
 
-/** @param {string} name @param {number} [deadline] */
-async function metadata(name, deadline) {
-  const response = await visibilityFetch(`${registry}${encodeURIComponent(name)}`, deadline);
+/** @param {ReleaseContext} context @param {string} name @param {number} [deadline] */
+async function metadata({ entry, identity }, name, deadline) {
+  const url = new URL(encodeURIComponent(name), registry);
+  const response = await visibilityFetch(url, deadline);
   if (response.status === 404 && (deadline !== undefined || awaitsFirstPublication(entry, name))) {
     return null;
   }
   assert.ok(response.ok, `Owned npm package metadata: HTTP ${response.status}`);
-  const data = registryData(await response.json(), name);
+  const data = registryData(
+    parseJsonResponse("npm", "GET", url, response.status, await response.text()),
+    name,
+  );
   const latest = data.latest === undefined ? undefined : data.versions[data.latest];
   if (deadline === undefined) {
     assert.ok(Boolean(latest), "npm latest metadata is missing");
   }
-  if (Boolean(latest) && !(deadline !== undefined && nativeStagingLatest(data))) {
+  if (Boolean(latest) && !(deadline !== undefined && nativeStagingLatest(entry, data))) {
     identity(latest);
   }
   return data;
 }
 
-/** @param {Candidate} candidate @param {unknown} published @param {string} [integrityMessage] */
+/** @param {ReleaseContext["identity"]} identity @param {Candidate} candidate @param {unknown} published @param {string} [integrityMessage] */
 function verifyPublishedBytes(
+  identity,
   candidate,
   published,
   integrityMessage = "Published bytes differ from the verified tarball",
@@ -209,12 +211,10 @@ function verifyPublishedBytes(
   assert.equal(publishedIntegrity(published), candidate.integrity, integrityMessage);
 }
 
-/** @param {Candidate} candidate @param {number} deadline */
-async function verifyExact(candidate, deadline) {
-  const response = await visibilityFetch(
-    `${registry}${encodeURIComponent(candidate.name)}/${candidate.version}`,
-    deadline,
-  );
+/** @param {ReleaseContext["identity"]} identity @param {Candidate} candidate @param {number} deadline */
+async function verifyExact(identity, candidate, deadline) {
+  const url = new URL(`${encodeURIComponent(candidate.name)}/${candidate.version}`, registry);
+  const response = await visibilityFetch(url, deadline);
   if (response.status === 404) {
     return false;
   }
@@ -222,13 +222,17 @@ async function verifyExact(candidate, deadline) {
     response.ok,
     `Published exact-version verification: HTTP ${response.status}; retain the candidate and retry, never unpublish`,
   );
-  verifyPublishedBytes(candidate, await response.json());
+  verifyPublishedBytes(
+    identity,
+    candidate,
+    parseJsonResponse("npm", "GET", url, response.status, await response.text()),
+  );
   return true;
 }
 
-/** @param {Candidate} candidate @param {number} deadline */
-async function pendingVisibility(candidate, deadline) {
-  const data = await metadata(candidate.name, deadline);
+/** @param {ReleaseContext} context @param {Candidate} candidate @param {number} deadline */
+async function pendingVisibility(context, candidate, deadline) {
+  const data = await metadata(context, candidate.name, deadline);
   if (!data) {
     return "package metadata HTTP 404";
   }
@@ -236,12 +240,12 @@ async function pendingVisibility(candidate, deadline) {
   if (published === undefined) {
     return "package version entry missing";
   }
-  verifyPublishedBytes(candidate, published);
+  verifyPublishedBytes(context.identity, candidate, published);
   const { latest } = data;
   if (
     latest !== undefined &&
     Boolean(data.versions[latest]) &&
-    !nativeStagingLatest(data) &&
+    !nativeStagingLatest(context.entry, data) &&
     (latest === candidate.version || newer(latest, candidate.version))
   ) {
     return null;
@@ -249,8 +253,8 @@ async function pendingVisibility(candidate, deadline) {
   return `latest=${latest ?? "missing"}`;
 }
 
-/** @param {Candidate} candidate */
-async function verifyPublication(candidate) {
+/** @param {ReleaseContext} context @param {Candidate} candidate */
+async function verifyPublication(context, candidate) {
   // npm processing has taken over seven minutes in production; allow fifteen minutes inside the twenty-five-minute job.
   const deadline = Date.now() + VISIBILITY_BUDGET_MS;
   let exactVerified = false;
@@ -259,10 +263,10 @@ async function verifyPublication(candidate) {
     let pending;
     try {
       if (!exactVerified) {
-        exactVerified = await verifyExact(candidate, deadline);
+        exactVerified = await verifyExact(context.identity, candidate, deadline);
       }
       pending = exactVerified
-        ? await pendingVisibility(candidate, deadline)
+        ? await pendingVisibility(context, candidate, deadline)
         : "exact version HTTP 404";
     } catch (error) {
       if (error instanceof Error && error.name === "TimeoutError") {
@@ -286,25 +290,24 @@ async function verifyPublication(candidate) {
   }
 }
 
-const headers = githubHeaders();
-/** @param {string} path */
-const github = async (path) => {
-  const response = await releaseFetch(
-    "GitHub",
-    `https://api.github.com/repos/${repository}/${path}`,
-    {
-      headers,
-      signal: AbortSignal.timeout(30_000),
-    },
-  );
+/** @param {string} repository @param {string} path */
+async function github(repository, path) {
+  const url = new URL(`https://api.github.com/repos/${repository}/${path}`);
+  const response = await releaseFetch("GitHub", url, {
+    headers: githubHeaders(),
+    attemptTimeoutMs: 30_000,
+  });
   assert.ok(response.ok, `GitHub ${path}: HTTP ${response.status}`);
-  return response.json();
-};
+  return parseJsonResponse("GitHub", "GET", url, response.status, await response.text());
+}
 
-async function releaseList() {
+/** @param {string} repository */
+async function releaseList(repository) {
   const releases = [];
   for (let page = 1; ; page++) {
-    const items = readArray(await github(`releases?per_page=100&page=${page}`)).map(githubRelease);
+    const items = readArray(await github(repository, `releases?per_page=100&page=${page}`)).map(
+      githubRelease,
+    );
     releases.push(...items);
     if (items.length < 100) {
       break;
@@ -325,12 +328,14 @@ function resumable(draft, ref, existing) {
   );
 }
 
-async function plan() {
+/** @param {ReleaseContext} context */
+async function plan(context) {
+  const { values, repository, sourceIdentity } = context;
   const source = resolve(values.source ?? ".");
   const { manifest, ref } = sourceIdentity(source);
-  const data = await metadata(manifest.name);
+  const data = await metadata(context, manifest.name);
   const existing = data?.versions[manifest.version];
-  const releases = await releaseList();
+  const releases = await releaseList(repository);
   const draft = singleRelease(releases, `v${manifest.version}`);
   const matchingDraft = resumable(draft, ref, existing);
   const bump = await verifiedBump(source);
@@ -338,11 +343,16 @@ async function plan() {
   async function verifiedBump(directory) {
     const [head, parent] = history(directory);
     assert.ok(head);
-    return isVersionCommit(head, parent?.sha, (sha) => github(`commits/${sha}`), directory);
+    return isVersionCommit(
+      head,
+      parent?.sha,
+      (sha) => github(repository, `commits/${sha}`),
+      directory,
+    );
   }
   const candidate = { source: ref, version: manifest.version };
   if (!bump || (!matchingDraft && (existing !== undefined || draft))) {
-    output({ release: "false", ...candidate });
+    appendGitHubOutput({ release: "false", ...candidate });
     console.log(`${manifest.name}@${manifest.version}: no release candidate at ${ref}`);
     return;
   }
@@ -351,7 +361,7 @@ async function plan() {
   }
   releaseNotes(source, manifest.version);
   const hosts = await resolveHostTargets();
-  output({
+  appendGitHubOutput({
     release: "true",
     ...candidate,
     "release-source": bump.source,
@@ -375,20 +385,36 @@ async function isolatedRelease(prefix, execute) {
   }
 }
 
-async function select() {
-  assert.ok(
-    present(values.source) && present(values.output) && present(values["source-ref"]),
-    "select requires --source, --source-ref and --output",
-  );
-  const source = resolve(values.source);
+/** @param {"select" | "prepare"} command @param {string} source @param {ReleaseContext} context */
+function validatedSource(command, source, { values, sourceIdentity }) {
   const { manifest, ref } = sourceIdentity(source);
   const releaseSource = values["release-source"] ?? "";
-  assert.match(releaseSource, sha40, "select requires an exact --release-source");
+  assert.match(
+    releaseSource,
+    FULL_SHA_PATTERN,
+    command === "select"
+      ? "select requires an exact --release-source"
+      : "prepare requires an exact release source",
+  );
   assert.ok(
     isAncestor(source, releaseSource, ref),
     "Release source is not an ancestor of the candidate commit",
   );
-  const notes = releaseNotes(source, manifest.version);
+  return { manifest, ref, releaseSource, notes: releaseNotes(source, manifest.version) };
+}
+
+/** @param {ReleaseContext} context */
+async function select(context) {
+  const { values, repository, recoverDraft } = context;
+  assert.ok(
+    present(values.source) && present(values.output) && present(values["source-ref"]),
+    "select requires --source, --source-ref and --output",
+  );
+  const { manifest, ref, releaseSource, notes } = validatedSource(
+    "select",
+    resolve(values.source),
+    context,
+  );
   assert.ok(
     present(process.env.GH_TOKEN),
     "Selecting a release candidate requires GitHub access to drafts",
@@ -396,15 +422,15 @@ async function select() {
   const destination = resolve(values.output);
   await isolatedRelease("npm-select-", async (root, env) => {
     const gh = createGh(root, { ...env, GH_TOKEN: process.env.GH_TOKEN });
-    const release = singleRelease(ghReleases(gh), `v${manifest.version}`);
-    const data = await metadata(manifest.name);
+    const release = singleRelease(ghReleases(gh, repository), `v${manifest.version}`);
+    const data = await metadata(context, manifest.name);
     const existing = data?.versions[manifest.version];
     if (!release) {
       assert.ok(
         existing === undefined,
         "This version is already published without a matching draft; do not rebuild or republish it",
       );
-      output({ recovered: "false" });
+      appendGitHubOutput({ recovered: "false" });
       console.log(`${manifest.name}@${manifest.version}: preparing a new candidate`);
       return;
     }
@@ -436,10 +462,10 @@ async function select() {
       );
     }
     mkdirSync(destination, { recursive: true });
-    for (const file of ["release.json", "release-notes.md", recovered.candidate.filename]) {
+    for (const file of [recovered.candidate.filename, "release-notes.md", "release.json"]) {
       cpSync(join(recovered.directory, file), join(destination, file));
     }
-    output({
+    appendGitHubOutput({
       recovered: "true",
       sha256: recovered.candidate.sha256,
       "receipt-sha256": recovered.candidate.releaseSha256,
@@ -447,12 +473,16 @@ async function select() {
   });
 }
 
-/** @param {string} version @param {string} notes @param {NodeJS.ProcessEnv} env */
-function validateRecoveredInput(version, notes, env) {
-  if (values.recovered === undefined) {
+/** @param {ReleaseContext} context @param {string} version @param {string} notes @param {NodeJS.ProcessEnv} env */
+function validateRecoveredInput({ values, verifyArtifact }, version, notes, env) {
+  if (
+    values.recovered === undefined &&
+    values["recovered-sha256"] === undefined &&
+    values["recovered-receipt-sha256"] === undefined
+  ) {
     return;
   }
-  assert.ok(values.recovered !== "", "Invalid --recovered directory");
+  assert.ok(present(values.recovered), "Invalid --recovered directory");
   assert.match(
     values["recovered-sha256"] ?? "",
     /^[a-f0-9]{64}$/,
@@ -471,12 +501,14 @@ function validateRecoveredInput(version, notes, env) {
   );
   const saved = verifyArtifact(directory, env, false, true);
   assert.equal(saved.sha256, values["recovered-sha256"], "Selected draft tarball changed");
-  assert.ok(saved.version === version, "Selected draft version differs from the source manifest");
+  assertEqual(saved.version, version, "Selected draft version differs from the source manifest");
   assert.ok(saved.notes === notes, "Saved release notes differ from the exact source");
   return { directory, saved };
 }
 
-async function prepare() {
+/** @param {ReleaseContext} context */
+async function prepare(context) {
+  const { values, repository, identity } = context;
   assert.ok(
     present(values.source) && present(values.output) && present(values.fork),
     "prepare requires --source, --output and --fork",
@@ -485,21 +517,14 @@ async function prepare() {
     versionParts(values["official-version"]);
   }
   if (values["fork-ref"] !== undefined) {
-    assert.match(values["fork-ref"], sha40, "prepare requires exact --fork-ref");
+    assert.match(values["fork-ref"], FULL_SHA_PATTERN, "prepare requires exact --fork-ref");
   }
   const source = resolve(values.source);
   const destination = resolve(values.output);
   const fork = resolve(values.fork);
-  const { manifest, ref } = sourceIdentity(source);
-  const releaseSource = values["release-source"] ?? "";
-  assert.match(releaseSource, sha40, "prepare requires an exact release source");
-  assert.ok(
-    isAncestor(source, releaseSource, ref),
-    "Release source is not an ancestor of the candidate commit",
-  );
-  const notes = releaseNotes(source, manifest.version);
+  const { manifest, ref, releaseSource, notes } = validatedSource("prepare", source, context);
   await isolatedRelease("npm-release-", async (root, env) => {
-    const recovered = validateRecoveredInput(manifest.version, notes, env);
+    const recovered = validateRecoveredInput(context, manifest.version, notes, env);
     const official = await prepareHost(
       join(root, "official", "host"),
       "official",
@@ -507,35 +532,37 @@ async function prepare() {
       env,
     );
     if (values["official-version"] !== undefined) {
-      assert.ok(
-        official.version === values["official-version"],
+      assertEqual(
+        official.version,
+        values["official-version"],
         "Official artifact differs from this run's resolved host",
       );
     }
-    mkdirSync(destination, { recursive: true });
+    const staging = join(root, "candidate");
+    mkdirSync(staging);
     const { filename, hash, integrity } = prepareTarball();
     function prepareTarball() {
       if (recovered !== undefined) {
         const { filename: file, sha256: digest, integrity: sri } = recovered.saved;
-        cpSync(join(recovered.directory, file), join(destination, file));
+        cpSync(join(recovered.directory, file), join(staging, file));
         return { filename: file, hash: digest, integrity: sri };
       }
       const development = join(root, "development");
       buildPackage(source, development, official, env);
       run("npm", ["run", "release:dry-run", "--if-present"], { cwd: development, env });
       run("git", ["diff", "--exit-code"], { cwd: development, env });
-      const packed = packPackage(development, destination, env);
+      const packed = packPackage(development, staging, env);
       assert.equal(packed.name, manifest.name);
       assert.equal(packed.version, manifest.version);
       const file = packed.filename;
-      const packedTarball = join(destination, file);
+      const packedTarball = join(staging, file);
       const bytes = readFileSync(packedTarball);
-      const digest = digestBytes("sha256", bytes, "hex");
-      const sri = `sha512-${digestBytes("sha512", bytes, "base64")}`;
+      const digest = sha256Hex(bytes);
+      const sri = sha512Sri(bytes);
       assert.ok(sri === packed.integrity, "Packed tarball integrity differs");
       return { filename: file, hash: digest, integrity: sri };
     }
-    const tarball = join(destination, filename);
+    const tarball = join(staging, filename);
     const packedPkg = packedManifest(tarball, env);
     identity(packedPkg);
     assert.equal(
@@ -575,8 +602,9 @@ async function prepare() {
         observation: probeCli(host, installed, join(root, flavor, "probe"), env),
       };
     }
-    assert.ok(sha256(tarball) === hash, "Release tarball changed during consumer verification");
-    writeJson(join(destination, "release.json"), {
+    assertEqual(sha256(tarball), hash, "Release tarball changed during consumer verification");
+    writeFileSync(join(staging, "release-notes.md"), `${notes}\n`);
+    writeJson(join(staging, "release.json"), {
       repository,
       source: ref,
       releaseSource,
@@ -588,8 +616,11 @@ async function prepare() {
       notes,
       hosts,
     });
-    writeFileSync(join(destination, "release-notes.md"), `${notes}\n`);
-    output({ sha256: hash, "receipt-sha256": sha256(join(destination, "release.json")) });
+    mkdirSync(destination, { recursive: true });
+    for (const file of [filename, "release-notes.md", "release.json"]) {
+      cpSync(join(staging, file), join(destination, file));
+    }
+    appendGitHubOutput({ sha256: hash, "receipt-sha256": sha256(join(staging, "release.json")) });
     if (present(process.env.GITHUB_STEP_SUMMARY)) {
       appendFileSync(
         process.env.GITHUB_STEP_SUMMARY,
@@ -649,7 +680,7 @@ function existingRef(request, versionTag, source) {
     const visited = new Set();
     while (object.type === "tag") {
       const tagSha = string(object.sha);
-      assert.match(tagSha, sha40, "Invalid annotated tag object SHA");
+      assert.match(tagSha, FULL_SHA_PATTERN, "Invalid annotated tag object SHA");
       assert.ok(
         !visited.has(tagSha) && visited.size < 16,
         "Annotated tag dereference exceeded depth limit or formed a cycle",
@@ -659,8 +690,8 @@ function existingRef(request, versionTag, source) {
     }
     assert.equal(object.type, "commit");
     const commitSha = string(object.sha);
-    assert.match(commitSha, sha40, "Invalid release tag commit SHA");
-    assert.ok(commitSha === source, "Existing release tag points to a different commit");
+    assert.match(commitSha, FULL_SHA_PATTERN, "Invalid release tag commit SHA");
+    assertEqual(commitSha, source, "Existing release tag points to a different commit");
   }
   return found;
 }
@@ -696,7 +727,10 @@ function configureBootstrapAuth(root, baseEnv) {
   return npmEnv;
 }
 
-async function publish() {
+/** @param {ReleaseContext} context */
+async function publish(context) {
+  const { values, repository, publicationInputs, verifyArtifact, verifyFork, verifyQualification } =
+    context;
   const { directory, forkDirectory } = publicationInputs();
   assert.ok(present(process.env.GH_TOKEN), "Publication requires GH_TOKEN");
   await isolatedRelease("npm-publish-", async (root, env) => {
@@ -729,7 +763,7 @@ async function publish() {
     verifyEnvironment(api);
     const tag = `v${candidate.version}`;
 
-    let release = singleRelease(ghReleases(gh), tag);
+    let release = singleRelease(ghReleases(gh, repository), tag);
     if (release) {
       assert.equal(
         release.prerelease,
@@ -741,13 +775,14 @@ async function publish() {
         "Existing GitHub release is not this exact automation candidate; leave it untouched",
       );
     }
-    const data = await metadata(candidate.name);
+    const data = await metadata(context, candidate.name);
     const existing = checkRegistry(data);
     /** @param {Awaited<ReturnType<typeof metadata>>} registryEntry */
     function checkRegistry(registryEntry) {
       const published = registryEntry?.versions[candidate.version];
       if (published !== undefined) {
         verifyPublishedBytes(
+          context.identity,
           candidate,
           published,
           "This version was published with different bytes; never overwrite it",
@@ -768,6 +803,12 @@ async function publish() {
       return published;
     }
     const ref = existingRef(api, tag, candidate.source);
+    if (!ref) {
+      assert.ok(
+        present(process.env.RELEASE_TAG_TOKEN),
+        "Creating a release tag requires RELEASE_TAG_TOKEN",
+      );
+    }
     const npmEnv = data ? { ...runnerEnv } : configureBootstrapAuth(root, runnerEnv);
 
     const forkArchive = join(root, "fork-host.tgz");
@@ -782,14 +823,10 @@ async function publish() {
       forkArchive,
       env,
     );
-    const forkArchiveSha256 = await sha256File(forkArchive);
+    const forkArchiveSha256 = sha256(forkArchive);
     const forkAsset = `fork-host-${forkArchiveSha256}.tgz`;
     renameSync(forkArchive, join(root, forkAsset));
     if (!ref) {
-      assert.ok(
-        present(process.env.RELEASE_TAG_TOKEN),
-        "Creating a release tag requires RELEASE_TAG_TOKEN",
-      );
       const object = api("git/tags", {
         tag,
         message: `${candidate.name} ${candidate.version}`,
@@ -797,7 +834,7 @@ async function publish() {
         type: "commit",
       });
       const createdSha = string(readRecord(object).sha, "Created tag object has no SHA");
-      assert.match(createdSha, sha40, "Created tag object SHA is invalid");
+      assert.match(createdSha, FULL_SHA_PATTERN, "Created tag object SHA is invalid");
       api(
         "git/refs",
         { ref: `refs/tags/${tag}`, sha: createdSha },
@@ -810,7 +847,7 @@ async function publish() {
           tag_name: tag,
           name: `${candidate.name} ${candidate.version}`,
           draft: true,
-          body: `${candidate.notes}\n\n${sourceMarker(candidate.releaseSource ?? candidate.source)}\n${releaseMarker(candidate.source, candidate.integrity)}\n\n[Release verification](https://github.com/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)})\n`,
+          body: `${candidate.notes}\n\n${sourceMarker(string(candidate.releaseSource, "Artifact is missing a valid release source"))}\n${releaseMarker(candidate.source, candidate.integrity)}\n\n[Release verification](https://github.com/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)})\n`,
         }),
       );
     }
@@ -877,7 +914,7 @@ async function publish() {
         },
       );
     }
-    await verifyPublication(candidate);
+    await verifyPublication(context, candidate);
     if (release.draft) {
       gh(["release", "edit", tag, "--repo", repository, "--draft=false"]);
     }
@@ -894,7 +931,8 @@ async function publish() {
   });
 }
 
-try {
+async function main() {
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: cliOptions });
   if (values.help === true) {
     console.log(`Usage: node scripts/npm-release.mjs <plan|select|prepare|verify|qualify|publish> [options]
 
@@ -922,17 +960,28 @@ Exit codes: 0 = success, 1 = invalid input, failed gate, or release failure.`);
       1,
       "Choose plan, select, prepare, verify, qualify, or publish; use --help",
     );
+    const [command] = positionals;
+    const context = releaseContext(values);
+    const { entry, verifyArtifact, qualify } = context;
     assert.ok(entry?.npmRelease === "automatic", "Repository has no enabled npm release channel");
-    if (command === "verify") {
-      assert.match(values["release-source"] ?? "", sha40, "verify requires exact --release-source");
-    }
     if (command === "plan") {
-      await plan();
+      await plan(context);
     } else if (command === "select") {
-      await select();
+      await select(context);
     } else if (command === "prepare") {
-      await prepare();
+      await prepare(context);
     } else if (command === "verify") {
+      assert.match(
+        values["release-source"] ?? "",
+        FULL_SHA_PATTERN,
+        "verify requires exact --release-source",
+      );
+      if (values["official-version"] !== undefined) {
+        versionParts(values["official-version"]);
+      }
+      if (values["fork-ref"] !== undefined) {
+        assert.match(values["fork-ref"], FULL_SHA_PATTERN, "verify requires exact --fork-ref");
+      }
       assert.ok(
         present(values.artifact) && present(values["source-ref"]),
         "verify requires --artifact and --source-ref",
@@ -946,11 +995,15 @@ Exit codes: 0 = success, 1 = invalid input, failed gate, or release failure.`);
         qualify(env);
       });
     } else if (command === "publish") {
-      await publish();
+      await publish(context);
     } else {
       throw new Error("Unknown command; use --help");
     }
   }
+}
+
+try {
+  await main();
 } catch (error) {
   console.error(errorMessage(error));
   process.exitCode = 1;
