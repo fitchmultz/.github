@@ -468,7 +468,8 @@ async function buildGraph(files, projects, output) {
   mkdirSync(staged);
   mkdirSync(sandbox);
   const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
-  for (const file of files) {
+  const sourceFiles = files.filter((file) => !file.split("/").includes("node_modules"));
+  for (const file of sourceFiles) {
     cpSync(join(root, file), join(staged, file), copy);
   }
   sandboxStagedProjects(staged, sandbox, projects);
@@ -477,7 +478,7 @@ async function buildGraph(files, projects, output) {
       .filter((path) => typeof path === "string")
       .map((path) => resolve(root, dirname(project), path)),
   );
-  const dependencies = [...new Set(files.map(dirname))].flatMap((parent) => {
+  const dependencies = [...new Set(sourceFiles.map(dirname))].flatMap((parent) => {
     const modules = join(parent, "node_modules");
     return existsSync(modules) ? dependencyEntries(staged, modules, outputs) : [];
   });
@@ -486,7 +487,6 @@ async function buildGraph(files, projects, output) {
   const hasWorkspaces = dependencies.some(({ source, target }) => source !== target);
   for (const { path, source, target } of dependencies) {
     const destination = join(staged, path);
-    rmSync(destination, { recursive: true, force: true });
     if (hasWorkspaces && source === target && !needsDirectSymlink(staged, source)) {
       cpSync(source, destination, copy);
     } else if (hasWorkspaces && source === target) {

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,7 +17,6 @@ import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/common.mjs";
-import { tsCommentViolation, tsCommentViolations } from "../scripts/oxlint-ts-comments.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const qualityScript = join(repoRoot, "scripts/check-quality.mjs");
@@ -113,66 +113,75 @@ function externalRepoFixture(t) {
     write(file, content);
     execFileSync("git", ["add", "--force", "--", file], { cwd });
   };
-  /** @param {readonly string[]} [args] */
-  const run = (args = []) =>
+  /** @param {readonly string[]} [args] @param {NodeJS.ProcessEnv} [envOverrides] */
+  const run = (args = [], envOverrides = {}) =>
     spawnSync(process.execPath, [qualityScript, ...args], {
       cwd,
-      env: hermeticEnv(),
+      env: hermeticEnv(envOverrides),
       encoding: "utf8",
     });
   return { cwd, write, track, run };
 }
 
-await test("oxlint-ts-comments enforces 10-char boundary, line separators, suffixes, and exact offsets", () => {
-  for (const suffix of [
-    "a.test-d.ts",
-    "a.test-d.mts",
-    "a.test-d.cts",
-    "a.spec-d.ts",
-    "a.spec-d.mts",
-    "a.spec-d.cts",
-  ]) {
-    assert.equal(tsCommentViolation(suffix, " @ts-expect-error 1234567890 "), undefined, suffix);
-    assert.equal(
-      tsCommentViolation(suffix, " @ts-expect-error 123456789"),
-      "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
-      `${suffix} 9-char boundary`,
-    );
-    assert.equal(
-      tsCommentViolation(suffix, " @ts-expect-error   123456789   "),
-      "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
-      `${suffix} trimmed 9-char boundary`,
-    );
-    // 10 Unicode code points (each emoji is 1 code point with /u).
-    assert.equal(tsCommentViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀😀"), undefined);
-    assert.notEqual(tsCommentViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀"), undefined);
-    assert.notEqual(tsCommentViolation(suffix, " @ts-ignore long description here"), undefined);
-    assert.notEqual(tsCommentViolation(suffix, " @ts-nocheck long description here"), undefined);
-    assert.notEqual(tsCommentViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
-  }
-  for (const rejectedFile of [
-    "a.test.ts",
-    "a.spec.ts",
-    "a.test-d.tsx",
-    "a.test-d.js",
-    "a.d.ts",
-    "a.mjs",
-  ]) {
-    assert.notEqual(
-      tsCommentViolation(rejectedFile, " @ts-expect-error valid ten plus chars"),
-      undefined,
-      rejectedFile,
-    );
-  }
-  assert.equal(tsCommentViolation("a.ts", " @ts-check"), undefined);
-  // CRLF and Unicode line separators count as single line breaks for exact line offsets.
-  const crlf = tsCommentViolations("a.ts", " line 0\r\n * @ts-ignore\r\n * line 2");
-  assert.equal(crlf.length, 1);
-  assert.equal(crlf[0]?.lineOffset, 1);
-  const ls = tsCommentViolations("a.ts", " line 0\u2028 * line 1\u2029 * @ts-nocheck");
-  assert.equal(ls.length, 1);
-  assert.equal(ls[0]?.lineOffset, 2);
-});
+await test(
+  "oxlint-ts-comments enforces 10-char boundary, line separators, suffixes, and exact offsets",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  async () => {
+    const { tsCommentViolation, tsCommentViolations } =
+      await import("../scripts/oxlint-ts-comments.mjs");
+    for (const suffix of [
+      "a.test-d.ts",
+      "a.test-d.mts",
+      "a.test-d.cts",
+      "a.spec-d.ts",
+      "a.spec-d.mts",
+      "a.spec-d.cts",
+    ]) {
+      assert.equal(tsCommentViolation(suffix, " @ts-expect-error 1234567890 "), undefined, suffix);
+      assert.equal(
+        tsCommentViolation(suffix, " @ts-expect-error 123456789"),
+        "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
+        `${suffix} 9-char boundary`,
+      );
+      assert.equal(
+        tsCommentViolation(suffix, " @ts-expect-error   123456789   "),
+        "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
+        `${suffix} trimmed 9-char boundary`,
+      );
+      // 10 Unicode code points (each emoji is 1 code point with /u).
+      assert.equal(tsCommentViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀😀"), undefined);
+      assert.notEqual(
+        tsCommentViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀"),
+        undefined,
+      );
+      assert.notEqual(tsCommentViolation(suffix, " @ts-ignore long description here"), undefined);
+      assert.notEqual(tsCommentViolation(suffix, " @ts-nocheck long description here"), undefined);
+      assert.notEqual(tsCommentViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
+    }
+    for (const rejectedFile of [
+      "a.test.ts",
+      "a.spec.ts",
+      "a.test-d.tsx",
+      "a.test-d.js",
+      "a.d.ts",
+      "a.mjs",
+    ]) {
+      assert.notEqual(
+        tsCommentViolation(rejectedFile, " @ts-expect-error valid ten plus chars"),
+        undefined,
+        rejectedFile,
+      );
+    }
+    assert.equal(tsCommentViolation("a.ts", " @ts-check"), undefined);
+    // CRLF and Unicode line separators count as single line breaks for exact line offsets.
+    const crlf = tsCommentViolations("a.ts", " line 0\r\n * @ts-ignore\r\n * line 2");
+    assert.equal(crlf.length, 1);
+    assert.equal(crlf[0]?.lineOffset, 1);
+    const ls = tsCommentViolations("a.ts", " line 0\u2028 * line 1\u2029 * @ts-nocheck");
+    assert.equal(ls.length, 1);
+    assert.equal(ls[0]?.lineOffset, 2);
+  },
+);
 
 await test(
   "quality rejects weakened compiler options in each effective project",
@@ -783,5 +792,33 @@ await test(
     const result = run(["check"]);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(readdirSync(outsideDir).length, 0);
+  },
+);
+
+await test(
+  "buildGraph preserves nonignored nested node_modules without deleting through dependency symlinks",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { cwd, write, track, run } = externalRepoFixture(t);
+    const project = {
+      compilerOptions: { ...baseCompilerOptions, composite: true, rootDir: ".", outDir: "build" },
+      files: ["index.ts"],
+    };
+    track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./app" }] }));
+    track("app/tsconfig.json", JSON.stringify(project));
+    track("app/index.ts", "export const ok: number = 1;\n");
+    write("node_modules/a/package.json", '{"name":"a","version":"1.0.0"}\n');
+    write("node_modules/a/node_modules/b/package.json", '{"name":"b","version":"1.0.0"}\n');
+    write("node_modules/a/node_modules/b/sentinel.txt", "keep\n");
+
+    const result = run(["check"], {
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const nestedDir = join(cwd, "node_modules/a/node_modules/b");
+    assert.equal(lstatSync(nestedDir).isDirectory(), true);
+    assert.equal(lstatSync(nestedDir).isSymbolicLink(), false);
+    assert.equal(readFileSync(join(nestedDir, "sentinel.txt"), "utf8"), "keep\n");
   },
 );
