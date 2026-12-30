@@ -101,6 +101,7 @@ function fullFleetArtifacts(failedRepo) {
  *   selection?: string,
  *   runId?: string,
  *   issuesPages?: unknown[][],
+ *   workflowRuns?: unknown[],
  *   overrides?: Record<string, MockResponseSpec>,
  * }} [options]
  */
@@ -114,6 +115,7 @@ function runCanary(options = {}) {
     selection = "all",
     runId = "123",
     issuesPages = [[]],
+    workflowRuns = [],
     overrides = {},
   } = options;
   const root = mkdtempSync(join(tmpdir(), "pi-canary-harness-"));
@@ -138,6 +140,7 @@ function runCanary(options = {}) {
           import { pathToFileURL } from "node:url";
           const calls = [];
           const issuesPages = ${JSON.stringify(issuesPages)};
+          const workflowRuns = ${JSON.stringify(workflowRuns)};
           const overrides = ${JSON.stringify(overrides)};
           const defaultBranch = ${JSON.stringify(defaultBranch)};
           globalThis.fetch = async (input, init = {}) => {
@@ -166,6 +169,9 @@ function runCanary(options = {}) {
               if (pageMatch !== null) {
                 const pageIndex = Number(pageMatch[1]) - 1;
                 return Response.json(issuesPages[pageIndex] ?? []);
+              }
+              if (url === "https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=" + encodeURIComponent(defaultBranch) + "&status=completed&per_page=100") {
+                return Response.json({ workflow_runs: workflowRuns });
               }
               throw new Error("Unexpected GitHub read: " + url);
             }
@@ -441,6 +447,26 @@ await test("split contracts need static evidence from the tested source and emit
   assert.equal(report().complete, false);
   assert.equal(report({ ...staticPass, source: "another" }).complete, false);
   assert.equal(report(staticPass).complete, true);
+  assert.equal(
+    failureReports(
+      [
+        {
+          repo: pass.repo,
+          lane: "static",
+          flavor: "official",
+          platform: "linux",
+          node: "v26.13.1",
+          source: pass.source,
+          result: "passed",
+        },
+        fork,
+      ],
+      run,
+      inventory,
+    )[0]?.complete,
+    false,
+    "static evidence carrying flavor/platform/node must never satisfy a runtime lane",
+  );
 
   const failedStatic = report({ ...staticPass, result: "failed" });
   assert.equal(failedStatic.failed, true);
@@ -681,6 +707,7 @@ await test("evidence() validates all qualification fields at the parsing boundar
     { ...pass, lane: "" },
     { ...pass, lane: "official\ninjected" },
     { ...pass, lane: "official\r" },
+    { ...pass, lane: "static", flavor: "official" },
     { ...pass, flavor: "custom" },
     { ...pass, flavor: 42 },
     { ...pass, node: "v26.1.0\ninjected" },
@@ -998,6 +1025,7 @@ await test("integration covers 100-item pagination, PR filtering, duplicate supe
     "https://api.github.com/repos/fitchmultz/.github",
     "https://api.github.com/repos/fitchmultz/.github/issues?state=all&per_page=100&page=1",
     "https://api.github.com/repos/fitchmultz/.github/issues?state=all&per_page=100&page=2",
+    "https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=main&status=completed&per_page=100",
   ]);
   for (const call of calls) {
     assert.equal(call.headers["x-github-api-version"], "2022-11-28");
@@ -1228,6 +1256,62 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     ),
   );
 
+  // Clean-pass fleet run watermark: empty issues[] still blocks stale reruns via completed schedule runs.
+  const staleAfterCleanPass = runCanary({
+    artifacts: fullFleetArtifacts("pi-fitch-kit"),
+    conclusion: "failure",
+    runId: "100",
+    issuesPages: [[]],
+    workflowRuns: [{ id: 200, status: "completed", conclusion: "success", event: "schedule" }],
+  });
+  assert.equal(staleAfterCleanPass.result.status, 0, staleAfterCleanPass.result.stderr);
+  assert.deepEqual(
+    staleAfterCleanPass.calls.filter((call) => call.method !== "GET"),
+    [],
+    "stale rerun after a clean passing schedule run must not create or mutate trackers",
+  );
+  assert.match(staleAfterCleanPass.result.stdout, /STALE Pi compatibility: pi-fitch-kit/);
+
+  // Equal run ID against completed schedule run still executes (same-run retry).
+  const equalWorkflowRun = runCanary({
+    artifacts: [
+      { path: "official/qualification.json", data: { ...pass, result: "failed", error: "boom" } },
+      { path: "fork/qualification.json", data: fork },
+    ],
+    conclusion: "failure",
+    selection: "fitchmultz/pi-fitch-kit",
+    runId: "200",
+    issuesPages: [[]],
+    workflowRuns: [{ id: 200, status: "completed", conclusion: "success", event: "schedule" }],
+  });
+  assert.equal(equalWorkflowRun.result.status, 0, equalWorkflowRun.result.stderr);
+  assert.equal(
+    equalWorkflowRun.calls.filter((call) => call.method === "POST").length,
+    1,
+    "equal run ID must remain permitted for same-run retry",
+  );
+
+  // Completed workflow_dispatch runs are not guaranteed full-fleet and must not block unrelated repos.
+  const dispatchDoesNotBlock = runCanary({
+    artifacts: [
+      { path: "official/qualification.json", data: { ...pass, result: "failed", error: "boom" } },
+      { path: "fork/qualification.json", data: fork },
+    ],
+    conclusion: "failure",
+    selection: "fitchmultz/pi-fitch-kit",
+    runId: "100",
+    issuesPages: [[]],
+    workflowRuns: [
+      { id: 200, status: "completed", conclusion: "success", event: "workflow_dispatch" },
+    ],
+  });
+  assert.equal(dispatchDoesNotBlock.result.status, 0, dispatchDoesNotBlock.result.stderr);
+  assert.equal(
+    dispatchDoesNotBlock.calls.filter((call) => call.method === "POST").length,
+    1,
+    "workflow_dispatch runs must not falsely block an unrelated repo",
+  );
+
   // Invalid GITHUB_RUN_ID fails closed before any GitHub API calls.
   for (const badRunId of ["", "0", "-5", "0123", "abc"]) {
     const invalid = runCanary({
@@ -1242,6 +1326,32 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
 });
 
 await test("integration fails closed on unknown repos, invalid CLI args, invalid issue numbers and API errors", () => {
+  // Static artifact specifying flavor fails closed before any GitHub call.
+  const staticWithFlavor = runCanary({
+    artifacts: [
+      {
+        path: "static/qualification.json",
+        data: {
+          repo: "pi-fitch-kit",
+          lane: "static",
+          flavor: "official",
+          platform: "linux",
+          node: "v26.13.1",
+          source: pass.source,
+          result: "passed",
+        },
+      },
+    ],
+    conclusion: "failure",
+    selection: "fitchmultz/pi-fitch-kit",
+  });
+  assert.notEqual(staticWithFlavor.result.status, 0);
+  assert.equal(staticWithFlavor.calls.length, 0);
+  assert.match(
+    staticWithFlavor.result.stderr,
+    /Static qualification artifact must not specify flavor/,
+  );
+
   // Unknown repo in full-fleet run fails before any GitHub call.
   const unknownFull = runCanary({
     artifacts: [{ path: "rogue/qualification.json", data: { ...pass, repo: "not-in-fleet" } }],

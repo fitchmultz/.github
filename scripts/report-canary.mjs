@@ -258,6 +258,10 @@ export function evidence(value) {
   const source = readMatch(item.source, SHA_PATTERN, "Invalid qualification source commit");
   const lane = requiredSingleLine(item.lane, "lane");
   const flavor = optionalFlavor(item.flavor);
+  assert.ok(
+    lane !== "static" || flavor === undefined,
+    "Static qualification artifact must not specify flavor",
+  );
   const node = optionalSingleLine(item.node, "node");
   const platform = optionalSingleLine(item.platform, "platform");
   const phase = optionalSingleLine(item.phase, "phase");
@@ -399,6 +403,7 @@ function isReportComplete(results, entry) {
   return fleetLanes(entry).every(({ host, os, node }) =>
     results.some(
       (result) =>
+        result.lane !== "static" &&
         result.flavor === host &&
         result.platform === runnerPlatform(os) &&
         result.node?.startsWith(`v${node}.`) === true,
@@ -417,7 +422,7 @@ function buildReportBody(repo, results, failures, runUrl) {
   const hosts = [
     ...new Set(
       results
-        .filter((result) => present(result.flavor))
+        .filter((result) => result.lane !== "static" && present(result.flavor))
         .map((result) => `${String(result.flavor)} ${resolveTarget(result.host, result.target)}`),
     ),
   ].sort(compareCodeUnits);
@@ -677,6 +682,52 @@ async function listIssues(github) {
   return entries;
 }
 
+/** @param {unknown} value @returns {bigint} */
+function parseWorkflowRunId(value) {
+  assert.ok(
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+    `Invalid GitHub workflow run id: ${JSON.stringify(value)}`,
+  );
+  return BigInt(value);
+}
+
+/** @param {Record<string, unknown>} run @returns {boolean} */
+function isCompletedFullFleetRun(run) {
+  return (
+    run.status === "completed" &&
+    (run.conclusion === "success" || run.conclusion === "failure") &&
+    (run.event === "schedule" || run.event === "push")
+  );
+}
+
+/**
+ * Resolves the highest completed default-branch full-fleet canary run ID so clean green runs
+ * still establish a monotonic watermark when no issues exist.
+ * @param {GitHubClient} github
+ * @param {unknown} defaultBranch
+ * @returns {Promise<bigint | undefined>}
+ */
+async function latestFleetRunId(github, defaultBranch) {
+  if (!present(defaultBranch)) {
+    return;
+  }
+  const payload = readRecord(
+    await github(
+      `actions/workflows/pi-canary.yml/runs?branch=${encodeURIComponent(defaultBranch)}&status=completed&per_page=100`,
+    ),
+    "Invalid GitHub workflow runs response",
+  );
+  /** @type {bigint | undefined} */
+  let highest;
+  for (const run of records(payload.workflow_runs)) {
+    const id = parseWorkflowRunId(run.id);
+    if (isCompletedFullFleetRun(run) && (highest === undefined || id > highest)) {
+      highest = id;
+    }
+  }
+  return highest;
+}
+
 /**
  * @param {GitHubClient} github
  * @param {Report} report
@@ -797,13 +848,15 @@ async function main() {
   // Resolve the current default branch independently of the trigger's webhook payload.
   const defaultBranch = readRecord(await github("")).default_branch;
   const issues = await listIssues(github);
-  const infraRunId = maxRunId(
+  const issueHighWater = maxRunId(
     ...issues
-      .filter((issue) => markerRepo(issue.body) === "infrastructure")
+      .filter((issue) => markerRepo(issue.body) !== undefined)
       .map((issue) => recordedRunId(issue.body)),
   );
+  const workflowHighWater = await latestFleetRunId(github, defaultBranch);
+  const highWaterRunId = maxRunId(issueHighWater, workflowHighWater);
   for (const report of reports) {
-    await updateReport(github, issues, report, runUrl, currentRunId, infraRunId);
+    await updateReport(github, issues, report, runUrl, currentRunId, highWaterRunId);
   }
   const canRetire =
     selection === "all" &&
@@ -811,7 +864,7 @@ async function main() {
     present(defaultBranch) &&
     process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
   if (canRetire) {
-    await retireRemovedIssues(github, issues, runUrl, currentRunId, infraRunId);
+    await retireRemovedIssues(github, issues, runUrl, currentRunId, highWaterRunId);
   }
 }
 
