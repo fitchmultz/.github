@@ -3,7 +3,6 @@ import { isolatedEnvironment, readRecord } from "../scripts/common.mjs";
 import { sourceMarker } from "../scripts/npm-release-core.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -27,6 +26,7 @@ import {
   integrity,
   officialHostFixture,
   packFixture,
+  rawChangelog,
   read,
   success,
   write,
@@ -34,16 +34,6 @@ import {
 
 const script = fileURLToPath(new URL("../scripts/npm-version.mjs", import.meta.url));
 const repository = "fitchmultz/pi-oracle";
-
-/** @param {ReturnType<typeof fixture>} f */
-function rawChangelog(f, head = f.ref("main")) {
-  const result = spawnSync("git", ["--git-dir", f.remote, "show", `${head}:CHANGELOG.md`], {
-    encoding: "utf8",
-  });
-  success(result);
-  assert.ok(result.stdout.endsWith("\n"), "Reconciled changelog must retain its final LF");
-  return result.stdout;
-}
 
 await test("formatting reuses the comparison install without importing build output or unrelated edits", (t) => {
   const f = fixture(t);
@@ -845,7 +835,7 @@ await test("a package is the published one only when every installed file and ma
     subtest.mock.method(globalThis, "fetch", async () => new Response(bytes));
     const dist = {
       tarball: "https://registry.npmjs.org/pi-oracle/-/pi-oracle-4.0.0.tgz",
-      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+      integrity: integrity(bytes),
     };
     assert.deepEqual(readFileSync(await publishedTarball({ dist }, root)), bytes);
     await assert.rejects(
@@ -853,7 +843,7 @@ await test("a package is the published one only when every installed file and ma
         {
           dist: {
             ...dist,
-            integrity: `sha512-${createHash("sha512").update("other").digest("base64")}`,
+            integrity: integrity(Buffer.from("other")),
           },
         },
         root,
@@ -994,9 +984,11 @@ fs.writeFileSync(path, fs.readFileSync(path, "utf8").replace(/^\\* /gm, "- "));
 });
 
 await test("version automation stays held when a package's required release gates are not wired", () => {
-  for (const { repo: name } of fleet.filter(
+  const gated = fleet.filter(
     (item) => item.npmRelease === "automatic" && item.releaseQualification,
-  )) {
+  );
+  assert.ok(gated.length > 0, "Expected at least one release-qualified npm package in fleet.json");
+  for (const { repo: name } of gated) {
     const result = spawnSync(
       process.execPath,
       [script, "reconcile", "--source", ".", "--app-slug", "pi-durable"],
@@ -1069,4 +1061,41 @@ await test("first automatic release succeeds when the version workflow was insta
       );
     });
   }
+});
+
+await test("scheduled reconciliation dispatches npm-release.yml when no draft or run exists for the pending bump", (t) => {
+  const f = fixture(t);
+  success(f.reconcile());
+  const bump = f.ref("main");
+  const logOffset = readFileSync(f.log, "utf8").length;
+  const s = f.state();
+  s.runs = [];
+  s.releases = s.releases.filter((release) => release.tag_name !== "v4.0.1");
+  f.setState(s);
+
+  const dispatched = f.reconcile("schedule");
+  success(dispatched);
+  assert.match(
+    dispatched.stdout,
+    new RegExp(`Dispatched npm release on main; no run exists for ${bump}`),
+  );
+  assert.match(
+    readFileSync(f.log, "utf8").slice(logOffset),
+    /POST \/repos\/fitchmultz\/pi-oracle\/actions\/workflows\/npm-release\.yml\/dispatches/,
+  );
+});
+
+await test("symlinked CLI entrypoint prints help and reports invalid arguments", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "npm-version-cli-link-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = join(dir, "npm-version-link.mjs");
+  symlinkSync(script, link);
+
+  const help = spawnSync(process.execPath, [link, "--help"], { encoding: "utf8" });
+  success(help);
+  assert.match(help.stdout, /Usage:[\s\S]*npm-version\.mjs reconcile/);
+
+  const invalid = spawnSync(process.execPath, [link, "--bad"], { encoding: "utf8" });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Unknown option/);
 });

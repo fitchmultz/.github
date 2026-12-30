@@ -1,33 +1,40 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempDisposableSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  isolatedEnvironment,
-  readRecord,
-  present,
-  readObject,
-  readArray,
-  records,
-  isRecord,
-  string,
+  appendGitHubOutput,
   errorMessage,
+  FULL_SHA_PATTERN,
+  GITHUB_API_VERSION,
+  githubHeaders,
+  isPositiveSafeInteger,
+  isRecord,
+  isolatedEnvironment,
+  parseJsonResponse,
+  present,
+  readArray,
+  readObject,
+  readRecord,
+  records,
   run,
+  string,
 } from "./common.mjs";
 import { prepareHost } from "./hosts.mjs";
 import { buildPackage, packageDifference, packPackage, publishedTarball } from "./npm-package.mjs";
 import {
-  registryData,
-  publishedIntegrity,
   githubRelease,
   identity,
+  isStableVersion,
   markedSource,
   newer,
+  parseReleaseMarker,
+  publishedIntegrity,
   registry,
+  registryData,
   sourceMarker,
   versionParts,
 } from "./npm-release-core.mjs";
@@ -39,17 +46,16 @@ import { releaseFetch } from "./release-fetch.mjs";
 /** @typedef {(sha:string)=>unknown} InspectCommit */
 /** @typedef {{method?:string,body?:object,token?:string|undefined,paginate?:boolean}} RequestOptions */
 import {
-  treeFragments,
-  treeFileModes,
-  stageVersion,
   formatVersion,
   git,
   isAncestor,
+  manifestAt,
+  stageVersion,
+  treeFileModes,
+  treeFragments,
   versionOnly,
 } from "./npm-version-files.mjs";
-const stable = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const releaseSubject = /^chore\(release\): \S+(?: \(#\d+\))?(?:\r?\n|$)/;
-const commitSha = /^[a-f0-9]{40}$/;
 const attemptTimeoutMs = 30_000;
 /** @param {Recovery} recovery */
 const supersessionMarker = ({ version, source }) =>
@@ -60,9 +66,7 @@ function nextVersion(manifestVersion, publishedVersions, tags) {
     manifestVersion,
     ...publishedVersions,
     ...tags.map((tag) => tag.replace(/^v/, "")),
-  ].filter(
-    (version) => stable.test(version) && version.split(".").map(Number).every(Number.isSafeInteger),
-  );
+  ].filter(isStableVersion);
   assert.ok(versions.length > 0, "No stable version available");
   const latest = versions.reduce((a, b) => (newer(b, a) ? b : a));
   const [major, minor, patch] = versionParts(latest);
@@ -235,23 +239,17 @@ function secureGitHubUrl(url) {
   );
 }
 
-/** @param {string} service @param {string} method @param {URL} url @param {Response} response @param {string} text @returns {unknown} */
-function parseJson(service, method, url, response, text) {
-  try {
-    return JSON.parse(text);
-  } catch (cause) {
-    // V8 can include the input in a SyntaxError. Keep the cause without response bytes.
-    if (cause instanceof SyntaxError) {
-      cause.message = "Response is not valid JSON";
-      delete cause.stack;
-    }
-    throw new Error(
-      `${service} ${method} ${url.origin}${url.pathname}: invalid JSON (HTTP ${response.status})`,
-      {
-        cause,
-      },
-    );
+/** @param {string} token @param {boolean} [hasBody] */
+function apiHeaders(token, hasBody = false) {
+  /** @type {Record<string, string>} */
+  const headers = {
+    ...githubHeaders(token),
+    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+  };
+  if (hasBody) {
+    headers["Content-Type"] = "application/json";
   }
+  return headers;
 }
 /** @param {string} path @param {RequestOptions} [options] */
 export async function request(
@@ -265,18 +263,13 @@ export async function request(
   const visited = new Set();
   /** @type {unknown[]} */
   const pages = [];
-  /** @type {Record<string,string>} */
-  const headers = {
-    Accept: "application/vnd.github+json",
-    Authorization: `Bearer ${token}`,
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
   /** @type {import("./release-fetch.mjs").ReleaseFetchOptions} */
-  const options = { method, headers, attemptTimeoutMs };
-  if (body) {
-    headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(body);
-  }
+  const options = {
+    method,
+    headers: apiHeaders(token, body !== undefined),
+    attemptTimeoutMs,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  };
   do {
     const current = URL.parse(url);
     if (paginate && current !== null) {
@@ -293,7 +286,7 @@ export async function request(
     );
     const text = await response.text();
     if (text !== "" || (paginate && response.status === 200)) {
-      pages.push(parseJson("GitHub", method, current, response, text));
+      pages.push(parseJsonResponse("GitHub", method, current, response.status, text));
     }
     url = paginate ? nextPage(response, current, initial) : null;
   } while (url !== null);
@@ -301,31 +294,40 @@ export async function request(
 }
 
 /** @param {string} sha */
-async function fastForwardMain(sha, token = process.env.RELEASE_GH_TOKEN) {
+async function fastForwardMain(sha) {
+  const token = process.env.RELEASE_GH_TOKEN;
   assert.ok(present(token), "GitHub token is missing");
-  const url = `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY ?? ""}/git/refs/heads/main`;
+  const url = githubUrl("git/refs/heads/main");
   const response = await releaseFetch("GitHub", url, {
     method: "PATCH",
     attemptTimeoutMs,
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "Content-Type": "application/json",
-    },
+    preserveErrorBody: true,
+    headers: apiHeaders(token, true),
     body: JSON.stringify({ sha, force: false }),
   });
   if (response.ok) {
     await response.body?.cancel();
+    return true;
   }
+  const parsed = new URL(url);
   if (response.status === 422) {
-    return false;
+    const body = parseJsonResponse(
+      "GitHub",
+      "PATCH",
+      parsed,
+      response.status,
+      await response.text(),
+    );
+    const message = isRecord(body) ? body.message : undefined;
+    if (typeof message === "string" && /not a fast[- ]forward/i.test(message)) {
+      return false;
+    }
+    const detail = typeof message === "string" ? message.replace(/\p{Cc}+/gu, " ").trim() : "";
+    assert.fail(
+      `GitHub PATCH ${parsed.origin}${parsed.pathname}: HTTP 422${detail !== "" ? `: ${detail}` : ""}`,
+    );
   }
-  assert.ok(
-    response.ok,
-    `GitHub PATCH ${new URL(url).origin}${new URL(url).pathname}: HTTP ${response.status}`,
-  );
-  return true;
+  assert.fail(`GitHub PATCH ${parsed.origin}${parsed.pathname}: HTTP ${response.status}`);
 }
 
 /** @param {Channel} entry @param {string} repository */
@@ -334,7 +336,7 @@ async function npmMetadata(entry, repository) {
   const response = await releaseFetch("npm", url, { attemptTimeoutMs });
   assert.ok(response.ok, `Owned npm package metadata: HTTP ${response.status}`);
   const data = registryData(
-    parseJson("npm", "GET", url, response, await response.text()),
+    parseJsonResponse("npm", "GET", url, response.status, await response.text()),
     entry.npmPackage,
   );
   assert.ok(
@@ -343,16 +345,6 @@ async function npmMetadata(entry, repository) {
   );
   identity(entry, repository, readRecord(data.versions[data.latest]));
   return { latest: data.latest, versions: data.versions };
-}
-
-/** @param {Record<string,string>} values */
-function output(values) {
-  if (!present(process.env.GITHUB_OUTPUT)) {
-    return;
-  }
-  for (const [key, value] of Object.entries(values)) {
-    appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
-  }
 }
 
 /** @param {string} sha @param {string} [token] */
@@ -375,10 +367,7 @@ async function releaseRuns(sha, token) {
 /** @param {Record<string,unknown>} item */
 function runId(item) {
   const { id } = item;
-  assert.ok(
-    typeof id === "number" && Number.isSafeInteger(id) && id > 0,
-    "Invalid npm release run ID",
-  );
+  assert.ok(isPositiveSafeInteger(id), "Invalid npm release run ID");
   return id;
 }
 
@@ -418,11 +407,11 @@ async function rerunRelease(sha, main, draft, publishedDraft = false) {
 }
 /** @param {Record<string,unknown>} releaseRun @param {number} id @param {string} sha @param {boolean} workflowRunFinalize @param {string|undefined} token */
 async function retryCandidate(releaseRun, id, sha, workflowRunFinalize, token) {
-  if (
-    workflowRunFinalize &&
-    (releaseRun.conclusion !== "failure" || Number(releaseRun.run_attempt ?? 1) >= 3)
-  ) {
-    return;
+  if (workflowRunFinalize) {
+    const attempt = releaseRun.run_attempt === undefined ? 1 : releaseRun.run_attempt;
+    if (releaseRun.conclusion !== "failure" || !isPositiveSafeInteger(attempt) || attempt >= 3) {
+      return;
+    }
   }
   const pages = await request(`actions/runs/${id}/artifacts?per_page=100`, {
     token,
@@ -449,33 +438,37 @@ function committedBlob(source, tree, file) {
   if (result.error) {
     throw result.error;
   }
-  assert.equal(
-    result.status,
-    0,
-    `Could not read committed blob ${file}: ${result.stderr.toString()}`,
-  );
+  const detail = `${result.signal ?? String(result.status)}: ${result.stderr.toString().trim()}`;
+  assert.equal(result.signal, null, `Could not read committed blob ${file}: ${detail}`);
+  assert.equal(result.status, 0, `Could not read committed blob ${file}: ${detail}`);
   return result.stdout.toString("base64");
+}
+
+/** @param {string} source @param {string} ref */
+function requiredManifest(source, ref) {
+  const manifest = manifestAt(source, ref, "package.json");
+  assert.ok(manifest !== null, `${ref}:package.json is missing`);
+  return manifest;
 }
 
 /** @param {string} source @param {string} main @param {string} message @param {string[]} versionFiles @param {string[]} deletedPaths @param {string} localTree */
 async function publishSignedCommit(source, main, message, versionFiles, deletedPaths, localTree) {
   const baseCommit = readRecord(await request(`git/commits/${main}`));
   const baseTree = readRecord(baseCommit.tree);
-  assert.match(string(baseTree.sha ?? ""), /^[a-f0-9]{40}$/, "Could not inspect main tree SHA");
+  assert.match(string(baseTree.sha ?? ""), FULL_SHA_PATTERN, "Could not inspect main tree SHA");
   const tree = [];
   const modes = treeFileModes(source, localTree, versionFiles);
   for (const file of versionFiles) {
     const mode = string(modes.get(file), `Missing release file in the local tree: ${file}`);
-    const blob = await request("git/blobs", {
-      method: "POST",
-      body: { content: committedBlob(source, localTree, file), encoding: "base64" },
-    });
-    assert.match(
-      string(readRecord(blob).sha ?? ""),
-      /^[a-f0-9]{40}$/,
-      `Could not upload ${file} blob`,
+    const blob = readRecord(
+      await request("git/blobs", {
+        method: "POST",
+        body: { content: committedBlob(source, localTree, file), encoding: "base64" },
+      }),
     );
-    tree.push({ path: file, mode, type: "blob", sha: readRecord(blob).sha });
+    const blobSha = string(blob.sha ?? "");
+    assert.match(blobSha, FULL_SHA_PATTERN, `Could not upload ${file} blob`);
+    tree.push({ path: file, mode, type: "blob", sha: blobSha });
   }
   for (const path of deletedPaths) {
     tree.push({ path, mode: "100644", type: "blob", sha: null });
@@ -499,7 +492,7 @@ async function publishSignedCommit(source, main, message, versionFiles, deletedP
     "GitHub did not sign the automatic version commit",
   );
   const sha = string(createdCommit.sha, "GitHub did not return a signed commit SHA");
-  assert.match(sha, commitSha, "GitHub did not return a valid signed commit SHA");
+  assert.match(sha, FULL_SHA_PATTERN, "GitHub did not return a valid signed commit SHA");
   const updated = await fastForwardMain(sha);
   return { updated, sha };
 }
@@ -511,7 +504,6 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
   /** @type {NodeJS.ProcessEnv} */
   const appEnv = {
     ...process.env,
-    GH_TOKEN: process.env.RELEASE_GH_TOKEN,
     HOME: home.path,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
@@ -551,11 +543,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         latestBump && latestBump.sha === replacement.source,
         "Supersession source does not match the latest automatic version",
       );
-      const manifest = identity(
-        entry,
-        repository,
-        readRecord(JSON.parse(git(source, ["show", `${latestBump.sha}:package.json`]))),
-      );
+      const manifest = identity(entry, repository, requiredManifest(source, latestBump.sha));
       assert.ok(
         manifest.version === replacement.version,
         "Supersession version does not match the latest automatic version",
@@ -582,18 +570,16 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
     }
     /** @param {Commit & {source:string}} bump */
     async function previousBump(bump) {
-      const bumpManifest = identity(
-        entry,
-        repository,
-        readRecord(JSON.parse(git(source, ["show", `${bump.sha}:package.json`]))),
-      );
+      const bumpManifest = identity(entry, repository, requiredManifest(source, bump.sha));
       const releasedVersion = bumpManifest.version;
       const matching = releases.filter(
         (item) => item.tag_name === `v${releasedVersion}` && !item.prerelease,
       );
       const release = matching.find((item) => !item.draft) ?? matching[0];
       const published = data.versions[releasedVersion];
-      const { released, matches } = releaseMarker(release?.body, published);
+      const marker = parseReleaseMarker(release?.body);
+      const released = marker?.source;
+      const matches = marker !== undefined && marker.integrity === publishedIntegrity(published);
       if (release && !release.draft) {
         assert.ok(
           matches &&
@@ -635,11 +621,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         `Latest npm version ${releasedVersion} has no published GitHub release`,
       );
       const released = git(source, ["rev-parse", `refs/tags/${tag}^{commit}`]);
-      const tagged = identity(
-        entry,
-        repository,
-        readRecord(JSON.parse(git(source, ["show", `${released}:package.json`]))),
-      );
+      const tagged = identity(entry, repository, requiredManifest(source, released));
       assert.ok(
         tagged.version === releasedVersion,
         "Latest npm version and GitHub tag manifest differ",
@@ -781,7 +763,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
       );
       if (published.updated) {
         git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
-        output({ commit: published.sha, version, source: selectedSource });
+        appendGitHubOutput({ commit: published.sha, version, source: selectedSource });
         console.log(
           `Committed ${entry.npmPackage}@${version} (${published.sha}) on main for ${selectedSource}`,
         );
@@ -792,14 +774,6 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
   }
 }
 
-/** @param {string|undefined} body @param {unknown} published */
-function releaseMarker(body, published) {
-  const match = /<!-- pi-npm-release: ([a-f0-9]{40}) (sha512-[^\s]+) -->/.exec(body ?? "");
-  return {
-    released: match?.[1],
-    matches: Boolean(published) && match !== null && match[2] === publishedIntegrity(published),
-  };
-}
 /** @param {string} source */
 async function checkFailedRun(source) {
   const token = process.env.GH_TOKEN;
@@ -818,7 +792,7 @@ async function checkFailedRun(source) {
       paginate: true,
     });
     const publish = records(response)
-      .flatMap((page) => records(page.jobs ?? []))
+      .flatMap((page) => records(page.jobs))
       .filter((job) => job.status === "completed" && isPublishJob(job.name));
     assert.ok(!publish.some((job) => job.conclusion === "success"), message);
     if (item === original && original.conclusion === "success") {
@@ -881,7 +855,7 @@ Exit codes: 0 on success (including no change) or help, 1 on error.`);
     versionParts(values["supersede-version"]);
     assert.match(
       values["supersede-source"],
-      commitSha,
+      FULL_SHA_PATTERN,
       "Supersession requires an exact failed version commit SHA",
     );
     assert.equal(
@@ -915,7 +889,7 @@ Exit codes: 0 on success (including no change) or help, 1 on error.`);
   });
 }
 
-if (present(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (import.meta.main) {
   try {
     await versionCli();
   } catch (error) {

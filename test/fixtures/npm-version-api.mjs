@@ -75,10 +75,10 @@ globalThis.fetch = async (input, options = {}) => {
   if (url.hostname === "registry.npmjs.org") {
     assert.equal(method, "GET");
     assert.equal(new Headers(options.headers).has("Authorization"), false);
+    assert.ok(options.signal instanceof AbortSignal, "npm requests require an attempt timeout");
     if (url.pathname.endsWith(".tgz") && typeof data.tarballPath === "string") {
       return new Response(readFileSync(data.tarballPath));
     }
-    assert.ok(options.signal instanceof AbortSignal, "npm metadata requires an attempt timeout");
     return typeof data.invalidNpmJson === "string"
       ? new Response(data.invalidNpmJson)
       : json(data.registry);
@@ -102,7 +102,7 @@ globalThis.fetch = async (input, options = {}) => {
 /** @param {string} path @param {string} method @param {string|null} authorization */
 function verifyRequest(path, method, authorization) {
   if (path === "releases") {
-    assert.ok(authorization === "Bearer app-fixture" || authorization === "Bearer read-fixture");
+    assert.equal(authorization, "Bearer app-fixture");
     assert.equal(method, "GET");
   } else if (path.startsWith("actions/") || path.startsWith("commits/")) {
     assert.equal(authorization, "Bearer read-fixture");
@@ -126,10 +126,8 @@ function route(path, url, options, data) {
     return json({
       sha,
       author: isBot
-        ? { login: data.botLogin ?? "pi-durable[bot]", type: "Bot" }
+        ? { login: "pi-durable[bot]", type: "Bot" }
         : { login: "fitchmultz", type: "User" },
-      ...(data.committer !== undefined ? { committer: data.committer } : {}),
-      ...(data.parents !== undefined ? { parents: data.parents } : {}),
       commit: { verification: { verified, reason: verified ? "valid" : "unsigned" } },
     });
   }
@@ -142,6 +140,44 @@ function route(path, url, options, data) {
   }
   return releaseRoute(path, url, options, data);
 }
+/** @param {Record<string,unknown>} data @param {NonNullable<Parameters<typeof fetch>[1]>} options */
+function updateMainRef(data, options) {
+  assert.ok(options.signal instanceof AbortSignal, "GitHub ref writes require an attempt timeout");
+  if (isRecord(data.refUpdateError)) {
+    const status =
+      typeof data.refUpdateError.status === "number" ? data.refUpdateError.status : 422;
+    if (typeof data.refUpdateError.text === "string") {
+      return new Response(data.refUpdateError.text, { status });
+    }
+    return json(data.refUpdateError.body ?? { message: data.refUpdateError.message }, status);
+  }
+  const body = readRecord(JSON.parse(string(options.body)));
+  const [note, ...remaining] = readArray(data.concurrentAdvances ?? []);
+  if (note !== undefined) {
+    data.concurrentAdvances = remaining;
+    save(data);
+    advanceConcurrently(string(note));
+  }
+  const sha = string(body.sha);
+  assert.match(sha, objectSha);
+  const currentMain = git(["rev-parse", "--verify", "refs/heads/main"]);
+  const ancestor = spawnSync(
+    "git",
+    ["--git-dir", remote(), "merge-base", "--is-ancestor", currentMain, sha],
+    { encoding: "utf8" },
+  );
+  if (ancestor.error) {
+    throw ancestor.error;
+  }
+  assert.equal(ancestor.signal, null, ancestor.stderr);
+  assert.ok(ancestor.status === 0 || ancestor.status === 1, ancestor.stderr);
+  if (body.force !== true && ancestor.status === 1) {
+    return json({ message: "Update is not a fast forward" }, 422);
+  }
+  git(["update-ref", "refs/heads/main", sha, currentMain]);
+  return json({ ref: "refs/heads/main", object: { sha } });
+}
+
 /** @param {string} path @param {NonNullable<Parameters<typeof fetch>[1]>} options */
 function gitWrite(path, options) {
   const data = state();
@@ -156,7 +192,7 @@ function gitWrite(path, options) {
   if (path === "git/trees" && options.method === "POST") {
     const body = readRecord(JSON.parse(string(options.body)));
     const sha = buildTree(string(body.base_tree), body.tree);
-    return json({ sha }, 201);
+    return json({ sha: data.createdTreeSha ?? sha }, 201);
   }
   if (path === "git/commits" && options.method === "POST") {
     const body = readRecord(JSON.parse(string(options.body)));
@@ -180,43 +216,17 @@ function gitWrite(path, options) {
     );
     data.botCommits = [...readArray(data.botCommits ?? []), sha];
     save(data);
+    const verified = data.createdCommitVerified !== false;
     return json(
-      { sha: data.createdCommitSha ?? sha, verification: { verified: true, reason: "valid" } },
+      {
+        sha: data.createdCommitSha ?? sha,
+        verification: { verified, reason: verified ? "valid" : "unsigned" },
+      },
       201,
     );
   }
   if (path === "git/refs/heads/main" && options.method === "PATCH") {
-    assert.ok(
-      options.signal instanceof AbortSignal,
-      "GitHub ref writes require an attempt timeout",
-    );
-    const body = readRecord(JSON.parse(string(options.body)));
-    const [note, ...remaining] = readArray(data.concurrentAdvances ?? []);
-    if (note !== undefined) {
-      data.concurrentAdvances = remaining;
-      save(data);
-      advanceConcurrently(string(note));
-    }
-    const sha = string(body.sha);
-    assert.match(sha, objectSha);
-    const currentMain = git(["rev-parse", "--verify", "refs/heads/main"]);
-    const ancestor = spawnSync(
-      "git",
-      ["--git-dir", remote(), "merge-base", "--is-ancestor", currentMain, sha],
-      {
-        encoding: "utf8",
-      },
-    );
-    if (ancestor.error) {
-      throw ancestor.error;
-    }
-    assert.equal(ancestor.signal, null, ancestor.stderr);
-    assert.ok(ancestor.status === 0 || ancestor.status === 1, ancestor.stderr);
-    if (body.force !== true && ancestor.status === 1) {
-      return json({ message: "Update is not a fast forward" }, 422);
-    }
-    git(["update-ref", "refs/heads/main", sha, currentMain]);
-    return json({ ref: "refs/heads/main", object: { sha } });
+    return updateMainRef(data, options);
   }
   throw new Error(`Unexpected Git write: ${path}`);
 }
@@ -264,10 +274,7 @@ function releaseRoute(path, url, options, data) {
     });
   }
   if (path === "releases") {
-    // GitHub lists draft releases only to tokens with push access.
-    const push = new Headers(options.headers).get("Authorization") === "Bearer app-fixture";
-    const releases = records(data.releases).filter((release) => push || release.draft !== true);
-    return page(url, data, releases);
+    return page(url, data, records(data.releases));
   }
   if (path === "actions/workflows/npm-release.yml/runs") {
     const filters = { head_sha: "head_sha", branch: "head_branch", event: "event" };
@@ -295,8 +302,11 @@ function releaseRoute(path, url, options, data) {
       "all",
       "Supersession needs jobs from previous attempts",
     );
-    const jobs = isRecord(data.jobsByRun) ? records(data.jobsByRun[string(match[1])] ?? []) : [];
-    return page(url, data, jobs, "jobs");
+    const entry = isRecord(data.jobsByRun) ? data.jobsByRun[string(match[1])] : undefined;
+    if (entry === null) {
+      return json({});
+    }
+    return page(url, data, records(entry ?? []), "jobs");
   }
   if (/^actions\/runs\/\d+\/rerun(?:-failed-jobs)?$/.test(path)) {
     return new Response(null, { status: 201 });

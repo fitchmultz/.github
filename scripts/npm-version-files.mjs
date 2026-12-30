@@ -4,16 +4,15 @@ import {
   copyFileSync,
   lstatSync,
   mkdtempDisposableSync,
-  mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import {
+  compareCodeUnits,
   isolatedEnvironment,
   readObject,
   readRecord,
@@ -184,10 +183,13 @@ function* outsideFences(text) {
   assert.ok(commentDepth !== 0, "Unclosed top-level HTML comment in changelog or release notes");
 }
 
+/** @param {string} text */
+const normalizeLineEndings = (text) => text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+
 // Note content nests under its version heading; a level-2 heading would end the version section.
 /** @param {string} text */
 function nestHeading(text) {
-  const normalized = text.replaceAll("\r\n", "\n");
+  const normalized = normalizeLineEndings(text);
   if (normalized.trim() === "") {
     return "";
   }
@@ -210,7 +212,7 @@ function newNotes(text) {
 
 /** @param {string[]} paths */
 function sortPaths(paths) {
-  return [...paths].sort();
+  return [...paths].sort(compareCodeUnits);
 }
 
 /** @param {string} source @param {string[]} args */
@@ -244,7 +246,10 @@ export function treeFragments(source, ref) {
         }
         const [mode, type] = entry.slice(0, tab).split(" ");
         const path = entry.slice(tab + 1);
-        return type === "blob" && mode?.startsWith("100") === true && changelogFragment(path)
+        return type === "blob" &&
+          mode !== undefined &&
+          regularGitMode.test(mode) &&
+          changelogFragment(path)
           ? [path]
           : [];
       }),
@@ -260,14 +265,15 @@ export function treeFragments(source, ref) {
 }
 
 /** @param {string} text */
-function changelogHeadings(text) {
+export function changelogHeadings(text) {
+  const normalized = normalizeLineEndings(text);
   const headings = [];
   let blockEnd = -1;
-  for (const { line, index } of outsideFences(text)) {
+  for (const { line, index } of outsideFences(normalized)) {
     const marker = line.trim();
     if (marker === pendingStart || marker === carriedStart) {
       const end = marker === pendingStart ? pendingEnd : carriedEnd;
-      blockEnd = text.indexOf(end, index + line.length);
+      blockEnd = normalized.indexOf(end, index + line.length);
     }
     if (
       levelTwo.test(line) &&
@@ -280,7 +286,8 @@ function changelogHeadings(text) {
 }
 
 /** @param {string} text @param {ReturnType<typeof changelogHeadings>} headings @param {RegExp} heading */
-function changelogSection(text, headings, heading) {
+export function changelogSection(text, headings, heading) {
+  const normalized = normalizeLineEndings(text);
   const matches = headings.filter(({ line }) => heading.test(line));
   assert.ok(matches.length <= 1, `Duplicate changelog heading: ${matches[0]?.line ?? ""}`);
   const [match] = matches;
@@ -288,12 +295,12 @@ function changelogSection(text, headings, heading) {
     return null;
   }
   const headerEnd = match.index + match.line.length;
-  const end = headings[headings.indexOf(match) + 1]?.index ?? text.length;
-  return { headerEnd, end, body: text.slice(headerEnd, end) };
+  const end = headings[headings.indexOf(match) + 1]?.index ?? normalized.length;
+  return { headerEnd, end, body: normalized.slice(headerEnd, end) };
 }
 
 /** @param {string} version */
-function versionHeadingPattern(version) {
+export function versionHeadingPattern(version) {
   return new RegExp(`^ {0,3}##[ \\t]+\\[?v?${version.replaceAll(".", "\\.")}\\]?(?:[ \\t].*)?$`);
 }
 
@@ -337,7 +344,7 @@ function versionChangelog(
   { version, notes: generated, date, supersededVersion, fragmentNotes },
 ) {
   versionParts(version);
-  const text = changelog.replaceAll("\r\n", "\n");
+  const text = normalizeLineEndings(changelog);
   const headings = changelogHeadings(text);
   assert.ok(
     !changelogSection(text, headings, versionHeadingPattern(version)),
@@ -463,26 +470,22 @@ export function formatVersion(source, modules) {
     return;
   }
   const destinations = npmFiles.map((file) => requireRegularFile(checkout, file));
-  const root = mkdtempSync(join(tmpdir(), "npm-version-format-"));
-  try {
-    const env = isolatedEnvironment(root);
-    const staged = join(realpathSync.native(root), "source");
-    stageSource(checkout, staged);
-    // The comparison ends with a locked install. Move only that install into
-    // the clean formatting checkout, never the build output or host overrides.
-    if (!reuseModules(staged, modules)) {
-      run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
-    }
-    run("npm", ["run", "format"], { cwd: staged, env });
-    // Plugin manifests must retain every byte outside the version token.
-    const files = npmFiles.map((file) => requireRegularFile(staged, file));
-    for (const [index, destination] of destinations.entries()) {
-      const from = files[index];
-      assert.ok(from !== undefined);
-      copyFileSync(from, destination);
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
+  using root = mkdtempDisposableSync(join(tmpdir(), "npm-version-format-"));
+  const env = isolatedEnvironment(root.path);
+  const staged = join(realpathSync.native(root.path), "source");
+  stageSource(checkout, staged);
+  // The comparison ends with a locked install. Move only that install into
+  // the clean formatting checkout, never the build output or host overrides.
+  if (!reuseModules(staged, modules)) {
+    run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
+  }
+  run("npm", ["run", "format"], { cwd: staged, env });
+  // Plugin manifests must retain every byte outside the version token.
+  const files = npmFiles.map((file) => requireRegularFile(staged, file));
+  for (const [index, destination] of destinations.entries()) {
+    const from = files[index];
+    assert.ok(from !== undefined);
+    copyFileSync(from, destination);
   }
 }
 
@@ -499,13 +502,21 @@ export function isAncestor(source, ancestor, descendant) {
 }
 
 /** @param {string} source @param {string} commit @param {string} file */
-function manifestAt(source, commit, file) {
+export function manifestAt(source, commit, file) {
   const result = inspectGit(source, ["show", `${commit}:${file}`]);
   if (result.status === 0) {
-    return readRecord(JSON.parse(result.stdout));
+    try {
+      return readRecord(JSON.parse(result.stdout.replace(/^\uFEFF/, "")));
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        throw new SyntaxError(`${commit}:${file}: ${error.message}`, { cause: error });
+      }
+      throw error;
+    }
   }
   const listed = inspectGit(source, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", file]);
-  assert.ok(listed.status === 0 && listed.stdout === "", result.context);
+  assert.equal(listed.status, 0, listed.context);
+  assert.equal(listed.stdout, "", result.context);
   return null;
 }
 
@@ -523,7 +534,7 @@ export function treeFileModes(source, ref, paths = []) {
   return new Map(
     entries
       .split("\0")
-      .filter((entry) => entry.startsWith("100"))
+      .filter((entry) => entry[6] === " " && regularGitMode.test(entry.slice(0, 6)))
       .map((entry) => [entry.slice(7), entry.slice(0, 6)]),
   );
 }
@@ -561,6 +572,63 @@ function versionChanges(source, from, to) {
   return changed;
 }
 
+/** @param {Record<string,unknown>} lock @param {string} version */
+function hasMatchingLockVersion(lock, version) {
+  return (
+    lock.version === version &&
+    isRecord(lock.packages) &&
+    isRecord(lock.packages[""]) &&
+    lock.packages[""].version === version
+  );
+}
+
+/** @param {Record<string,unknown> | null} manifest @param {string} file */
+function unversionedManifest(manifest, file) {
+  if (!manifest || (file === "package.json" && typeof manifest.version !== "string")) {
+    return null;
+  }
+  delete manifest.version;
+  if (
+    file === "package-lock.json" &&
+    isRecord(manifest.packages) &&
+    isRecord(manifest.packages[""])
+  ) {
+    delete manifest.packages[""].version;
+  }
+  // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
+  return JSON.stringify(manifest);
+}
+
+/** @param {string} source @param {string} from @param {string} to @param {string} targetVersion @param {string} file @param {Map<string,string>} changed @param {string | undefined} publishedVersion */
+function pluginVersionOnly(source, from, to, targetVersion, file, changed, publishedVersion) {
+  /** @param {string} commit */
+  const pluginAt = (commit) => {
+    const result = inspectGit(source, ["show", `${commit}:${file}`]);
+    assert.equal(result.status, 0, result.context);
+    return result.stdout;
+  };
+  const plugin = pluginVersion(pluginAt(to));
+  if (plugin && plugin.version !== targetVersion) {
+    return false;
+  }
+  const status = changed.get(file);
+  if (status === undefined) {
+    return true;
+  }
+  if (status !== "M") {
+    return false;
+  }
+  changed.delete(file);
+  const before = previousPluginVersion(pluginAt(from));
+  return Boolean(
+    before &&
+    plugin &&
+    (publishedVersion === undefined || before.version === publishedVersion) &&
+    before.prefix === plugin.prefix &&
+    before.suffix === plugin.suffix,
+  );
+}
+
 // A bot bump can repair a stale version. When comparing against a published
 // release, that repair must reach the installable-package comparison.
 /** @param {string} source @param {string} from @param {string} to @param {string} [publishedVersion] */
@@ -573,32 +641,18 @@ export function versionOnly(source, from, to, publishedVersion) {
   if (typeof target?.version !== "string") {
     return false;
   }
+  const targetVersion = target.version;
+  const targetLock = manifestAt(source, to, "package-lock.json");
+  if (targetLock !== null && !hasMatchingLockVersion(targetLock, targetVersion)) {
+    return false;
+  }
   const plugins = pluginFiles(target, () => treeFileModes(source, to).keys());
-  for (const file of plugins) {
-    /** @param {string} commit */
-    const pluginAt = (commit) =>
-      run("git", ["show", `${commit}:${file}`], { cwd: source, quiet: true });
-    const plugin = pluginVersion(pluginAt(to));
-    if (plugin && plugin.version !== target.version) {
-      return false;
-    }
-    const status = changed.get(file);
-    if (status !== undefined) {
-      if (status !== "M") {
-        return false;
-      }
-      changed.delete(file);
-      const before = previousPluginVersion(pluginAt(from));
-      if (
-        !before ||
-        !plugin ||
-        (publishedVersion !== undefined && before.version !== publishedVersion) ||
-        before.prefix !== plugin.prefix ||
-        before.suffix !== plugin.suffix
-      ) {
-        return false;
-      }
-    }
+  if (
+    !plugins.every((file) =>
+      pluginVersionOnly(source, from, to, targetVersion, file, changed, publishedVersion),
+    )
+  ) {
+    return false;
   }
   return [...changed.keys()].every((file) => {
     if (file === "CHANGELOG.md" || changelogFragment(file)) {
@@ -607,24 +661,8 @@ export function versionOnly(source, from, to, publishedVersion) {
     if (file !== "package.json" && file !== "package-lock.json") {
       return false;
     }
-    /** @param {string} commit */
-    const unversioned = (commit) => {
-      const manifest = manifestAt(source, commit, file);
-      if (!manifest || (file === "package.json" && typeof manifest.version !== "string")) {
-        return null;
-      }
-      delete manifest.version;
-      if (
-        file === "package-lock.json" &&
-        isRecord(manifest.packages) &&
-        isRecord(manifest.packages[""])
-      ) {
-        delete manifest.packages[""].version;
-      }
-      // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
-      return JSON.stringify(manifest);
-    };
-    const before = unversioned(from);
-    return before !== null && before === unversioned(to);
+    const before = unversionedManifest(manifestAt(source, from, file), file);
+    const after = unversionedManifest(file === "package.json" ? target : targetLock, file);
+    return before !== null && before === after;
   });
 }
