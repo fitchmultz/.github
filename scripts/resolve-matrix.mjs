@@ -1,14 +1,19 @@
 import fleet from "../fleet.json" with { type: "json" };
 import { minimatch } from "minimatch";
 import assert from "node:assert/strict";
-import { appendFileSync } from "node:fs";
 import {
+  appendGitHubOutput,
   entryFromManifest,
   fleetLanes,
+  FULL_SHA_PATTERN,
   githubHeaders,
+  isRecord,
+  present,
   readArray,
+  readMatch,
   readRecord,
-  string,
+  REPO_SLUG_PATTERN,
+  runnerPlatform,
 } from "./common.mjs";
 import { resolveHostTargets } from "./hosts.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
@@ -33,8 +38,9 @@ function selectEntries(inventory, requested, host) {
     if (entry) {
       return entry;
     }
-    if (allowUnlisted && /^fitchmultz\/[A-Za-z0-9._-]+$/.test(name)) {
-      return { repo: name.slice("fitchmultz/".length), unlisted: true };
+    const repo = name.slice("fitchmultz/".length);
+    if (allowUnlisted && name.startsWith("fitchmultz/") && REPO_SLUG_PATTERN.test(repo)) {
+      return { repo, unlisted: true };
     }
     throw new Error(`No applicable fleet repository: ${name} (host: ${host})`);
   });
@@ -44,6 +50,7 @@ function selectEntries(inventory, requested, host) {
 async function githubResponse(path) {
   const response = await releaseFetch("GitHub", `https://api.github.com/repos/${path}`, {
     headers: githubHeaders(),
+    attemptTimeoutMs: 30_000,
   });
   if (!response.ok) {
     throw new Error(`GitHub ${path}: HTTP ${response.status}`);
@@ -123,26 +130,27 @@ async function pullNeedsDarwin(path, ref, darwinPaths) {
 }
 
 /** @param {string} os */
-const nonDarwin = (os) => !os.startsWith("macos-");
+const isLinux = (os) => runnerPlatform(os) === "linux";
 
 /**
  * @param {FleetEntry} entry
- * @param {Parameters<typeof fleetLanes>[1]} host
+ * @param {NonNullable<Parameters<typeof fleetLanes>[1]>} host
  * @param {Platforms} platforms
  * @param {string} repository
  * @param {string} ref
  * @param {boolean} hasStatic
  */
 async function platformLanes(entry, host, platforms, repository, ref, hasStatic) {
-  if (platforms === "fleet-pr") {
-    const extraPlatforms = (entry.extraPlatforms ?? []).filter(nonDarwin);
-    return fleetLanes({ ...entry, extraPlatforms }, host);
-  }
-  const lanes = fleetLanes(entry, host);
-  if (platforms === "all") {
+  const lanes = fleetLanes(
+    platforms === "fleet-pr"
+      ? { ...entry, extraPlatforms: (entry.extraPlatforms ?? []).filter(isLinux) }
+      : entry,
+    host,
+  );
+  const linux = lanes.filter(({ os }) => isLinux(os));
+  if (platforms === "all" || platforms === "fleet-pr") {
     return lanes;
   }
-  const linux = lanes.filter(({ os }) => nonDarwin(os));
   if (platforms === "linux") {
     return linux;
   }
@@ -164,6 +172,28 @@ function selectedPlatforms() {
   return platforms;
 }
 
+/** @param {Record<string, unknown>} file @param {string} source */
+function readManifest(file, source) {
+  assert.ok(
+    typeof file.content === "string" &&
+      file.content.trim() !== "" &&
+      (file.encoding === undefined || file.encoding === "base64"),
+    `Invalid package.json content for ${source}`,
+  );
+  const message = `Invalid package.json for ${source}`;
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`${message}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
+  return readRecord(parsed, message);
+}
+
 /** @param {readonly FleetEntry[]} [inventory] */
 export async function resolveMatrix(inventory = fleet) {
   const requested = process.env.REPOSITORY ?? "";
@@ -174,6 +204,13 @@ export async function resolveMatrix(inventory = fleet) {
     "Host must be both, official or fork",
   );
   const platforms = selectedPlatforms();
+  const seen = new Set();
+  for (const entry of inventory) {
+    assert.ok(isRecord(entry), "Invalid fleet.json inventory entry");
+    const repo = readMatch(entry.repo, REPO_SLUG_PATTERN, "Invalid fleet.json repository slug");
+    assert.ok(!seen.has(repo), `Duplicate fleet.json repository: ${repo}`);
+    seen.add(repo);
+  }
   const selected = selectEntries(inventory, requested, host);
   assert.ok(selected.length > 0, `No applicable fleet repository: ${requested} (host: ${host})`);
   const { officialVersion, forkRef, officialInstallerSha256 } = docsOnly
@@ -185,21 +222,29 @@ export async function resolveMatrix(inventory = fleet) {
         officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
         officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
       });
-  if (forkRef !== "") {
-    assert.match(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA");
-  }
+  const sourceRef = process.env.SOURCE_REF;
+  const requestedRef = present(sourceRef) ? sourceRef : "main";
   const targets = await Promise.all(
     selected.map(async (rawEntry) => {
       const repository = `fitchmultz/${rawEntry.repo}`;
-      const requestedRef =
-        process.env.SOURCE_REF === "" ? "main" : (process.env.SOURCE_REF ?? "main");
       const commit = await github(`${repository}/commits/${encodeURIComponent(requestedRef)}`);
-      const ref = string(commit.sha);
-      assert.match(ref, /^[a-f0-9]{40}$/);
+      const ref = readMatch(
+        commit.sha,
+        FULL_SHA_PATTERN,
+        `Invalid commit SHA for ${repository}@${requestedRef}`,
+      );
+      const treeMessage = `Invalid tree SHA for ${repository}@${requestedRef}`;
+      const tree = readMatch(
+        readRecord(readRecord(commit.commit, treeMessage).tree, treeMessage).sha,
+        FULL_SHA_PATTERN,
+        treeMessage,
+      );
       const file = await github(`${repository}/contents/package.json?ref=${ref}`);
-      assert.ok(typeof file.content === "string", `Missing package.json content for ${repository}`);
-      const manifest = readRecord(JSON.parse(Buffer.from(file.content, "base64").toString("utf8")));
-      const scripts = readRecord(manifest.scripts ?? {});
+      const manifest = readManifest(file, `${repository}@${ref}`);
+      const scripts = readRecord(
+        manifest.scripts ?? {},
+        `Invalid package.json scripts for ${repository}@${ref}`,
+      );
       const entry = "unlisted" in rawEntry ? entryFromManifest(rawEntry.repo, manifest) : rawEntry;
       const hasStatic = ["check:static", "check:runtime"].every(
         (name) => typeof scripts[name] === "string" && scripts[name].trim() !== "",
@@ -212,11 +257,13 @@ export async function resolveMatrix(inventory = fleet) {
       const lanes = docsOnly
         ? []
         : await platformLanes(entry, host, platforms, repository, ref, hasStatic);
+      const staticOs = entry.staticOs ?? entry.os ?? "ubuntu-latest";
+      if (hasStatic) {
+        runnerPlatform(staticOs);
+      }
       return {
-        tree: readRecord(readRecord(commit.commit).tree).sha,
-        staticJob: hasStatic
-          ? { ...source, os: entry.staticOs ?? entry.os ?? "ubuntu-latest" }
-          : null,
+        tree,
+        staticJob: hasStatic ? { ...source, os: staticOs } : null,
         lanes: lanes.map((lane) => ({
           repository,
           repo: entry.repo,
@@ -243,17 +290,9 @@ export async function resolveMatrix(inventory = fleet) {
     forkRef,
     officialVersion,
     officialInstallerSha256: officialInstallerSha256 ?? "",
-    testedTree: targets.length === 1 ? targets[0]?.tree : "",
+    testedTree: targets.length === 1 ? (targets[0]?.tree ?? "") : "",
   };
-  const output = process.env.GITHUB_OUTPUT;
-  if (output !== undefined && output !== "") {
-    appendFileSync(
-      output,
-      Object.entries(outputs)
-        .map(([name, value]) => `${name}=${String(value)}\n`)
-        .join(""),
-    );
-  }
+  appendGitHubOutput(outputs);
   console.log(JSON.stringify({ targets: outputs, lanes: include.length }, null, 2));
 }
 

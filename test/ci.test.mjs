@@ -378,6 +378,8 @@ await test("the actual compatibility gate requires resolution and every intended
     [{ PRIVATE: "false" }, "skipped = success"],
     [{ PRIVATE: "false", FORK: "success" }],
     [{ PRIVATE: "false", FORK_ARTIFACT: "supplied-fork" }],
+    [{ PRIVATE: "false", FORK_ARTIFACT: "supplied-fork", FORK: "success" }, "success = skipped"],
+    [{ FORK_REQUIRED: "false", QUALIFY_FORK: "success" }, "success = skipped"],
     [{ FORK_REQUIRED: "false", QUALIFY_FORK: "skipped" }],
   ];
   for (const [overrides, failure] of cases) {
@@ -547,7 +549,7 @@ function fixture(t) {
   return { root, manifest, lock, baseFleet, git, write, commit, base, invoke, scope };
 }
 
-/** @param {ReturnType<ReturnType<typeof fixture>["invoke"]>} result @param {boolean} required */
+/** @param {ReturnType<ReturnType<typeof fixture>["invoke"]>} result @param {boolean} required @param {string} [repository] @param {"all" | "fleet-pr" | "linux"} [platforms] */
 function planned(result, required, repository = required ? "all" : "", platforms = "linux") {
   assert.equal(result.status, 0, result.stderr);
   const plan = readRecord(JSON.parse(result.stdout));
@@ -560,6 +562,14 @@ function planned(result, required, repository = required ? "all" : "", platforms
     `fleet-required=${required}\nfleet-repository=${repository}\nfleet-platforms=${platforms}\n`,
   );
   assert.match(result.summary, new RegExp(`Fleet required: \\*\\*${required}\\*\\*`));
+  const runnerScope = {
+    all: "all configured platforms",
+    "fleet-pr": "Linux and primary macOS lanes",
+    linux: "Linux only",
+  };
+  if (repository !== "") {
+    assert.ok(result.summary.includes(`(\`${repository}\`; ${runnerScope[platforms]})`));
+  }
   assert.ok(
     result.summary.includes(reason),
     "The job summary must carry the rule that decided the scope",
@@ -819,16 +829,23 @@ await test("a fleet entry edit and CI wiring edit together qualify the changed e
 
 await test("invalid fleet inventories on either side fail closed to the full fleet", async (t) => {
   for (const [name, inventory] of Object.entries({
+    "missing file": undefined,
     "malformed JSON": "{not-json\n",
     "non-array": { repo: "pi-fitch-kit" },
     "empty array": [],
     "non-object entry": [null],
+    "non-string repository": [{ repo: 42 }],
     "invalid repository slug": [{ repo: "fitchmultz/pi-fitch-kit" }],
+    "dot repository slug": [{ repo: ".." }],
     "duplicate repository": [{ repo: "pi-fitch-kit" }, { repo: "pi-fitch-kit" }],
   })) {
     await t.test(name, (subtest) => {
       const f = fixture(subtest);
-      f.write("fleet.json", inventory);
+      if (inventory === undefined) {
+        rmSync(join(f.root, "fleet.json"));
+      } else {
+        f.write("fleet.json", inventory);
+      }
       const malformed = f.commit();
       const pr = planned(f.scope(malformed), true, "all", "fleet-pr");
       assert.match(pr.reason, /fleet\.json could not be compared/);
@@ -905,7 +922,6 @@ await test("automation requires every cheap check and only permits an explicit i
     gate,
     { ...gate, FLEET_REPOSITORY: "fitchmultz/pi-fitch-kit" },
     { ...gate, FLEET_REPOSITORY: "fitchmultz/pi-fitch-kit,fitchmultz/Pi_Zai.mcp" },
-    { ...gate, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "" },
     { ...gate, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "", FLEET: "skipped" },
   ]) {
     const result = f.invoke(["check"], environment);
@@ -977,6 +993,8 @@ await test("the automation gate requires an explicit and valid fleet repository 
     "pi-fitch-kit",
     "other/pi-fitch-kit",
     "fitchmultz/",
+    "fitchmultz/.",
+    "fitchmultz/..",
     "fitchmultz/pi/fitch-kit",
     "fitchmultz/pi fitch kit",
     "fitchmultz/pi-fitch-kit\n",
@@ -1011,10 +1029,15 @@ await test("the automation gate requires an explicit and valid fleet repository 
 
 await test("a main push intentionally skips the fleet its pull request already qualified", (t) => {
   const f = fixture(t);
+  f.write("scripts/setup-linux-dns.sh", "runtime change\n");
+  planned(f.scope(f.commit(), "push"), true, "all", "linux");
   const result = f.invoke(["check"], { ...gate, FLEET: "skipped", EVENT: "push" });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.summary, /main push/);
   assert.match(result.summary, /daily canary/);
+  const failure = f.invoke(["check"], { ...gate, FLEET: "failure", EVENT: "push" });
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /Fleet must succeed or be intentionally skipped/);
   for (const event of ["pull_request", "workflow_dispatch", "schedule", ""]) {
     assert.equal(
       f.invoke(["check"], { ...gate, FLEET: "skipped", EVENT: event }).status,
@@ -1022,4 +1045,11 @@ await test("a main push intentionally skips the fleet its pull request already q
       `event=${event === "" ? "(none)" : event}`,
     );
   }
+});
+
+await test("a successful unrequired fleet job does not claim full qualification", (t) => {
+  const f = fixture(t);
+  const result = f.invoke(["check"], { ...gate, FLEET_REQUIRED: "false", FLEET_REPOSITORY: "" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.summary, "Automation passed. No fleet qualification was required.\n");
 });

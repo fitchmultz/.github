@@ -1,14 +1,19 @@
 import { isDeepStrictEqual } from "node:util";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -19,8 +24,12 @@ import * as modules from "node:module";
 import { pathToFileURL } from "node:url";
 import {
   codingAgent,
+  compareCodeUnits,
+  FORK_INSTALL_FILES,
+  FULL_SHA_PATTERN,
   githubHeaders,
   isRecord,
+  NPM_REGISTRY,
   present,
   readArray,
   readJson,
@@ -29,9 +38,13 @@ import {
   readRecord,
   run,
   sha256,
+  sha256Hex,
+  SHA256_PATTERN,
   writeJson,
 } from "./common.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
+
+export const exactVersionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 
 /**
  * Identity of one installed SDK/CLI graph.
@@ -52,19 +65,16 @@ import { releaseFetch } from "./release-fetch.mjs";
 
 /** @returns {Promise<string>} */
 async function maintainedForkMain() {
-  const response = await releaseFetch(
-    "GitHub",
-    "https://api.github.com/repos/fitchmultz/pi/commits/main",
-    {
-      headers: githubHeaders(),
-      attemptTimeoutMs: 30_000,
-    },
-  );
+  const url = "https://api.github.com/repos/fitchmultz/pi/commits/main";
+  const response = await releaseFetch("GitHub", url, {
+    headers: githubHeaders(),
+    attemptTimeoutMs: 30_000,
+  });
   assert.ok(response.ok, `GitHub maintained fork: HTTP ${response.status}`);
-  const commit = await response.json();
+  const commit = parseJson(await response.text(), url);
   return readMatch(
     isRecord(commit) ? commit.sha : undefined,
-    /^[a-f0-9]{40}$/,
+    FULL_SHA_PATTERN,
     "Fork host must be pinned to a full commit SHA",
   );
 }
@@ -85,13 +95,11 @@ export async function resolveHostTargets({
   if (host !== "official") {
     ref =
       forkRef !== undefined && forkRef !== ""
-        ? readMatch(forkRef, /^[a-f0-9]{40}$/, "Fork host must be pinned to a full commit SHA")
+        ? readMatch(forkRef, FULL_SHA_PATTERN, "Fork host must be pinned to a full commit SHA")
         : await maintainedForkMain();
   }
   if (host === "fork") {
-    return present(officialInstallerCache)
-      ? { officialVersion: "", forkRef: ref, officialInstallerSha256: "" }
-      : { officialVersion: "", forkRef: ref };
+    return { officialVersion: "", forkRef: ref };
   }
   // npm can publish before the matching GitHub installer. Fail before scheduling any lanes.
   const resolved = await resolveOfficialHost(officialVersion === "" ? "latest" : officialVersion, {
@@ -109,7 +117,7 @@ export async function resolveHostTargets({
 
 /**
  * Registry metadata of one published package. Every registry field is retained as provenance.
- * @typedef {Record<string, unknown> & { dist: Record<string, unknown> & { integrity: string } }} PublishedPackage
+ * @typedef {Record<string, unknown> & { dist: Record<string, unknown> & { integrity: string, tarball: string } }} PublishedPackage
  */
 
 /**
@@ -129,7 +137,7 @@ export async function resolveHostTargets({
  */
 function assertPublishedIntegrity(metadata, message) {
   const { dist } = metadata;
-  assert.ok(isRecord(dist) && typeof dist.integrity === "string" && dist.integrity !== "", message);
+  assert.ok(isRecord(dist) && present(dist.integrity) && present(dist.tarball), message);
 }
 
 /**
@@ -138,19 +146,19 @@ function assertPublishedIntegrity(metadata, message) {
  * @returns {Promise<PublishedPackage>}
  */
 async function cohortMember(name, version) {
-  const response = await releaseFetch(
-    "npm",
-    `https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`,
-    { attemptTimeoutMs: 30_000 },
-  );
+  const url = `${NPM_REGISTRY}${encodeURIComponent(name)}/${version}`;
+  const response = await releaseFetch("npm", url, { attemptTimeoutMs: 30_000 });
   assert.ok(
     response.ok,
     `Pi ${version} cohort is not fully published: ${name} (HTTP ${response.status})`,
   );
-  const published = readRecord(await response.json(), `Invalid cohort metadata: ${name}`);
-  assert.equal(published.name, name);
+  const published = readRecord(
+    parseJson(await response.text(), url),
+    `Invalid cohort metadata: ${name}`,
+  );
+  assert.equal(published.name, name, `Unexpected cohort package: ${name}`);
   assert.equal(published.version, version, `Unexpected cohort release: ${name}`);
-  assertPublishedIntegrity(published, `Missing cohort integrity: ${name}`);
+  assertPublishedIntegrity(published, `Missing cohort integrity or tarball: ${name}`);
   return published;
 }
 
@@ -159,23 +167,27 @@ async function cohortMember(name, version) {
  * @returns {Promise<OfficialRelease>}
  */
 export async function officialRelease(version = "latest") {
-  assert.match(version, /^(latest|\d+\.\d+\.\d+)$/, "Use an exact stable Pi version or latest");
-  const response = await releaseFetch(
-    "npm",
-    `https://registry.npmjs.org/${encodeURIComponent(codingAgent)}/${version}`,
-    { attemptTimeoutMs: 30_000 },
-  );
-  if (!response.ok) {
-    throw new Error(`Official Pi metadata: HTTP ${response.status}`);
-  }
-  const metadata = readRecord(await response.json(), "Invalid official Pi metadata");
-  assert.equal(metadata.name, codingAgent);
-  const release = readMatch(metadata.version, /^\d+\.\d+\.\d+$/);
-  const { dist } = metadata;
   assert.ok(
-    isRecord(dist) && typeof dist.tarball === "string" && dist.tarball !== "",
-    "Missing npm provenance",
+    version === "latest" || exactVersionPattern.test(version),
+    "Use an exact stable Pi version or latest",
   );
+  const url = `${NPM_REGISTRY}${encodeURIComponent(codingAgent)}/${version}`;
+  const response = await releaseFetch("npm", url, { attemptTimeoutMs: 30_000 });
+  if (!response.ok) {
+    throw new Error(`Official Pi metadata for ${codingAgent}@${version}: HTTP ${response.status}`);
+  }
+  const metadata = readRecord(
+    parseJson(await response.text(), url),
+    "Invalid official Pi metadata",
+  );
+  assert.equal(metadata.name, codingAgent);
+  const release = readMatch(metadata.version, exactVersionPattern, "Invalid official Pi version");
+  if (version !== "latest") {
+    assert.ok(
+      release === version,
+      `Unexpected official release: ${codingAgent}@${version} returned ${release}`,
+    );
+  }
   assertPublishedIntegrity(metadata, "Missing npm provenance");
   // Pi publishes its workspace cohort together. Check publication before scheduling consumers,
   // and pin the cohort so a later caret-compatible package cannot change this host's identity.
@@ -185,7 +197,11 @@ export async function officialRelease(version = "latest") {
   const packages = { [codingAgent]: metadata };
   const pending = [metadata];
   for (const pkg of pending) {
-    for (const name of Object.keys(pkg.dependencies ?? {})) {
+    const dependencies = readRecord(
+      pkg.dependencies ?? {},
+      `Invalid cohort dependencies: ${String(pkg.name)}`,
+    );
+    for (const name of Object.keys(dependencies)) {
       if (!name.startsWith("@earendil-works/") || cohort[name] !== undefined) {
         continue;
       }
@@ -198,21 +214,28 @@ export async function officialRelease(version = "latest") {
   return {
     version: release,
     integrity: metadata.dist.integrity,
-    tarball: dist.tarball,
+    tarball: metadata.dist.tarball,
     gitHead: metadata.gitHead,
     cohort,
     packages,
   };
 }
 
-/** @param {Buffer} bytes */
-const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-
 /**
- * @param {Buffer} bytes
+ * @param {string} text
+ * @param {string} label
  * @returns {unknown}
  */
-const parseJson = (bytes) => JSON.parse(bytes.toString("utf8"));
+function parseJson(text, label) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`${label}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
+}
 
 const piApi = "https://api.github.com/repos/earendil-works/pi";
 const installerManifestAsset = "pi-coding-agent-install-package.json";
@@ -241,6 +264,11 @@ async function installerInput(url, headers) {
   return Buffer.from(await response.arrayBuffer());
 }
 
+/** @param {string} url @param {Record<string, string>} headers */
+async function installerJson(url, headers) {
+  return parseJson((await installerInput(url, headers)).toString("utf8"), url);
+}
+
 /** @param {unknown} value */
 const gitObject = (value) =>
   readRecord(readRecord(value, sourceCommitMessage).object, sourceCommitMessage);
@@ -253,21 +281,23 @@ const gitObject = (value) =>
 async function officialPublication(tag) {
   const headers = githubHeaders();
   const [release, ref] = await Promise.all([
-    installerInput(`${piApi}/releases/tags/${tag}`, headers).then(parseJson),
-    installerInput(`${piApi}/git/ref/tags/${tag}`, headers).then(parseJson),
+    installerJson(`${piApi}/releases/tags/${tag}`, headers),
+    installerJson(`${piApi}/git/ref/tags/${tag}`, headers),
   ]);
   const publication = readRecord(release, `Invalid official release: ${tag}`);
   assert.equal(publication.tag_name, tag);
-  assert.equal(publication.draft, false);
-  assert.equal(publication.prerelease, false);
+  assert.equal(publication.draft, false, `Official release is a draft: ${tag}`);
+  assert.equal(publication.prerelease, false, `Official release is a prerelease: ${tag}`);
   let object = gitObject(ref);
-  if (object.type === "tag") {
-    const { sha } = object;
-    assert.ok(typeof sha === "string", sourceCommitMessage);
-    object = gitObject(parseJson(await installerInput(`${piApi}/git/tags/${sha}`, headers)));
+  const seen = new Set();
+  while (object.type === "tag") {
+    const sha = readMatch(object.sha, FULL_SHA_PATTERN, sourceCommitMessage);
+    assert.ok(!seen.has(sha), `${sourceCommitMessage}: annotated tag cycle at ${sha}`);
+    seen.add(sha);
+    object = gitObject(await installerJson(`${piApi}/git/tags/${sha}`, headers));
   }
   assert.equal(object.type, "commit", sourceCommitMessage);
-  return { publication, sourceRef: readMatch(object.sha, /^[a-f0-9]{40}$/) };
+  return { publication, sourceRef: readMatch(object.sha, FULL_SHA_PATTERN, sourceCommitMessage) };
 }
 
 /**
@@ -275,7 +305,7 @@ async function officialPublication(tag) {
  * @param {readonly Record<string, unknown>[]} assets
  * @param {string} tag
  * @param {string} name
- * @returns {Promise<Buffer>}
+ * @returns {Promise<{ bytes: Buffer, sha256: string }>}
  */
 async function installerAsset(assets, tag, name) {
   const [asset, ...others] = assets.filter((candidate) => candidate.name === name);
@@ -284,14 +314,14 @@ async function installerAsset(assets, tag, name) {
     `Missing/ambiguous official installer asset: ${name}`,
   );
   const url = `https://github.com/earendil-works/pi/releases/download/${tag}/${name}`;
-  assert.equal(asset.browser_download_url, url);
+  assert.equal(asset.browser_download_url, url, `Official installer asset URL mismatch: ${name}`);
+  const message = `Invalid official installer asset digest: ${name}`;
+  assert.ok(typeof asset.digest === "string" && asset.digest.startsWith("sha256:"), message);
+  const expected = readMatch(asset.digest.slice("sha256:".length), SHA256_PATTERN, message);
   const bytes = await installerInput(url, {});
-  assert.equal(
-    asset.digest,
-    `sha256:${digest(bytes)}`,
-    `Changed official installer asset: ${name}`,
-  );
-  return bytes;
+  const hash = sha256Hex(bytes);
+  assert.ok(hash === expected, `Changed official installer asset: ${name}`);
+  return { bytes, sha256: hash };
 }
 
 /**
@@ -348,7 +378,7 @@ function freezeOfficialLock(packages, release) {
       typeof integrity === "string" &&
         integrity !== "" &&
         typeof resolved === "string" &&
-        resolved.startsWith("https://registry.npmjs.org/"),
+        resolved.startsWith(NPM_REGISTRY),
       `Unfrozen official runtime package: ${path}`,
     );
   }
@@ -365,31 +395,34 @@ async function officialInstaller(release) {
   const assets = readArray(publication.assets, `Invalid official release: ${tag}`).map((asset) =>
     readRecord(asset, `Invalid official release asset: ${tag}`),
   );
-  const [manifestBytes, lockBytes, sumsBytes] = await Promise.all([
+  const [manifestAsset, lockAsset, sumsAsset] = await Promise.all([
     installerAsset(assets, tag, installerManifestAsset),
     installerAsset(assets, tag, installerLockAsset),
     installerAsset(assets, tag, "SHA256SUMS"),
   ]);
-  const sums = sumsBytes.toString("utf8").trim().split("\n");
-  for (const { asset, bytes, source } of [
-    { asset: installerManifestAsset, bytes: manifestBytes, source: "package.json" },
-    { asset: installerLockAsset, bytes: lockBytes, source: "package-lock.json" },
+  const sums = sumsAsset.bytes.toString("utf8").trim().split(/\r?\n/);
+  for (const { name, hash, source } of [
+    { name: installerManifestAsset, hash: manifestAsset.sha256, source: "package.json" },
+    { name: installerLockAsset, hash: lockAsset.sha256, source: "package-lock.json" },
   ]) {
-    assert.ok(
-      sums.includes(`${digest(bytes)}  ${asset}`),
-      `Official SHA256SUMS mismatch: ${asset}`,
-    );
+    assert.ok(sums.includes(`${hash}  ${name}`), `Official SHA256SUMS mismatch: ${name}`);
     const locked = await installerInput(
       `https://raw.githubusercontent.com/earendil-works/pi/${sourceRef}/packages/coding-agent/install-lock/${source}`,
       {},
     );
     assert.ok(
-      digest(locked) === digest(bytes),
-      "Official installer differs from its release's source lock",
+      sha256Hex(locked) === hash,
+      `Official installer differs from its release's source lock: ${source} at ${sourceRef}`,
     );
   }
-  const manifest = readRecord(parseJson(manifestBytes), "Invalid official installer manifest");
-  const lock = readRecord(parseJson(lockBytes), "Invalid official installer lock");
+  const manifest = readRecord(
+    parseJson(manifestAsset.bytes.toString("utf8"), installerManifestAsset),
+    "Invalid official installer manifest",
+  );
+  const lock = readRecord(
+    parseJson(lockAsset.bytes.toString("utf8"), installerLockAsset),
+    "Invalid official installer lock",
+  );
   assert.equal(manifest.name, `${codingAgent}-install`);
   assert.equal(manifest.version, release.version);
   assert.deepEqual(manifest.dependencies, { [codingAgent]: release.version });
@@ -408,9 +441,9 @@ async function officialInstaller(release) {
     provenance: {
       sourceRef,
       releaseUrl: publication.html_url,
-      manifestSha256: digest(manifestBytes),
-      lockSha256: digest(lockBytes),
-      sumsSha256: digest(sumsBytes),
+      manifestSha256: manifestAsset.sha256,
+      lockSha256: lockAsset.sha256,
+      sumsSha256: sumsAsset.sha256,
     },
   };
 }
@@ -423,7 +456,11 @@ async function officialInstaller(release) {
 /** @param {unknown} value @param {string} expectedVersion @returns {OfficialRelease} */
 function readCachedRelease(value, expectedVersion) {
   const release = readRecord(value, "Invalid cached official release");
-  const version = readMatch(release.version, /^\d+\.\d+\.\d+$/, "Invalid cached official version");
+  const version = readMatch(
+    release.version,
+    exactVersionPattern,
+    "Invalid cached official version",
+  );
   assert.ok(version === expectedVersion, "Cached official installer version mismatch");
   const integrity = readMatch(release.integrity, /^.+$/, "Invalid cached official integrity");
   const tarball = readMatch(release.tarball, /^.+$/, "Invalid cached official tarball");
@@ -431,14 +468,14 @@ function readCachedRelease(value, expectedVersion) {
   /** @type {Record<string, string>} */
   const cohort = {};
   for (const [name, member] of Object.entries(rawCohort)) {
-    cohort[name] = readMatch(member, /^\d+\.\d+\.\d+$/, `Invalid cached cohort version: ${name}`);
+    cohort[name] = readMatch(member, exactVersionPattern, `Invalid cached cohort version: ${name}`);
   }
   const rawPackages = readRecord(release.packages, "Invalid cached official packages");
   /** @type {Record<string, PublishedPackage>} */
   const packages = {};
   for (const [name, pkg] of Object.entries(rawPackages)) {
     const record = readRecord(pkg, `Invalid cached cohort package: ${name}`);
-    assertPublishedIntegrity(record, `Missing cached cohort integrity: ${name}`);
+    assertPublishedIntegrity(record, `Missing cached cohort integrity or tarball: ${name}`);
     packages[name] = record;
   }
   return { version, integrity, tarball, gitHead: release.gitHead, cohort, packages };
@@ -459,11 +496,27 @@ function readCachedInstaller(value, expectedVersion) {
     manifest,
     lock,
     provenance: {
-      sourceRef: readMatch(rawProvenance.sourceRef, /^[a-f0-9]{40}$/),
+      sourceRef: readMatch(
+        rawProvenance.sourceRef,
+        FULL_SHA_PATTERN,
+        "Invalid cached official sourceRef",
+      ),
       releaseUrl: rawProvenance.releaseUrl,
-      manifestSha256: readMatch(rawProvenance.manifestSha256, /^[a-f0-9]{64}$/),
-      lockSha256: readMatch(rawProvenance.lockSha256, /^[a-f0-9]{64}$/),
-      sumsSha256: readMatch(rawProvenance.sumsSha256, /^[a-f0-9]{64}$/),
+      manifestSha256: readMatch(
+        rawProvenance.manifestSha256,
+        SHA256_PATTERN,
+        "Invalid cached official manifestSha256",
+      ),
+      lockSha256: readMatch(
+        rawProvenance.lockSha256,
+        SHA256_PATTERN,
+        "Invalid cached official lockSha256",
+      ),
+      sumsSha256: readMatch(
+        rawProvenance.sumsSha256,
+        SHA256_PATTERN,
+        "Invalid cached official sumsSha256",
+      ),
     },
   };
 }
@@ -473,29 +526,40 @@ function readCachedInstaller(value, expectedVersion) {
  * @param {string | undefined} cachePath
  * @param {string} expectedVersion
  * @param {string | undefined} expectedSha256
- * @returns {{ release: OfficialRelease, installer: OfficialInstaller } | null}
+ * @returns {{ release: OfficialRelease, installer: OfficialInstaller, cacheSha256: string } | null}
  */
 function readOfficialInstallerCache(cachePath, expectedVersion, expectedSha256) {
   if (
     !present(cachePath) ||
     !present(expectedSha256) ||
-    !/^\d+\.\d+\.\d+$/.test(expectedVersion) ||
-    !existsSync(cachePath)
+    !exactVersionPattern.test(expectedVersion)
   ) {
     return null;
   }
   const expected = readMatch(
     expectedSha256,
-    /^[a-f0-9]{64}$/,
+    SHA256_PATTERN,
     "Invalid official installer cache digest",
   );
-  const bytes = readFileSync(cachePath);
-  assert.ok(digest(bytes) === expected, "Cached official installer digest mismatch");
-  const bundle = readRecord(parseJson(bytes), "Invalid cached official installer bundle");
+  let bytes;
+  try {
+    bytes = readFileSync(cachePath);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  assert.ok(sha256Hex(bytes) === expected, "Cached official installer digest mismatch");
+  const bundle = readRecord(
+    parseJson(bytes.toString("utf8"), cachePath),
+    "Invalid cached official installer bundle",
+  );
   assert.equal(bundle.schema, 1, "Unsupported cached official installer schema");
   return {
     release: readCachedRelease(bundle.release, expectedVersion),
     installer: readCachedInstaller(bundle.installer, expectedVersion),
+    cacheSha256: expected,
   };
 }
 
@@ -508,8 +572,15 @@ function readOfficialInstallerCache(cachePath, expectedVersion, expectedSha256) 
 function writeOfficialInstallerCache(cachePath, release, installer) {
   const bytes = Buffer.from(`${JSON.stringify({ schema: 1, release, installer })}\n`, "utf8");
   mkdirSync(dirname(cachePath), { recursive: true });
-  writeFileSync(cachePath, bytes);
-  return digest(bytes);
+  const temporary = join(dirname(cachePath), `.official-installer-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, bytes, { flag: "wx" });
+    renameSync(temporary, cachePath);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+  return sha256Hex(bytes);
 }
 
 /**
@@ -520,10 +591,7 @@ function writeOfficialInstallerCache(cachePath, release, installer) {
 async function resolveOfficialHost(version = "latest", cache = {}) {
   const cached = readOfficialInstallerCache(cache.cachePath, version, cache.cacheSha256);
   if (cached !== null) {
-    return {
-      ...cached,
-      cacheSha256: readMatch(cache.cacheSha256, /^[a-f0-9]{64}$/),
-    };
+    return cached;
   }
   const release = await officialRelease(version);
   const installer = await officialInstaller(release);
@@ -556,23 +624,51 @@ function* cohortVersions(dependencies = {}) {
 }
 
 /**
+ * @param {string} path
+ * @param {Buffer} buffer
+ * @returns {Generator<Buffer, void, undefined>}
+ */
+function* fileChunks(path, buffer) {
+  const fd = openSync(path, "r");
+  try {
+    let bytes = readSync(fd, buffer);
+    while (bytes > 0) {
+      yield buffer.subarray(0, bytes);
+      bytes = readSync(fd, buffer);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Entry names, file contents and symlink targets beneath `root`, in the order hashed into the
  * runtime graph identity.
  * @param {string} root
  * @param {string} [prefix]
+ * @param {Buffer} [buffer]
  * @returns {Generator<string | Buffer, void, undefined>}
  */
-function* graphEntries(root, prefix = "") {
+function* graphEntries(root, prefix = "", buffer = Buffer.allocUnsafe(64 * 1024)) {
   const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name),
+    compareCodeUnits(a.name, b.name),
   );
   for (const entry of entries) {
     const path = join(root, entry.name);
     yield `${prefix}${entry.name}\0`;
     if (entry.isDirectory()) {
-      yield* graphEntries(path, `${prefix}${entry.name}/`);
+      yield "d\0";
+      yield* graphEntries(path, `${prefix}${entry.name}/`, buffer);
+    } else if (entry.isSymbolicLink()) {
+      const target = readlinkSync(path);
+      yield `l\0${Buffer.byteLength(target)}\0${target}`;
     } else {
-      yield entry.isSymbolicLink() ? `link:${readlinkSync(path)}` : readFileSync(path);
+      assert.ok(entry.isFile(), `Unsupported host graph entry: ${path}`);
+      const fileHash = createHash("sha256");
+      for (const chunk of fileChunks(path, buffer)) {
+        fileHash.update(chunk);
+      }
+      yield `f\0${fileHash.digest("hex")}`;
     }
     yield "\0";
   }
@@ -592,8 +688,10 @@ export function hostIdentity(directory, env = process.env) {
   assert.ok(isRecord(bin) && typeof bin.pi === "string" && typeof version === "string", message);
   const index = join(packageDir, "dist", "index.js");
   const cli = join(packageDir, bin.pi);
-  /** @type {unknown} */
-  const tree = JSON.parse(run("npm", ["ls", "--all", "--json"], { cwd: root, env, quiet: true }));
+  const tree = parseJson(
+    run("npm", ["ls", "--all", "--json"], { cwd: root, env, quiet: true }),
+    "npm ls --all --json",
+  );
   /** @type {Record<string, string>} */
   const cohort = {};
   const dependencies = readRecord(tree, "Invalid npm dependency tree").dependencies;
@@ -610,6 +708,7 @@ export function hostIdentity(directory, env = process.env) {
     readJson(typeboxManifest),
     `Invalid package manifest: ${typeboxManifest}`,
   );
+  assert.ok(present(typebox.version), `Invalid typebox version: ${typeboxManifest}`);
   const companions = { typebox: typebox.version };
   /** @type {Record<string, string>} */
   const packageDirs = {};
@@ -637,12 +736,7 @@ export function hostIdentity(directory, env = process.env) {
   };
 }
 
-const forkInstallFiles = new Set([
-  "package.json",
-  "package-lock.json",
-  "install-lock/package.json",
-  "install-lock/package-lock.json",
-]);
+const forkInstallFiles = new Set(FORK_INSTALL_FILES);
 
 /**
  * @param {string} target
@@ -652,21 +746,28 @@ const forkInstallFiles = new Set([
 function verifyForkPackage(target, pkg, artifacts) {
   const { file, name } = pkg;
   assert.ok(typeof file === "string" && typeof name === "string", "Invalid fork artifact receipt");
-  const tarball = resolve(target, file);
   assert.match(
     file,
     /^tarballs\/[^/\\]+\.tgz$/,
     "Fork archive must stay in its artifact directory",
   );
-  assert.equal(sha256(tarball), pkg.sha256, `Changed fork artifact: ${name}`);
+  const tarball = resolve(target, file);
+  const sha256Hash = createHash("sha256");
+  const sha512Hash = createHash("sha512");
+  for (const chunk of fileChunks(tarball, Buffer.allocUnsafe(64 * 1024))) {
+    sha256Hash.update(chunk);
+    sha512Hash.update(chunk);
+  }
+  assert.equal(sha256Hash.digest("hex"), pkg.sha256, `Changed fork artifact: ${name}`);
   assert.deepEqual(
     artifacts.find((artifact) => isRecord(artifact) && artifact.name === name),
     { name, version: pkg.version, tarball: file, integrity: pkg.integrity },
     "Fork receipt differs from native artifact identity",
   );
   assert.equal(
-    `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`,
+    `sha512-${sha512Hash.digest("base64")}`,
     pkg.integrity,
+    `Changed fork artifact integrity: ${name}`,
   );
 }
 
@@ -679,7 +780,7 @@ export function verifyForkArtifact(target) {
     readJson(join(target, "receipt.json")),
     "Invalid fork artifact receipt",
   );
-  const ref = readMatch(receipt.ref, /^[a-f0-9]{40}$/);
+  const ref = readMatch(receipt.ref, FULL_SHA_PATTERN, "Invalid fork artifact receipt ref");
   assert.equal(
     sha256(join(target, "manifest.json")),
     receipt.artifactManifestSha256,
@@ -702,16 +803,18 @@ export function verifyForkArtifact(target) {
     assert.ok(forkInstallFiles.has(file), "Unexpected fork install input");
     assert.equal(sha256(join(target, file)), hash, `Changed fork install input: ${file}`);
   }
-  assert.equal(
-    Object.keys(installFiles).length,
-    4,
+  assert.ok(
+    Object.keys(installFiles).length === forkInstallFiles.size,
     "Fork artifact must carry source and consumer installer inputs",
   );
   const packages = readArray(receipt.packages, "Invalid fork artifact receipt").map((pkg) =>
     readRecord(pkg, "Invalid fork artifact receipt"),
   );
   const artifactPackages = readArray(artifacts.packages, "Invalid fork artifact manifest");
+  const seen = new Set();
   for (const pkg of packages) {
+    assert.ok(!seen.has(pkg.name), `Duplicate fork artifact package: ${String(pkg.name)}`);
+    seen.add(pkg.name);
     verifyForkPackage(target, pkg, artifactPackages);
   }
   assert.ok(
@@ -756,10 +859,10 @@ export async function prepareHost(
     cacheSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
   },
 ) {
-  mkdirSync(directory, { recursive: true });
   if (flavor === "official") {
     const { release, installer } = await resolveOfficialHost(target, installerCache);
     const provenance = { ...release, installer: installer.provenance };
+    mkdirSync(directory, { recursive: true });
     writeJson(join(directory, "package.json"), installer.manifest);
     writeJson(join(directory, "package-lock.json"), installer.lock);
     const identity = installHost(directory, env);
@@ -781,8 +884,9 @@ export async function prepareHost(
     assert.equal(readRecord(installed, "Invalid installed lock").integrity, provenance.integrity);
     return { flavor, ...identity, provenance };
   }
-  assert.equal(flavor, "fork");
+  assert.equal(flavor, "fork", "Host flavor must be official or fork");
   const provenance = verifyForkArtifact(target);
+  mkdirSync(directory, { recursive: true });
   cpSync(target, directory, { recursive: true });
   return { flavor, ...installHost(directory, env), provenance };
 }
@@ -836,7 +940,7 @@ export function assertHostProvidedPackages(manifest, file) {
   const peers = readRecord(manifest.peerDependencies ?? {}, message);
   const nonWildcard = Object.entries(peers)
     .filter(([name, range]) => hostProvidedExtensionPackages.has(name) && range !== "*")
-    .toSorted(([left], [right]) => left.localeCompare(right))
+    .toSorted(([left], [right]) => compareCodeUnits(left, right))
     .map(([name, range]) => `${name}: ${JSON.stringify(range)}`);
   assert.deepEqual(
     nonWildcard,
@@ -914,6 +1018,7 @@ function installDevelopmentCohort(directory, host) {
     }
     const manifest = readObject(join(source, "package.json"));
     const nested = join(source, "node_modules");
+    assert.ok(lstatSync(target).isSymbolicLink(), `Development package is not a link: ${name}`);
     unlinkSync(target);
     cpSync(source, target, {
       recursive: true,
@@ -934,12 +1039,18 @@ function installDevelopmentCohort(directory, host) {
     };
     for (const dependency of Object.keys(dependencies)) {
       const local = join(nested, dependency);
-      const from = existsSync(local) ? local : join(host.directory, "node_modules", dependency);
-      const root = join(installed, dependency);
-      if (!existsSync(from) || from === host.packageDirs[dependency]) {
+      const candidate = existsSync(local)
+        ? local
+        : join(host.directory, "node_modules", dependency);
+      if (!existsSync(candidate)) {
         continue;
       }
-      if (existsSync(root) && realpathSync.native(root) === realpathSync.native(from)) {
+      const from = realpathSync.native(candidate);
+      const root = join(installed, dependency);
+      if (from === host.packageDirs[dependency]) {
+        continue;
+      }
+      if (existsSync(root) && realpathSync.native(root) === from) {
         continue;
       }
       const link = join(target, "node_modules", dependency);
@@ -957,6 +1068,11 @@ function installDevelopmentCohort(directory, host) {
  * @returns {HostIdentity}
  */
 export function selectDevelopmentHost(directory, host, env) {
+  assert.notEqual(
+    realpathSync.native(directory),
+    realpathSync.native(host.directory),
+    "--source and --directory must be different directories",
+  );
   const file = join(directory, "package.json");
   const original = readFileSync(file);
   const lockFile = join(directory, "package-lock.json");

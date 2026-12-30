@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -21,13 +21,29 @@ await test("host selection help needs no arguments; invalid invocations fail bef
     assert.match(result.stdout, /Example:/);
     assert.match(result.stdout, /Exit codes:/);
   }
-  const missing = invoke("--directory", directory, "--version", "0.86.1");
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /Required: --source PATH --directory PATH --version X\.Y\.Z/);
-  for (const version of ["latest", "", "0.86", "0.87.0-beta.1"]) {
-    const invalid = invoke("--source", root, "--directory", directory, "--version", version);
+  for (const args of [
+    ["--directory", directory, "--version", "0.86.1"],
+    ["--source", root, "--version", "0.86.1"],
+  ]) {
+    const missing = invoke(...args);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /Required: --source PATH --directory PATH --version X\.Y\.Z/);
+  }
+  for (const version of [undefined, "latest", "", "00.86.1", "0.86", "0.87.0-beta.1"]) {
+    const versionArgs = version === undefined ? [] : ["--version", version];
+    const invalid = invoke("--source", root, "--directory", directory, ...versionArgs);
     assert.equal(invalid.status, 1, version);
     assert.match(invalid.stderr, /--version must be the exact official X\.Y\.Z release/);
+  }
+  const unknown = invoke("--unknown");
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Unknown option '--unknown'/);
+  const alias = join(root, "alias");
+  symlinkSync(root, alias, "dir");
+  for (const destination of [root, alias]) {
+    const same = invoke("--source", root, "--directory", destination, "--version", "0.86.1");
+    assert.equal(same.status, 1);
+    assert.match(same.stderr, /--source and --directory must be different directories/);
   }
   assert.equal(existsSync(directory), false);
 });
