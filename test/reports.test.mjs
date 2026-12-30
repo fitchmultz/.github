@@ -91,7 +91,6 @@ function fullFleetArtifacts(failedRepo) {
 
 /**
  * Runs `scripts/report-canary.mjs` in an isolated subprocess with mocked GitHub REST responses.
- * Always unlinks `callsFile` before invocation and verifies clean process completion before reading.
  * @param {{
  *   artifacts?: { path: string, data: unknown }[],
  *   conclusion?: string,
@@ -99,9 +98,10 @@ function fullFleetArtifacts(failedRepo) {
  *   ref?: string,
  *   defaultBranch?: string,
  *   selection?: string,
- *   runId?: string,
+ *   repository?: string,
+ *   runId?: string | null,
  *   issuesPages?: unknown[][],
- *   workflowRuns?: unknown[],
+ *   workflowRunsPages?: unknown[],
  *   overrides?: Record<string, MockResponseSpec>,
  * }} [options]
  */
@@ -113,14 +113,16 @@ function runCanary(options = {}) {
     ref = "refs/heads/main",
     defaultBranch = "main",
     selection = "all",
+    repository = "fitchmultz/.github",
     runId = "123",
     issuesPages = [[]],
-    workflowRuns = [],
+    workflowRunsPages = [[]],
     overrides = {},
   } = options;
   const root = mkdtempSync(join(tmpdir(), "pi-canary-harness-"));
   const evidenceDir = join(root, "evidence");
   const callsFile = join(root, "calls.json");
+  const preload = join(root, "mock-github.mjs");
   mkdirSync(evidenceDir, { recursive: true });
   try {
     for (const artifact of artifacts) {
@@ -128,19 +130,13 @@ function runCanary(options = {}) {
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, JSON.stringify(artifact.data));
     }
-    rmSync(callsFile, { force: true });
-    const cliArgs = argv ?? [evidenceDir, conclusion];
-    const result = spawnSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "--eval",
-        `
+    writeFileSync(
+      preload,
+      `
           import { writeFileSync } from "node:fs";
-          import { pathToFileURL } from "node:url";
           const calls = [];
           const issuesPages = ${JSON.stringify(issuesPages)};
-          const workflowRuns = ${JSON.stringify(workflowRuns)};
+          const workflowRunsPages = ${JSON.stringify(workflowRunsPages)};
           const overrides = ${JSON.stringify(overrides)};
           const defaultBranch = ${JSON.stringify(defaultBranch)};
           globalThis.fetch = async (input, init = {}) => {
@@ -170,27 +166,29 @@ function runCanary(options = {}) {
                 const pageIndex = Number(pageMatch[1]) - 1;
                 return Response.json(issuesPages[pageIndex] ?? []);
               }
-              if (url === "https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=" + encodeURIComponent(defaultBranch) + "&status=completed&per_page=100") {
-                return Response.json({ workflow_runs: workflowRuns });
+              const runsUrl = "https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=" + encodeURIComponent(defaultBranch) + "&status=completed&per_page=100";
+              if (url.startsWith(runsUrl + "&page=")) {
+                const pageIndex = Number(new URL(url).searchParams.get("page")) - 1;
+                return Response.json({ workflow_runs: workflowRunsPages[pageIndex] ?? [] });
               }
               throw new Error("Unexpected GitHub read: " + url);
             }
             return Response.json({});
           };
-          process.argv = [process.execPath, ${JSON.stringify(script)}, ...${JSON.stringify(cliArgs)}];
-          try {
-            await import(pathToFileURL(${JSON.stringify(script)}));
-          } finally {
+          process.on("exit", () => {
             writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
-          }
-        `,
-      ],
+          });
+      `,
+    );
+    const result = spawnSync(
+      process.execPath,
+      ["--import", preload, script, ...(argv ?? [evidenceDir, conclusion])],
       {
         encoding: "utf8",
         env: {
           ...process.env,
-          GITHUB_REPOSITORY: "fitchmultz/.github",
-          GITHUB_RUN_ID: runId,
+          GITHUB_REPOSITORY: repository,
+          GITHUB_RUN_ID: runId ?? undefined,
           GH_TOKEN: "fixture-only",
           GITHUB_REF: ref,
           CANARY_REPOSITORY: selection,
@@ -497,7 +495,14 @@ await test("published npm failures replay the published consumer check", () => {
     run,
   );
   assert.ok(report);
-  assert.match(report.body, /^node scripts\/qualify\.mjs .* --published\b/m);
+  assert.ok(
+    report.body
+      .split("\n")
+      .includes(
+        "node scripts/qualify.mjs --repo pi-oracle --source /path/to/checkout --host official --target 0.86.1 --output /tmp/pi-qualification --published",
+      ),
+  );
+  assert.match(report.body, /^- official .*: \*\*failed\*\* \(published-npm\); source /m);
 });
 
 await test("provenance fallback chain prefers ref, then host.version, then provenance.version, then target", () => {
@@ -625,23 +630,29 @@ await test("dynamic backtick fencing, empty-error fallback, shell quoting and se
     /````text\nprimary boom\n\nSecondary error \(cleanup\):\nrm failed\n```nested```\n````/,
   );
 
-  const [boundedSecondary] = failureReports(
+  const cleanup = "Secondary error (cleanup):\n";
+  const longSecondary = [{ phase: "cleanup", error: "s".repeat(6000) }];
+  /** @type {[string, {phase:string,error:string}[], string][]} */
+  const errorCases = [
     [
-      {
-        ...pass,
-        result: "failed",
-        error: "p".repeat(6000),
-        secondaryErrors: [{ phase: "cleanup", error: "s".repeat(2000) }],
-      },
+      "p".repeat(6000),
+      longSecondary,
+      `${"p".repeat(3998)}\n\n${cleanup}${"s".repeat(1000 - cleanup.length)}`,
     ],
-    run,
-    inventory,
-  );
-  assert.ok(boundedSecondary);
-  const blockMatch = /```text\n([\s\S]*?)\n```/.exec(boundedSecondary.body);
-  assert.ok(blockMatch?.[1] !== undefined);
-  assert.ok(blockMatch[1].length <= 5000);
-  assert.match(blockMatch[1], /Secondary error \(cleanup\):/);
+    ["short", longSecondary, `short\n\n${cleanup}${"s".repeat(4993 - cleanup.length)}`],
+    [
+      "primary",
+      [
+        { phase: "cleanup", error: "" },
+        { phase: "teardown", error: "second failure" },
+      ],
+      `primary\n\n${cleanup}See the failing job log\n\nSecondary error (teardown):\nsecond failure`,
+    ],
+  ];
+  for (const [error, secondaryErrors, expected] of errorCases) {
+    const [report] = failureReports([{ ...pass, result: "failed", error, secondaryErrors }], run);
+    assert.equal(/```text\n([\s\S]*?)\n```/.exec(report?.body ?? "")?.[1], expected);
+  }
 });
 
 await test("report grouping and lane ordering are deterministic by code units", () => {
@@ -692,6 +703,17 @@ await test("evidence() validates all qualification fields at the parsing boundar
   assert.equal(parsedStatic.runtimeOnly, false);
   assert.equal(parsedStatic.sourceDirty, false);
 
+  const provenance = { ref: "d".repeat(40), version: "0.86.2" };
+  const target = "0.87.0";
+  for (const [host, expected] of [
+    [{ version: "0.86.1", provenance }, provenance.ref],
+    [{ version: "0.86.1", provenance: { version: provenance.version } }, "0.86.1"],
+    [{ provenance: { version: provenance.version } }, provenance.version],
+    [undefined, target],
+  ]) {
+    assert.equal(evidence({ ...pass, host, target }).target, expected);
+  }
+
   /** @type {unknown[]} */
   const invalidPayloads = [
     null,
@@ -707,11 +729,18 @@ await test("evidence() validates all qualification fields at the parsing boundar
     { ...pass, lane: "" },
     { ...pass, lane: "official\ninjected" },
     { ...pass, lane: "official\r" },
-    { ...pass, lane: "static", flavor: "official" },
+    { ...parsedStatic, flavor: "official" },
+    { ...parsedStatic, platform: "linux" },
+    { ...parsedStatic, node: "v26.1.0" },
+    { ...pass, flavor: undefined },
     { ...pass, flavor: "custom" },
     { ...pass, flavor: 42 },
     { ...pass, node: "v26.1.0\ninjected" },
+    { ...pass, node: "" },
+    { ...pass, node: undefined },
     { ...pass, platform: "linux\rinjected" },
+    { ...pass, platform: "" },
+    { ...pass, platform: undefined },
     { ...pass, phase: "install\nbad" },
     { ...pass, target: "0.86.1\nbad" },
     { ...pass, runtimeOnly: "true" },
@@ -853,6 +882,41 @@ await test("marker ownership checks line 1 only and handles CRLF, quotes, fences
   );
 });
 
+await test("recency prefers dated issues and breaks equal timestamps by issue number", () => {
+  const report = { key: reportKey(pass.repo) };
+  const issue = { state: "open", body: report.key };
+  const undated = [
+    { ...issue, number: 1 },
+    { ...issue, number: 2, updated_at: null },
+    { ...issue, number: 3, updated_at: "invalid" },
+  ];
+  const dated = [5, 4].map((number) => ({
+    state: issue.state,
+    body: issue.body,
+    number,
+    updated_at: "1999-01-01T00:00:00Z",
+  }));
+  const issues = [...undated, ...dated];
+  const matched = matchIssues(issues, report);
+  assert.equal(matched.canonical?.number, 4);
+  assert.deepEqual(
+    matched.duplicates.map(({ number }) => number),
+    [5, 1, 2, 3],
+  );
+
+  const { result, calls } = runCanary({
+    artifacts: [{ path: "qualification.json", data: { ...pass, result: "failed" } }],
+    conclusion: "failure",
+    selection: "fitchmultz/pi-fitch-kit",
+    issuesPages: [issues],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    calls.filter(({ method }) => method !== "GET").map(({ method, url }) => [method, url]),
+    [["PATCH", "https://api.github.com/repos/fitchmultz/.github/issues/4"]],
+  );
+});
+
 await test("only full canaries maintain fleet trackers and retire removed entries on the default branch", () => {
   const issues = [
     {
@@ -866,8 +930,15 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
     { number: 130, state: "open", body: "<!-- pi-compatibility:infrastructure -->" },
     { number: 131, state: "open", body: reportKey(pass.repo) },
   ];
-  for (const { ref, defaultBranch, mayRetire, conclusion = "failure" } of [
+  for (const { ref, defaultBranch, mayRetire, conclusion = "failure", partial = false } of [
     { ref: "refs/heads/main", defaultBranch: "main", mayRetire: false, conclusion: "success" },
+    {
+      ref: "refs/heads/main",
+      defaultBranch: "main",
+      mayRetire: false,
+      conclusion: "success",
+      partial: true,
+    },
     {
       ref: "refs/heads/main",
       defaultBranch: "main",
@@ -881,7 +952,8 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
     { ref: "refs/heads/main", defaultBranch: "", mayRetire: false },
     { ref: "", defaultBranch: "main", mayRetire: false },
   ]) {
-    const artifacts = conclusion === "success" ? [] : [{ path: "qualification.json", data: pass }];
+    const artifacts =
+      conclusion === "success" && !partial ? [] : [{ path: "qualification.json", data: pass }];
     const { result, calls } = runCanary({
       artifacts,
       ref,
@@ -889,15 +961,23 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
       conclusion,
       issuesPages: [issues],
     });
+    const diagnostic =
+      artifacts.length === 0 || conclusion === "download-failed"
+        ? /No qualification evidence was downloaded\./
+        : /Incomplete or inconsistent source evidence:.*macuse/;
     if (conclusion !== "failure") {
       assert.equal(result.status, 1, result.stderr);
-      assert.match(result.stderr, /no qualification evidence/i);
+      assert.match(result.stderr, diagnostic);
       assert.doesNotMatch(result.stdout, /PASS/);
     } else {
       assert.equal(result.status, 0, result.stderr);
     }
+    if (defaultBranch === "") {
+      assert.ok(!calls.some(({ url }) => url.includes("/actions/workflows/")));
+    }
     for (const number of [96, 97]) {
-      const mutations = calls.filter((call) => call.url.includes(`/issues/${String(number)}`));
+      const issuePath = new RegExp(`/issues/${String(number)}(?:/comments)?$`);
+      const mutations = calls.filter((call) => issuePath.test(call.url));
       if (!mayRetire) {
         assert.deepEqual(
           mutations,
@@ -932,15 +1012,10 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
       "open",
       "a failed run still reports missing evidence as infrastructure",
     );
-    if (conclusion === "failure") {
-      assert.match(
-        string(infraBody.body),
-        /Incomplete or inconsistent source evidence:.*macuse/,
-        "non-success runs with incomplete repos include the diagnostic in infrastructure body",
-      );
-    }
+    assert.match(string(infraBody.body), diagnostic);
     if (mayRetire) {
       assert.match(result.stdout, /RETIRED Pi compatibility: pi-local-agents-only \(#96\)/);
+      assert.match(result.stdout, /RETIRED Pi compatibility: pi-edit-session-in-place \(#97\)/);
     } else {
       assert.doesNotMatch(result.stdout, /RETIRED/);
     }
@@ -986,6 +1061,33 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
   );
 });
 
+await test("complete passing artifacts do not hide a cancelled or skipped fleet run", () => {
+  for (const conclusion of ["cancelled", "skipped"]) {
+    const { result, calls } = runCanary({
+      artifacts: fullFleetArtifacts(),
+      conclusion,
+      issuesPages: [
+        [
+          { number: 130, state: "closed", body: reportKey("infrastructure") },
+          { number: 131, state: "open", body: reportKey(pass.repo) },
+        ],
+      ],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const writes = calls.filter(({ method }) => method !== "GET");
+    assert.deepEqual(
+      writes.map(({ url, body }) => [url, readRecord(body).state]),
+      [
+        ["https://api.github.com/repos/fitchmultz/.github/issues/131", "closed"],
+        ["https://api.github.com/repos/fitchmultz/.github/issues/130", "open"],
+      ],
+    );
+    const infraBody = string(readRecord(writes[1]?.body).body);
+    assert.ok(infraBody.includes(`Qualification result: ${conclusion}.`));
+    assert.doesNotMatch(infraBody, /Incomplete or inconsistent source evidence:/);
+  }
+});
+
 await test("integration covers 100-item pagination, PR filtering, duplicate supersession and headers", () => {
   const page1 = [
     ...Array.from({ length: 99 }, (_, index) => ({
@@ -1003,6 +1105,8 @@ await test("integration covers 100-item pagination, PR filtering, duplicate supe
     },
   ];
   const page2 = [
+    { number: 101, state: "open", body: null },
+    { number: 102, state: "open", body: "" },
     {
       number: 100,
       state: "open",
@@ -1025,7 +1129,7 @@ await test("integration covers 100-item pagination, PR filtering, duplicate supe
     "https://api.github.com/repos/fitchmultz/.github",
     "https://api.github.com/repos/fitchmultz/.github/issues?state=all&per_page=100&page=1",
     "https://api.github.com/repos/fitchmultz/.github/issues?state=all&per_page=100&page=2",
-    "https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=main&status=completed&per_page=100",
+    "https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=main&status=completed&per_page=100&page=1",
   ]);
   for (const call of calls) {
     assert.equal(call.headers["x-github-api-version"], "2022-11-28");
@@ -1096,6 +1200,7 @@ await test("integration covers infrastructure open, reopen, close on complete fa
       [
         { number: 130, state: "open", body: reportKey("infrastructure") },
         { number: 131, state: "closed", body: reportKey("pi-fitch-kit") },
+        { number: 132, state: "open", body: reportKey("infrastructure") },
       ],
     ],
   });
@@ -1104,10 +1209,27 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   assert.equal(closedInfra?.method, "PATCH");
   assert.equal(readRecord(closedInfra.body).state, "closed");
   assert.equal(readRecord(closedInfra.body).state_reason, "completed");
+  assert.doesNotMatch(
+    string(readRecord(closedInfra.body).body),
+    /Incomplete or inconsistent source evidence:/,
+  );
+  const supersededInfra = completeFailedPkg.calls.filter(({ url }) =>
+    /\/issues\/132(?:\/comments)?$/.test(url),
+  );
+  assert.deepEqual(
+    supersededInfra.map(({ method }) => method),
+    ["POST", "PATCH"],
+  );
+  assert.match(
+    string(readRecord(supersededInfra[0]?.body).body),
+    /Superseded by #130, which now tracks this report across all hosts\./,
+  );
+  assert.deepEqual(supersededInfra[1]?.body, { state: "closed", state_reason: "not_planned" });
   const reopenedPkg = completeFailedPkg.calls.find((call) => call.url.endsWith("/issues/131"));
   assert.equal(reopenedPkg?.method, "PATCH");
   assert.equal(readRecord(reopenedPkg.body).state, "open");
   assert.ok(!("state_reason" in readRecord(reopenedPkg.body)));
+  assert.match(string(readRecord(reopenedPkg.body).body), /seeded failure/);
 
   // 3b. Reopen closed infrastructure issue when a package fails AND another repo has missing evidence.
   const partialFailedFleet = fullFleetArtifacts("pi-fitch-kit").filter(
@@ -1193,6 +1315,118 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   );
 });
 
+await test("a failed repo supersedes duplicates only when its evidence is complete", () => {
+  for (const complete of [false, true]) {
+    const { result, calls } = runCanary({
+      artifacts: [
+        { path: "official/qualification.json", data: { ...pass, result: "failed" } },
+        ...(complete ? [{ path: "fork/qualification.json", data: fork }] : []),
+      ],
+      conclusion: "failure",
+      selection: "fitchmultz/pi-fitch-kit",
+      issuesPages: [
+        [131, 132].map((number) => ({ number, state: "open", body: reportKey(pass.repo) })),
+      ],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const writes = calls.filter(({ method }) => method !== "GET");
+    assert.deepEqual(
+      writes.map(({ method, url }) => [method, new URL(url).pathname]),
+      [
+        ["PATCH", "/repos/fitchmultz/.github/issues/131"],
+        ...(complete
+          ? [
+              ["POST", "/repos/fitchmultz/.github/issues/132/comments"],
+              ["PATCH", "/repos/fitchmultz/.github/issues/132"],
+            ]
+          : []),
+      ],
+    );
+    assert.equal(readRecord(writes[0]?.body).state, "open");
+    if (complete) {
+      assert.match(string(readRecord(writes[1]?.body).body), /Superseded by #131/);
+      assert.deepEqual(writes[2]?.body, { state: "closed", state_reason: "not_planned" });
+    }
+  }
+});
+
+await test("each repo's highest recorded run includes its canonical, duplicates, and closed history", () => {
+  const recentRun = "9007199254740993";
+  const staleRun = "9007199254740992";
+  for (const highestIssue of [131, 100, 132]) {
+    const issues = [
+      { number: 131, state: "open", updated_at: "2026-04-05T00:00:00Z" },
+      { number: 100, state: "open", updated_at: "2026-04-01T00:00:00Z" },
+      { number: 132, state: "closed", updated_at: "2026-04-06T00:00:00Z" },
+    ].map(({ number, state, updated_at }) => ({
+      number,
+      state,
+      updated_at,
+      body: `${reportKey(pass.repo)}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/${number === highestIssue ? recentRun : "100"}`,
+    }));
+    const { result, calls } = runCanary({
+      artifacts: [
+        { path: "official/qualification.json", data: pass },
+        { path: "fork/qualification.json", data: fork },
+      ],
+      selection: "fitchmultz/pi-fitch-kit",
+      runId: staleRun,
+      issuesPages: [issues],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      calls.filter(({ method }) => method !== "GET"),
+      [],
+    );
+    assert.ok(
+      result.stdout.includes(
+        `STALE Pi compatibility: pi-fitch-kit (run ${staleRun} < ${recentRun})`,
+      ),
+    );
+  }
+});
+
+await test("retirement uses the watermark of all issues for each removed repo", () => {
+  const issues = [
+    { number: 96, repo: "pi-local-agents-only", state: "open", id: 200 },
+    { number: 97, repo: "pi-local-agents-only", state: "open", id: 100 },
+    { number: 98, repo: "pi-edit-session-in-place", state: "open", id: 100 },
+    { number: 99, repo: "pi-edit-session-in-place", state: "closed", id: 300 },
+    { number: 100, repo: "removed-other", state: "open", id: 100 },
+  ].map(({ number, repo, state, id }) => ({
+    number,
+    state,
+    body: `${reportKey(repo)}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/${String(id)}`,
+  }));
+  const { result, calls } = runCanary({
+    artifacts: fullFleetArtifacts(),
+    issuesPages: [issues],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    calls
+      .filter(({ method }) => method !== "GET")
+      .map(({ method, url }) => [method, new URL(url).pathname]),
+    [
+      ["POST", "/repos/fitchmultz/.github/issues/100/comments"],
+      ["PATCH", "/repos/fitchmultz/.github/issues/100"],
+    ],
+  );
+  assert.match(
+    result.stdout,
+    /STALE RETIREMENT Pi compatibility: pi-local-agents-only \(#96\) \(run 123 < 200\)/,
+  );
+  assert.match(
+    result.stdout,
+    /STALE RETIREMENT Pi compatibility: pi-local-agents-only \(#97\) \(run 123 < 200\)/,
+  );
+  assert.match(
+    result.stdout,
+    /STALE RETIREMENT Pi compatibility: pi-edit-session-in-place \(#98\) \(run 123 < 300\)/,
+  );
+  assert.match(result.stdout, /RETIRED Pi compatibility: removed-other \(#100\)/);
+});
+
 await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/newer IDs", () => {
   const highRun = "9007199254740993";
   const lowerRun = "9007199254740992";
@@ -1262,7 +1496,9 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     conclusion: "failure",
     runId: "100",
     issuesPages: [[]],
-    workflowRuns: [{ id: 200, status: "completed", conclusion: "success", event: "schedule" }],
+    workflowRunsPages: [
+      [{ id: 200, status: "completed", conclusion: "success", event: "schedule" }],
+    ],
   });
   assert.equal(staleAfterCleanPass.result.status, 0, staleAfterCleanPass.result.stderr);
   assert.deepEqual(
@@ -1282,7 +1518,9 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     selection: "fitchmultz/pi-fitch-kit",
     runId: "200",
     issuesPages: [[]],
-    workflowRuns: [{ id: 200, status: "completed", conclusion: "success", event: "schedule" }],
+    workflowRunsPages: [
+      [{ id: 200, status: "completed", conclusion: "success", event: "schedule" }],
+    ],
   });
   assert.equal(equalWorkflowRun.result.status, 0, equalWorkflowRun.result.stderr);
   assert.equal(
@@ -1291,7 +1529,7 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     "equal run ID must remain permitted for same-run retry",
   );
 
-  // Completed workflow_dispatch runs and single-repo trackers for another repo must not block an unrelated repo.
+  // Unqualified workflow runs and newer trackers for another repo must not block this update.
   const dispatchDoesNotBlock = runCanary({
     artifacts: [
       { path: "official/qualification.json", data: { ...pass, result: "failed", error: "boom" } },
@@ -1307,21 +1545,33 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
           state: "open",
           body: `${reportKey("macuse")}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/200`,
         },
+        {
+          number: 202,
+          state: "open",
+          body: `${reportKey(pass.repo)}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/99`,
+        },
       ],
     ],
-    workflowRuns: [
-      { id: 200, status: "completed", conclusion: "success", event: "workflow_dispatch" },
+    workflowRunsPages: [
+      [
+        { id: 200, status: "completed", conclusion: "success", event: "workflow_dispatch" },
+        { id: 201, status: "in_progress", conclusion: "success", event: "schedule" },
+        { id: 202, status: "completed", conclusion: "cancelled", event: "schedule" },
+        { id: 203, status: "completed", conclusion: "skipped", event: "push" },
+        { id: 99, status: "completed", conclusion: "failure", event: "push" },
+      ],
     ],
   });
   assert.equal(dispatchDoesNotBlock.result.status, 0, dispatchDoesNotBlock.result.stderr);
-  assert.equal(
-    dispatchDoesNotBlock.calls.filter((call) => call.method === "POST").length,
-    1,
-    "workflow_dispatch runs and another repo's tracker must not falsely block an unrelated repo",
+  assert.deepEqual(
+    dispatchDoesNotBlock.calls
+      .filter(({ method }) => method !== "GET")
+      .map(({ method, url }) => [method, url]),
+    [["PATCH", "https://api.github.com/repos/fitchmultz/.github/issues/202"]],
   );
 
   // Invalid GITHUB_RUN_ID fails closed before any GitHub API calls.
-  for (const badRunId of ["", "0", "-5", "0123", "abc"]) {
+  for (const badRunId of [null, "", "0", "-5", "0123", "abc"]) {
     const invalid = runCanary({
       artifacts: [{ path: "qualification.json", data: pass }],
       conclusion: "failure",
@@ -1331,6 +1581,117 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     assert.equal(invalid.calls.length, 0);
     assert.match(invalid.result.stderr, /GITHUB_RUN_ID/);
   }
+});
+
+await test("the fleet watermark reaches page two and blocks both reporting and retirement", () => {
+  const ignoredRuns = Array.from({ length: 100 }, (_, index) => ({
+    id: 400 - index,
+    status: "completed",
+    ...(index % 2 === 0
+      ? { event: "workflow_dispatch", conclusion: "success" }
+      : { event: "schedule", conclusion: "cancelled" }),
+  }));
+  const { result, calls } = runCanary({
+    artifacts: fullFleetArtifacts("pi-fitch-kit"),
+    conclusion: "failure",
+    issuesPages: [
+      [
+        {
+          number: 96,
+          state: "open",
+          body: `${reportKey("pi-local-agents-only")}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/100`,
+        },
+      ],
+    ],
+    workflowRunsPages: [
+      ignoredRuns,
+      [{ id: 200, status: "completed", conclusion: "failure", event: "schedule" }],
+    ],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    calls.filter(({ url }) => url.includes("/actions/workflows/")).map(({ url }) => url),
+    [1, 2].map(
+      (page) =>
+        `https://api.github.com/repos/fitchmultz/.github/actions/workflows/pi-canary.yml/runs?branch=main&status=completed&per_page=100&page=${String(page)}`,
+    ),
+  );
+  assert.deepEqual(
+    calls.filter(({ method }) => method !== "GET"),
+    [],
+  );
+  assert.match(result.stdout, /STALE Pi compatibility: pi-fitch-kit \(run 123 < 200\)/);
+  assert.match(
+    result.stdout,
+    /STALE RETIREMENT Pi compatibility: pi-local-agents-only \(#96\) \(run 123 < 200\)/,
+  );
+});
+
+await test("a completed push run contributes to the highest fleet watermark", () => {
+  const { result, calls } = runCanary({
+    artifacts: [{ path: "qualification.json", data: { ...pass, result: "failed" } }],
+    conclusion: "failure",
+    selection: "fitchmultz/pi-fitch-kit",
+    workflowRunsPages: [
+      [
+        { id: 100, status: "completed", conclusion: "success", event: "schedule" },
+        { id: 200, status: "completed", conclusion: "success", event: "push" },
+      ],
+    ],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    calls.filter(({ method }) => method !== "GET"),
+    [],
+  );
+  assert.match(result.stdout, /STALE Pi compatibility: pi-fitch-kit \(run 123 < 200\)/);
+});
+
+await test("malformed workflow runs fail closed before mutating trackers", () => {
+  /** @type {[unknown, RegExp][]} */
+  const cases = [[{}, /Expected an array/]];
+  for (const id of [0, 1.5, Number.MAX_SAFE_INTEGER + 1, "200"]) {
+    cases.push([
+      [{ id, status: "completed", conclusion: "success", event: "schedule" }],
+      /Invalid GitHub workflow run id/,
+    ]);
+  }
+  for (const [page, diagnostic] of cases) {
+    const { result, calls } = runCanary({
+      artifacts: [{ path: "qualification.json", data: { ...pass, result: "failed" } }],
+      conclusion: "failure",
+      selection: "fitchmultz/pi-fitch-kit",
+      workflowRunsPages: [page],
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, diagnostic);
+    assert.deepEqual(
+      calls.filter(({ method }) => method !== "GET"),
+      [],
+    );
+  }
+});
+
+await test("canary selection deduplicates known repos but rejects unknown and empty segments", () => {
+  const repo = "fitchmultz/pi-fitch-kit";
+  for (const selection of ["fitchmultz/unknown", `${repo},`, ""]) {
+    const { result, calls } = runCanary({ selection });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Unknown fleet selection:/);
+    assert.deepEqual(calls, []);
+  }
+  const { result, calls } = runCanary({
+    selection: `${repo},${repo}`,
+    conclusion: "failure",
+    artifacts: [{ path: "qualification.json", data: { ...pass, result: "failed" } }],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const writes = calls.filter(({ method }) => method !== "GET");
+  assert.deepEqual(
+    writes.map(({ method }) => method),
+    ["POST"],
+  );
+  assert.equal(readRecord(writes[0]?.body).title, "Pi compatibility: pi-fitch-kit");
 });
 
 await test("integration fails closed on unknown repos, invalid CLI args, invalid issue numbers and API errors", () => {
@@ -1357,7 +1718,7 @@ await test("integration fails closed on unknown repos, invalid CLI args, invalid
   assert.equal(staticWithFlavor.calls.length, 0);
   assert.match(
     staticWithFlavor.result.stderr,
-    /Static qualification artifact must not specify flavor/,
+    /static\/qualification\.json: Static qualification artifact must not specify flavor/,
   );
 
   // Unknown repo in full-fleet run fails before any GitHub call.
@@ -1378,6 +1739,11 @@ await test("integration fails closed on unknown repos, invalid CLI args, invalid
   assert.notEqual(unknownTargeted.result.status, 0);
   assert.equal(unknownTargeted.calls.length, 0);
   assert.match(unknownTargeted.result.stderr, /not in selected fleet inventory: pi-oracle/);
+
+  const wrongRepository = runCanary({ repository: "fitchmultz/pi-fitch-kit" });
+  assert.equal(wrongRepository.result.status, 1);
+  assert.deepEqual(wrongRepository.calls, []);
+  assert.match(wrongRepository.result.stderr, /Canary reports belong in the automation repository/);
 
   // Invalid conclusion fails before any GitHub call.
   const badConclusion = runCanary({
@@ -1434,6 +1800,24 @@ await test("integration fails closed on unknown repos, invalid CLI args, invalid
     /GitHub canary report GET \/: HTTP 403 Forbidden \(request req-abc-123\)/,
   );
 
+  const unprocessable = runCanary({
+    artifacts: [{ path: "qualification.json", data: { ...pass, result: "failed" } }],
+    conclusion: "failure",
+    selection: "fitchmultz/pi-fitch-kit",
+    overrides: {
+      "POST https://api.github.com/repos/fitchmultz/.github/issues": {
+        status: 422,
+        statusText: "Unprocessable Entity",
+        json: { message: "Validation Failed:\nissue title is too long" },
+      },
+    },
+  });
+  assert.equal(unprocessable.result.status, 1);
+  assert.match(
+    unprocessable.result.stderr,
+    /GitHub canary report POST issues: HTTP 422 Unprocessable Entity: Validation Failed: issue title is too long/,
+  );
+
   // Invalid JSON response wraps parse failure with method and path.
   const invalidJson = runCanary({
     artifacts: [{ path: "qualification.json", data: pass }],
@@ -1449,6 +1833,7 @@ await test("integration fails closed on unknown repos, invalid CLI args, invalid
   assert.notEqual(invalidJson.result.status, 0);
   assert.match(
     invalidJson.result.stderr,
-    /GitHub canary report GET issues\?state=all&per_page=100&page=1: invalid JSON response/,
+    /GitHub canary report GET https:\/\/api\.github\.com\/repos\/fitchmultz\/\.github\/issues: invalid JSON \(HTTP 200\)/,
   );
+  assert.doesNotMatch(invalidJson.result.stderr, /<html>not json<\/html>/);
 });

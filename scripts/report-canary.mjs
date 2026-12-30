@@ -1,16 +1,23 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { globSync, readFileSync } from "node:fs";
+import { globSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import {
+  compareCodeUnits,
   fleetLanes,
+  FULL_SHA_PATTERN,
+  GITHUB_API_VERSION,
   githubHeaders,
+  isPositiveSafeInteger,
+  isRecord,
+  parseJsonResponse,
   present,
   readArray,
+  readJson,
   readMatch,
   readRecord,
   records,
+  RUN_ID_PATTERN,
   runnerPlatform,
   string,
 } from "./common.mjs";
@@ -19,8 +26,6 @@ import { releaseFetch } from "./release-fetch.mjs";
 const MAX_ERROR_LENGTH = 5000;
 const SECONDARY_ERROR_RESERVE = 1000;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+$/;
-const SHA_PATTERN = /^[a-f0-9]{40}$/;
-const RUN_ID_PATTERN = /^[1-9]\d*$/;
 const MARKER_LINE = /^<!-- pi-compatibility:([A-Za-z0-9_.-]+) -->$/;
 const RUN_LINE =
   /^Latest (?:qualification|run): https:\/\/github\.com\/fitchmultz\/\.github\/actions\/runs\/([1-9]\d*)$/;
@@ -35,7 +40,8 @@ const VALID_CONCLUSIONS = new Set([
 
 /** @typedef {import("./common.mjs").FleetEntry} FleetEntry */
 /** @typedef {{key:string,repo?:string,title:string,body:string,failed:boolean,complete:boolean}} Report */
-/** @typedef {{body?:string|null,state:string,number?:number,updated_at?:string,pull_request?:unknown}} Issue */
+/** @typedef {{body?:string|null,state:string,number?:number,updated_at?:string|null,pull_request?:unknown}} Issue */
+/** @typedef {Issue & {number: number}} NumberedIssue */
 /** @typedef {{phase:string,error:string}} SecondaryError */
 /** @typedef {{version?:string|undefined,provenance?:{ref?:string|undefined,version?:string|undefined}|undefined}} HostEvidence */
 /**
@@ -57,19 +63,6 @@ const VALID_CONCLUSIONS = new Set([
  * }} Evidence
  */
 /** @typedef {(path: string, method?: string, body?: object) => Promise<unknown>} GitHubClient */
-
-/**
- * Deterministic code-unit comparator (locale-independent).
- * @param {string} a
- * @param {string} b
- * @returns {number}
- */
-function compareCodeUnits(a, b) {
-  if (a < b) {
-    return -1;
-  }
-  return a > b ? 1 : 0;
-}
 
 /**
  * Returns a Markdown backtick fence strictly longer than any backtick run in `text` (min 3).
@@ -255,15 +248,22 @@ export function evidence(value) {
   assert.notEqual(repo, "infrastructure", "Qualification repository cannot be infrastructure");
   const result = string(item.result, "Qualification result must be a string");
   assert.ok(result === "passed" || result === "failed", `Invalid qualification result: ${result}`);
-  const source = readMatch(item.source, SHA_PATTERN, "Invalid qualification source commit");
+  const source = readMatch(item.source, FULL_SHA_PATTERN, "Invalid qualification source commit");
   const lane = requiredSingleLine(item.lane, "lane");
   const flavor = optionalFlavor(item.flavor);
-  assert.ok(
-    lane !== "static" || flavor === undefined,
-    "Static qualification artifact must not specify flavor",
-  );
-  const node = optionalSingleLine(item.node, "node");
-  const platform = optionalSingleLine(item.platform, "platform");
+  const isStatic = lane === "static";
+  if (isStatic) {
+    assert.ok(flavor === undefined, "Static qualification artifact must not specify flavor");
+    assert.ok(
+      item.platform === undefined,
+      "Static qualification artifact must not specify platform",
+    );
+    assert.ok(item.node === undefined, "Static qualification artifact must not specify node");
+  } else {
+    assert.ok(flavor !== undefined, "Runtime qualification artifact must specify flavor");
+  }
+  const platform = isStatic ? undefined : requiredSingleLine(item.platform, "platform");
+  const node = isStatic ? undefined : requiredSingleLine(item.node, "node");
   const phase = optionalSingleLine(item.phase, "phase");
   const rawTarget = optionalSingleLine(item.target, "target");
   const error = item.error === undefined ? undefined : string(item.error, "error must be a string");
@@ -388,7 +388,7 @@ function isReportComplete(results, entry) {
   if (
     entry === undefined ||
     source === undefined ||
-    !SHA_PATTERN.test(source) ||
+    !FULL_SHA_PATTERN.test(source) ||
     !results.every((result) => result.source === source && result.sourceDirty !== true) ||
     !hasConsistentHostIdentities(results)
   ) {
@@ -483,7 +483,7 @@ export function failureReports(qualifications, runUrl, inventory = fleet) {
     });
 }
 
-/** @param {string | undefined} timestamp @returns {number} */
+/** @param {string | null | undefined} timestamp @returns {number} */
 function parseTimestamp(timestamp) {
   if (!present(timestamp)) {
     return Number.NEGATIVE_INFINITY;
@@ -504,9 +504,10 @@ function compareIssuesByRecency(a, b) {
 
 // Choose the issue that carries a repository's report and every older duplicate that it supersedes.
 /**
- * @param {Issue[]} issues
+ * @template {Issue} T
+ * @param {T[]} issues
  * @param {{key:string}} report
- * @returns {{canonical: Issue | undefined, duplicates: Issue[]}}
+ * @returns {{canonical: T | undefined, duplicates: T[]}}
  */
 export function matchIssues(issues, report) {
   const targetRepo = markerRepo(report.key);
@@ -528,9 +529,10 @@ export function matchIssues(issues, report) {
 // Removed fleet entries produce no new qualification artifacts. Retire only open, marker-owned
 // issues for those entries, separately from passing qualification (which still needs full evidence).
 /**
- * @param {Issue[]} issues
+ * @template {Issue} T
+ * @param {T[]} issues
  * @param {FleetEntry[]} [inventory]
- * @returns {{repo: string, issue: Issue}[]}
+ * @returns {{repo: string, issue: T}[]}
  */
 export function retiredIssues(issues, inventory = fleet) {
   const active = new Set(inventory.map((entry) => entry.repo));
@@ -558,13 +560,9 @@ function selectInventory(selection) {
   if (selection === "all") {
     return fleet;
   }
-  const requested = selection.split(",");
-  const names = new Set(requested);
+  const names = new Set(selection.split(","));
   const inventory = fleet.filter(({ repo }) => names.has(`fitchmultz/${repo}`));
-  assert.ok(
-    requested.length === names.size && inventory.length === names.size,
-    `Unknown fleet selection: ${selection}`,
-  );
+  assert.ok(inventory.length === names.size, `Unknown fleet selection: ${selection}`);
   return inventory;
 }
 
@@ -577,7 +575,16 @@ function canaryReports(directory, conclusion, runUrl, selection) {
       ? []
       : globSync("**/qualification.json", { cwd: directory }).sort(compareCodeUnits);
   const qualifications = artifacts.map((file) => {
-    const parsed = evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8")));
+    const artifact = readJson(resolve(directory, file));
+    /** @type {Evidence} */
+    let parsed;
+    try {
+      parsed = evidence(artifact);
+    } catch (cause) {
+      throw new Error(`${file}: ${cause instanceof Error ? cause.message : String(cause)}`, {
+        cause,
+      });
+    }
     assert.ok(
       selectedRepos.has(parsed.repo),
       `Qualification artifact ${file} references repository not in selected fleet inventory: ${parsed.repo}`,
@@ -606,12 +613,13 @@ function canaryReports(directory, conclusion, runUrl, selection) {
     incomplete.length > 0 ||
     (conclusion !== "success" && !reports.some((report) => report.failed));
   const showDiagnostic = missing || incomplete.length > 0;
+  const infrastructureKey = reportKey("infrastructure");
   reports.push({
-    key: "<!-- pi-compatibility:infrastructure -->",
+    key: infrastructureKey,
     failed: infraFailed,
-    complete: !infraFailed && incomplete.length === 0,
+    complete: !infraFailed,
     title: "Pi compatibility: fleet qualification infrastructure",
-    body: `<!-- pi-compatibility:infrastructure -->\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}.${showDiagnostic ? ` ${diagnostic}` : ""} A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
+    body: `${infrastructureKey}\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}.${showDiagnostic ? ` ${diagnostic}` : ""} A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
   });
   return { reports, error };
 }
@@ -620,42 +628,53 @@ function canaryReports(directory, conclusion, runUrl, selection) {
 function createGitHubClient(repository) {
   return async function github(path, method = "GET", body) {
     const displayPath = path === "" ? "/" : path;
+    const url = new URL(
+      `https://api.github.com/repos/${repository}${path !== "" ? `/${path}` : ""}`,
+    );
     const headers = {
       ...githubHeaders(),
-      "X-GitHub-Api-Version": "2022-11-28",
+      "X-GitHub-Api-Version": GITHUB_API_VERSION,
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
     };
-    const response = await releaseFetch(
-      "GitHub",
-      `https://api.github.com/repos/${repository}${path !== "" ? `/${path}` : ""}`,
-      {
-        method,
-        headers,
-        signal: AbortSignal.timeout(30_000),
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      },
-    );
+    const response = await releaseFetch("GitHub", url, {
+      method,
+      headers,
+      attemptTimeoutMs: 30_000,
+      preserveErrorBody: true,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
     if (!response.ok) {
       const statusText = response.statusText !== "" ? ` ${response.statusText}` : "";
       const requestId = response.headers.get("x-github-request-id");
       const requestDetail = present(requestId) ? ` (request ${requestId})` : "";
+      let detail = "";
+      try {
+        const payload = parseJsonResponse(
+          "GitHub canary report",
+          method,
+          url,
+          response.status,
+          text,
+        );
+        if (isRecord(payload) && present(payload.message)) {
+          const message = payload.message.replaceAll(/[\r\n]+/g, " ").trim();
+          detail = message === "" ? "" : `: ${message}`;
+        }
+      } catch {
+        // Non-JSON error bodies do not add to the HTTP diagnosis.
+      }
       throw new Error(
-        `GitHub canary report ${method} ${displayPath}: HTTP ${String(response.status)}${statusText}${requestDetail}`,
+        `GitHub canary report ${method} ${displayPath}: HTTP ${String(response.status)}${statusText}${requestDetail}${detail}`,
       );
     }
-    try {
-      return await response.json();
-    } catch (cause) {
-      throw new Error(`GitHub canary report ${method} ${displayPath}: invalid JSON response`, {
-        cause,
-      });
-    }
+    return parseJsonResponse("GitHub canary report", method, url, response.status, text);
   };
 }
 
-/** @param {GitHubClient} github @returns {Promise<Issue[]>} */
+/** @param {GitHubClient} github @returns {Promise<NumberedIssue[]>} */
 async function listIssues(github) {
-  /** @type {Issue[]} */
+  /** @type {NumberedIssue[]} */
   const entries = [];
   for (let page = 1; ; page++) {
     const batch = await github(`issues?state=all&per_page=100&page=${String(page)}`);
@@ -665,14 +684,14 @@ async function listIssues(github) {
         continue;
       }
       assert.ok(
-        typeof issue.number === "number" && Number.isSafeInteger(issue.number) && issue.number > 0,
+        isPositiveSafeInteger(issue.number),
         `Invalid GitHub issue number: ${String(issue.number)}`,
       );
       entries.push({
         number: issue.number,
         body: string(issue.body ?? ""),
         state: string(issue.state),
-        updated_at: string(issue.updated_at ?? "0"),
+        updated_at: string(issue.updated_at ?? ""),
       });
     }
     if (items.length < 100) {
@@ -685,7 +704,7 @@ async function listIssues(github) {
 /** @param {unknown} value @returns {bigint} */
 function parseWorkflowRunId(value) {
   assert.ok(
-    typeof value === "number" && Number.isSafeInteger(value) && value > 0,
+    isPositiveSafeInteger(value),
     `Invalid GitHub workflow run id: ${JSON.stringify(value)}`,
   );
   return BigInt(value);
@@ -711,27 +730,32 @@ async function latestFleetRunId(github, defaultBranch) {
   if (!present(defaultBranch)) {
     return;
   }
-  const payload = readRecord(
-    await github(
-      `actions/workflows/pi-canary.yml/runs?branch=${encodeURIComponent(defaultBranch)}&status=completed&per_page=100`,
-    ),
-    "Invalid GitHub workflow runs response",
-  );
-  /** @type {bigint | undefined} */
-  let highest;
-  for (const run of records(payload.workflow_runs)) {
-    const id = parseWorkflowRunId(run.id);
-    if (isCompletedFullFleetRun(run) && (highest === undefined || id > highest)) {
-      highest = id;
+  for (let page = 1; ; page++) {
+    const payload = readRecord(
+      await github(
+        `actions/workflows/pi-canary.yml/runs?branch=${encodeURIComponent(defaultBranch)}&status=completed&per_page=100&page=${String(page)}`,
+      ),
+      "Invalid GitHub workflow runs response",
+    );
+    const runs = records(payload.workflow_runs);
+    /** @type {bigint | undefined} */
+    let highest;
+    for (const run of runs) {
+      const id = parseWorkflowRunId(run.id);
+      if (isCompletedFullFleetRun(run)) {
+        highest = maxRunId(highest, id);
+      }
+    }
+    if (highest !== undefined || runs.length < 100) {
+      return highest;
     }
   }
-  return highest;
 }
 
 /**
  * @param {GitHubClient} github
  * @param {Report} report
- * @param {Issue | undefined} canonical
+ * @param {NumberedIssue | undefined} canonical
  */
 async function syncTracker(github, report, canonical) {
   if (!report.failed && !report.complete) {
@@ -751,35 +775,39 @@ async function syncTracker(github, report, canonical) {
   }
 }
 
+/** @param {GitHubClient} github @param {number} number @param {string} body */
+async function closeAsNotPlanned(github, number, body) {
+  await github(`issues/${String(number)}/comments`, "POST", { body });
+  await github(`issues/${String(number)}`, "PATCH", {
+    state: "closed",
+    state_reason: "not_planned",
+  });
+}
+
 /**
  * @param {GitHubClient} github
- * @param {Issue[]} issues
+ * @param {NumberedIssue[]} issues
  * @param {Report} report
  * @param {string} runUrl
  * @param {bigint} currentRunId
- * @param {bigint | undefined} infraRunId
+ * @param {bigint | undefined} recorded
  */
-async function updateReport(github, issues, report, runUrl, currentRunId, infraRunId) {
-  const { canonical, duplicates } = matchIssues(issues, report);
-  const recorded = maxRunId(
-    infraRunId,
-    recordedRunId(canonical?.body),
-    ...duplicates.map((issue) => recordedRunId(issue.body)),
-  );
+async function updateReport(github, issues, report, runUrl, currentRunId, recorded) {
   if (recorded !== undefined && currentRunId < recorded) {
     console.log(`STALE ${report.title} (run ${String(currentRunId)} < ${String(recorded)})`);
     return;
   }
+  const { canonical, duplicates } = matchIssues(issues, report);
   await syncTracker(github, report, canonical);
   const superseded = report.complete ? duplicates : [];
-  for (const duplicate of superseded) {
-    await github(`issues/${String(duplicate.number)}/comments`, "POST", {
-      body: `Superseded by ${canonical ? `#${String(canonical.number)}` : "the repository's single compatibility issue"}, which now tracks ${report.repo ?? "this report"} across all hosts. Latest run: ${runUrl}`,
-    });
-    await github(`issues/${String(duplicate.number)}`, "PATCH", {
-      state: "closed",
-      state_reason: "not_planned",
-    });
+  if (canonical !== undefined) {
+    for (const duplicate of superseded) {
+      await closeAsNotPlanned(
+        github,
+        duplicate.number,
+        `Superseded by #${String(canonical.number)}, which now tracks ${report.repo ?? "this report"} across all hosts. Latest run: ${runUrl}`,
+      );
+    }
   }
   const canonicalNote = canonical ? ` (#${String(canonical.number)})` : "";
   const supersededNote =
@@ -791,27 +819,33 @@ async function updateReport(github, issues, report, runUrl, currentRunId, infraR
 
 /**
  * @param {GitHubClient} github
- * @param {Issue[]} issues
+ * @param {NumberedIssue[]} issues
  * @param {string} runUrl
  * @param {bigint} currentRunId
- * @param {bigint | undefined} infraRunId
+ * @param {bigint | undefined} fleetWatermark
+ * @param {ReadonlyMap<string, bigint>} repoWatermarks
  */
-async function retireRemovedIssues(github, issues, runUrl, currentRunId, infraRunId) {
+async function retireRemovedIssues(
+  github,
+  issues,
+  runUrl,
+  currentRunId,
+  fleetWatermark,
+  repoWatermarks,
+) {
   for (const { repo, issue } of retiredIssues(issues)) {
-    const recorded = maxRunId(infraRunId, recordedRunId(issue.body));
+    const recorded = maxRunId(fleetWatermark, repoWatermarks.get(repo));
     if (recorded !== undefined && currentRunId < recorded) {
       console.log(
         `STALE RETIREMENT Pi compatibility: ${repo} (#${String(issue.number)}) (run ${String(currentRunId)} < ${String(recorded)})`,
       );
       continue;
     }
-    await github(`issues/${String(issue.number)}/comments`, "POST", {
-      body: `fitchmultz/${repo} is no longer in this canary revision's fleet.json. Closing this automation-owned tracking issue as not planned, not as a passing compatibility check. The last qualification evidence above is retained. Latest canary: ${runUrl}`,
-    });
-    await github(`issues/${String(issue.number)}`, "PATCH", {
-      state: "closed",
-      state_reason: "not_planned",
-    });
+    await closeAsNotPlanned(
+      github,
+      issue.number,
+      `fitchmultz/${repo} is no longer in this canary revision's fleet.json. Closing this automation-owned tracking issue as not planned, not as a passing compatibility check. The last qualification evidence above is retained. Latest canary: ${runUrl}`,
+    );
     console.log(`RETIRED Pi compatibility: ${repo} (#${String(issue.number)})`);
   }
 }
@@ -848,15 +882,23 @@ async function main() {
   // Resolve the current default branch independently of the trigger's webhook payload.
   const defaultBranch = readRecord(await github("")).default_branch;
   const issues = await listIssues(github);
-  const infraRunId = maxRunId(
-    ...issues
-      .filter((issue) => markerRepo(issue.body) === "infrastructure")
-      .map((issue) => recordedRunId(issue.body)),
-  );
+  /** @type {Map<string, bigint>} */
+  const repoWatermarks = new Map();
+  for (const issue of issues) {
+    const repo = markerRepo(issue.body);
+    if (repo === undefined) {
+      continue;
+    }
+    const recorded = maxRunId(repoWatermarks.get(repo), recordedRunId(issue.body));
+    if (recorded !== undefined) {
+      repoWatermarks.set(repo, recorded);
+    }
+  }
   const workflowHighWater = await latestFleetRunId(github, defaultBranch);
-  const fleetWatermark = maxRunId(infraRunId, workflowHighWater);
+  const fleetWatermark = maxRunId(repoWatermarks.get("infrastructure"), workflowHighWater);
   for (const report of reports) {
-    await updateReport(github, issues, report, runUrl, currentRunId, fleetWatermark);
+    const recorded = maxRunId(fleetWatermark, repoWatermarks.get(report.repo ?? "infrastructure"));
+    await updateReport(github, issues, report, runUrl, currentRunId, recorded);
   }
   const canRetire =
     selection === "all" &&
@@ -864,10 +906,10 @@ async function main() {
     present(defaultBranch) &&
     process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
   if (canRetire) {
-    await retireRemovedIssues(github, issues, runUrl, currentRunId, fleetWatermark);
+    await retireRemovedIssues(github, issues, runUrl, currentRunId, fleetWatermark, repoWatermarks);
   }
 }
 
-if (present(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (import.meta.main) {
   await main();
 }
