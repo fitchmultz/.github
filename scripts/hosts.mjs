@@ -660,12 +660,15 @@ function* graphEntries(root, prefix = "", buffer = Buffer.allocUnsafe(64 * 1024)
       yield "d\0";
       yield* graphEntries(path, `${prefix}${entry.name}/`, buffer);
     } else if (entry.isSymbolicLink()) {
-      yield "l\0";
-      yield readlinkSync(path);
+      const target = readlinkSync(path);
+      yield `l\0${Buffer.byteLength(target)}\0${target}`;
     } else {
       assert.ok(entry.isFile(), `Unsupported host graph entry: ${path}`);
-      yield "f\0";
-      yield* fileChunks(path, buffer);
+      const fileHash = createHash("sha256");
+      for (const chunk of fileChunks(path, buffer)) {
+        fileHash.update(chunk);
+      }
+      yield `f\0${fileHash.digest("hex")}`;
     }
     yield "\0";
   }

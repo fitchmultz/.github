@@ -510,6 +510,14 @@ export default [build, required, optional, shared, sharedPeer];`,
   rmSync(graphLink);
   writeFileSync(graphLink, "link:cli.js");
   assert.notEqual(hostIdentity(host, env).runtimeGraphSha256, prepared.runtimeGraphSha256);
+  const frameA = join(dist, "frame-a");
+  const frameB = join(dist, "frame-b");
+  writeFileSync(frameA, "X");
+  writeFileSync(frameB, "Y");
+  const splitGraph = hostIdentity(host, env).runtimeGraphSha256;
+  rmSync(frameB);
+  writeFileSync(frameA, "X\0frame-b\0f\0Y");
+  assert.notEqual(hostIdentity(host, env).runtimeGraphSha256, splitGraph);
 });
 
 // These failure cases stop before host identity can be read.
