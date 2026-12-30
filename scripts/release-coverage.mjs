@@ -1,179 +1,516 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdtempDisposableSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { appendFileSync, createWriteStream, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
-import {
-  fleetLanes,
-  isRecord,
-  readArray,
-  readRecord,
-  records,
-  string,
-  readJson,
-} from "./common.mjs";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { fleetLanes, githubHeaders, isRecord, present, readRecord, records } from "./common.mjs";
+import { newer, versionParts } from "./npm-release-core.mjs";
+import { git } from "./npm-version-files.mjs";
 import { isVersionCommit } from "./npm-version.mjs";
+import { releaseFetch } from "./release-fetch.mjs";
 
 const sha = /^[a-f0-9]{40}$/;
 const defaultWorkflow = ".github/workflows/pi-compatibility.yml";
+const defaultReceiptName = "qualification-receipt";
+const receiptFile = "qualification-receipt.json";
+const pageSize = 100;
+const maxPages = 10;
+const maxZipBytes = 8 * 1024 * 1024;
+const timeout = 30_000;
 
-/** @param {string} repository @param {string|undefined} requiredLanes */
-function expectedLanes(repository, requiredLanes) {
-  if (requiredLanes !== undefined && requiredLanes !== "") {
-    return records(JSON.parse(requiredLanes));
-  }
-  const entry = fleet.find((item) => `fitchmultz/${item.repo}` === repository);
-  assert.ok(entry);
-  return fleetLanes(entry).map(({ os, host, node }) => ({ os, host, node }));
+/** @typedef {{source:string,repository:string,sourceRef:string,releaseSource:string,officialVersion:string,forkRef:string,automationRef:string,workflowPath?:string|undefined,requiredLanes?:string|undefined,receiptName?:string|undefined,extraJson?:string|undefined}} Plan */
+/** @template T @typedef {T | Promise<T>} CallbackResult */
+/** @typedef {(path:string)=>CallbackResult<unknown>} Api */
+/** @typedef {(id:number)=>CallbackResult<unknown>} Receipt */
+/** @typedef {{covered:boolean,reason:string}} Coverage */
+/** @typedef {{os:string,host:string,node:string}} Lane */
+/** @typedef {{workflowPath:string,lanes:Lane[],extra:Record<string,unknown>}} Inputs */
+/** @typedef {{testedTree:string,officialVersion:string,forkRef:string,automationRef:string,extra:Record<string,unknown>}} Evidence */
+/** @typedef {{mismatched:Set<string>,artifactErrors:boolean,truncated:boolean}} Inspection */
+/** @typedef {(path:string, redirect?: "manual" | "follow")=>Promise<Response>} GitHubRequest */
+/** @typedef {{id:number,createdAt:number}} Artifact */
+
+/** @param {string} value @returns {string} */
+function oneLine(value) {
+  return value.replaceAll(/[\r\n]+/g, " ");
 }
 
-/** @param {unknown} receipt @param {Record<string,unknown>} expected @param {unknown[]} lanes */
-function matches(receipt, expected, lanes) {
-  if (!isRecord(receipt) || !Array.isArray(receipt.lanes)) {
-    return false;
-  }
-  const actualLanes = readArray(receipt.lanes);
-  return (
-    [receipt.testedSha, receipt.prBase].every(
-      (value) => typeof value === "string" && sha.test(value),
-    ) &&
-    Object.entries(expected).every(([key, value]) => isDeepStrictEqual(receipt[key], value)) &&
-    lanes.every((lane) => actualLanes.some((actual) => isDeepStrictEqual(actual, lane)))
-  );
+/** @param {string|undefined} value @param {string} fallback @returns {string} */
+function defaulted(value, fallback) {
+  return present(value) ? value : fallback;
 }
 
-// A batch of merged PRs can point pi-npm-source at the first change. The tree
-// actually packaged by the versioner is always the bump's immediate parent.
-/** @typedef {{source:string, repository:string,sourceRef:string,releaseSource:string,officialVersion:string,forkRef:string,automationRef:string,workflowPath?:string|undefined,requiredLanes?:string|undefined,extraJson?:string|undefined}} Plan */
-/** @typedef {(path:string)=>unknown} Api */
-/** @typedef {(id:number)=>unknown} Receipt */
-/** @param {Plan} plan @param {Api} api @param {Receipt} receiptFor */
-export async function releaseCoverage(plan, api, receiptFor) {
+/** @param {string} reason @param {unknown} error @returns {Coverage} */
+function failed(reason, error) {
+  const detail = error instanceof Error ? stripVTControlCharacters(error.message) : "Unknown error";
+  const token = process.env.GH_TOKEN;
+  const safe = present(token) ? detail.replaceAll(token, "[redacted]") : detail;
+  console.error(`${reason}: ${oneLine(safe)}`);
+  return { covered: false, reason };
+}
+
+/** @param {string} text @param {string} label @returns {unknown} */
+function parseJson(text, label) {
   try {
-    const {
-      source,
-      repository,
-      sourceRef,
-      releaseSource,
-      officialVersion,
-      forkRef,
-      automationRef,
-      workflowPath = defaultWorkflow,
-      requiredLanes,
-      extraJson = "{}",
-    } = plan;
-    for (const ref of [sourceRef, releaseSource, forkRef, automationRef]) {
-      assert.match(ref, sha);
-    }
-    assert.match(officialVersion, /^\d+\.\d+\.\d+$/);
-    /** @param {...string} args */
-    const git = (...args) => execFileSync("git", args, { cwd: source, encoding: "utf8" }).trim();
-    const parent = git("rev-parse", `${sourceRef}^`);
-    const commit = { sha: sourceRef, message: git("show", "-s", "--format=%B", sourceRef) };
-    const bump = await isVersionCommit(commit, parent, (ref) => api(`commits/${ref}`), source);
-    if (
-      ![
-        bump?.source === releaseSource,
-        git("rev-list", "--parents", "-1", sourceRef) === `${sourceRef} ${parent}`,
-      ].every(Boolean)
-    ) {
-      return {
-        covered: false,
-        reason: "Not a verified version-only commit for this release source",
-      };
-    }
-    /** @param {string} ref */
-    const version = (ref) =>
-      string(readRecord(JSON.parse(git("show", `${ref}:package.json`))).version);
-    const lock = readRecord(JSON.parse(git("show", `${sourceRef}:package-lock.json`)));
-    const current = version(sourceRef);
-    assert.match(current, /^\d+\.\d+\.\d+$/);
-    assert.ok(
-      current !== version(parent) &&
-        lock.version === current &&
-        readRecord(readRecord(lock.packages)[""]).version === current,
-    );
-    const testedTree = git("rev-parse", `${parent}^{tree}`);
-    const prHead = mergedHead(api, parent);
-    if (prHead === undefined) {
-      return { covered: false, reason: "No merged main PR for the bump parent" };
-    }
-    assert.match(prHead, sha);
-    const lanes = expectedLanes(repository, requiredLanes);
-    validateLanes(lanes);
-    const extra = readRecord(JSON.parse(extraJson));
-    const expected = { prHead, testedTree, officialVersion, forkRef, automationRef, extra };
-    return findReceipt(workflowPath, expected, lanes, api, receiptFor);
+    return JSON.parse(text);
   } catch {
-    return {
-      covered: false,
-      reason: "Release inputs or qualification evidence unavailable or invalid",
-    };
+    throw new Error(`${label} is not valid JSON`);
   }
 }
-/** @param {unknown[]} lanes */
-function validateLanes(lanes) {
+
+/** @param {unknown} lane @returns {lane is Lane} */
+function isLane(lane) {
+  return isRecord(lane) && present(lane.os) && present(lane.host) && present(lane.node);
+}
+
+/** @param {string} repository @param {string|undefined} requiredLanes @returns {Lane[]} */
+function expectedLanes(repository, requiredLanes) {
+  /** @type {unknown[]} */
+  let lanes;
+  if (present(requiredLanes)) {
+    lanes = records(parseJson(requiredLanes, "Required lanes"));
+  } else {
+    const entry = fleet.find((item) => `fitchmultz/${item.repo}` === repository.toLowerCase());
+    assert.ok(entry, "No fleet lanes for this repository; provide required lanes");
+    lanes = fleetLanes(entry);
+  }
+  assert.ok(lanes.length > 0 && lanes.every(isLane), "Required lanes must have os, host, and node");
+  return lanes.map(({ os, host, node }) => ({ os, host, node }));
+}
+
+/** @param {Plan} plan @returns {Inputs} */
+function coverageInputs(plan) {
+  assert.match(plan.repository, /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/, "Invalid repository");
+  const source = /** @type {unknown} */ (plan.source);
+  assert.ok(present(source), "Source directory is required");
+  for (const key of /** @type {const} */ ([
+    "sourceRef",
+    "releaseSource",
+    "forkRef",
+    "automationRef",
+  ])) {
+    assert.match(plan[key], sha, `${key} must be a full lowercase commit SHA`);
+  }
+  versionParts(plan.officialVersion);
+  const workflowPath = defaulted(plan.workflowPath, defaultWorkflow);
+  assert.match(workflowPath, /^\.github\/workflows\/[^/]+\.ya?ml$/, "Invalid workflow path");
+  const name = defaulted(plan.receiptName, defaultReceiptName);
   assert.ok(
-    lanes.length > 0 &&
-      lanes.every((lane) =>
-        ["os", "host", "node"].every((key) => string(readRecord(lane)[key]) !== ""),
-      ),
+    name.trim() !== "" &&
+      name !== "." &&
+      name !== ".." &&
+      !name.startsWith("-") &&
+      !/[/\\]/u.test(name),
+    "Invalid receipt name",
   );
-}
-/** @param {Api} api @param {string} parent */
-function mergedHead(api, parent) {
-  const pulls = api(`commits/${parent}/pulls?per_page=100`);
-  const pull = records(pulls).find(
-    (pr) =>
-      Boolean(pr.merged_at) && pr.merge_commit_sha === parent && readRecord(pr.base).ref === "main",
-  );
-  return pull ? string(readRecord(pull.head).sha) : undefined;
-}
-/** @param {string} workflowPath @param {Record<string,unknown>&{prHead:string}} expected @param {unknown[]} lanes @param {Api} api @param {Receipt} receiptFor */
-function findReceipt(workflowPath, expected, lanes, api, receiptFor) {
-  const { prHead } = expected;
-  const workflow = encodeURIComponent(string(workflowPath.split("/").at(-1)));
-  const runs = api(
-    `actions/workflows/${workflow}/runs?event=pull_request&status=success&head_sha=${prHead}&per_page=100`,
-  );
-  for (const run of records(readRecord(runs).workflow_runs)) {
-    if (
-      run.event !== "pull_request" ||
-      run.conclusion !== "success" ||
-      run.path !== workflowPath ||
-      run.head_sha !== prHead
-    ) {
-      continue;
-    }
-    if (typeof run.id === "number" && matchingRun(receiptFor, run.id, expected, lanes)) {
-      return {
-        covered: true,
-        reason: `PR run ${run.id} qualified the same tree, hosts and tooling`,
-      };
-    }
-  }
   return {
-    covered: false,
-    reason: "No retained successful PR receipt matches the release inputs and lanes",
+    workflowPath,
+    lanes: expectedLanes(plan.repository, plan.requiredLanes),
+    extra: readRecord(parseJson(defaulted(plan.extraJson, "{}"), "Extra inputs")),
   };
 }
-/** @param {Receipt} receiptFor @param {number} id @param {Record<string,unknown>} expected @param {unknown[]} lanes */
-function matchingRun(receiptFor, id, expected, lanes) {
+
+/** @param {unknown} value @returns {value is string} */
+function isSha(value) {
+  return typeof value === "string" && sha.test(value);
+}
+
+/** @param {unknown} value @returns {value is number} */
+function isId(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** @param {string} source @param {string} at @param {string} file @returns {Record<string,unknown>} */
+function manifest(source, at, file) {
+  return readRecord(parseJson(git(source, ["show", `${at}:${file}`], { timeout }), file));
+}
+
+/** @param {unknown} value @returns {value is string} */
+function isStableVersion(value) {
   try {
-    return matches(receiptFor(id), expected, lanes);
+    versionParts(value);
+    return true;
   } catch {
     return false;
-  } // A missing or expired artifact does not rule out another green run.
+  }
+}
+
+/** @param {Plan} plan @param {string} parent @param {Api} api @returns {Promise<boolean>} */
+async function verifiedBump({ source, sourceRef, releaseSource }, parent, api) {
+  const current = manifest(source, sourceRef, "package.json").version;
+  assert.ok(isStableVersion(current), "The bump version must be a stable x.y.z version");
+  const previous = manifest(source, parent, "package.json").version;
+  const lock = manifest(source, sourceRef, "package-lock.json");
+  if (current === previous || (isStableVersion(previous) && !newer(current, previous))) {
+    return false;
+  }
+  if (lock.version !== current || readRecord(readRecord(lock.packages)[""]).version !== current) {
+    return false;
+  }
+  const commit = {
+    sha: sourceRef,
+    message: git(source, ["show", "-s", "--format=%B", sourceRef], { timeout }),
+  };
+  const bump = await isVersionCommit(commit, parent, (ref) => api(`commits/${ref}`), source);
+  return bump?.source === releaseSource;
+}
+
+// The marker can name the first of several merges; the immediate parent is the tree actually packaged.
+/** @param {Plan} plan @param {Api} api @param {Receipt} receiptFor @returns {Promise<Coverage>} */
+export async function releaseCoverage(plan, api, receiptFor) {
+  let inputs;
+  try {
+    inputs = coverageInputs(plan);
+  } catch (error) {
+    return failed("Invalid release coverage inputs", error);
+  }
+  const { source, sourceRef, repository, officialVersion, forkRef, automationRef } = plan;
+  const notVersion = "Not a verified version-only commit for this release source";
+  let parent;
+  try {
+    const [commit, base, ...otherParents] = git(
+      source,
+      ["rev-list", "--parents", "-1", sourceRef],
+      { timeout },
+    ).split(" ");
+    if (commit !== sourceRef || !isSha(base) || otherParents.length !== 0) {
+      return { covered: false, reason: "Release commit does not have exactly one parent" };
+    }
+    parent = base;
+    if (!(await verifiedBump(plan, parent, api))) {
+      return { covered: false, reason: notVersion };
+    }
+  } catch (error) {
+    return failed(notVersion, error);
+  }
+  try {
+    const testedTree = git(source, ["rev-parse", `${parent}^{tree}`], { timeout });
+    const heads = await mergedHeads(api, repository, parent);
+    if (heads.size === 0) {
+      return { covered: false, reason: "No merged main PR for the bump parent" };
+    }
+    const evidence = { testedTree, officialVersion, forkRef, automationRef, extra: inputs.extra };
+    return await findReceipt(inputs, heads, evidence, api, receiptFor);
+  } catch (error) {
+    return failed("Could not inspect PR qualification evidence", error);
+  }
+}
+
+/** @param {Record<string,unknown>} pr @param {string} repository @param {string} parent @returns {string|undefined} */
+function mergedHead(pr, repository, parent) {
+  if (
+    !present(pr.merged_at) ||
+    pr.merge_commit_sha !== parent ||
+    !isRecord(pr.base) ||
+    pr.base.ref !== "main"
+  ) {
+    return;
+  }
+  const fullName = isRecord(pr.base.repo) ? pr.base.repo.full_name : undefined;
+  if (!present(fullName) || fullName.toLowerCase() !== repository.toLowerCase()) {
+    return;
+  }
+  const head = isRecord(pr.head) ? pr.head.sha : undefined;
+  return isSha(head) ? head : undefined;
+}
+
+/** @param {string} query @param {number} page @returns {string} */
+function pageQuery(query, page) {
+  return `${query}${query.includes("?") ? "&" : "?"}per_page=${pageSize}${page === 1 ? "" : `&page=${page}`}`;
+}
+
+/** @param {Api} api @param {string} repository @param {string} parent @returns {Promise<Set<string>>} */
+async function mergedHeads(api, repository, parent) {
+  /** @type {Set<string>} */
+  const heads = new Set();
+  for (let page = 1; page <= maxPages; page++) {
+    const pulls = records(await api(pageQuery(`commits/${parent}/pulls`, page)));
+    for (const pull of pulls) {
+      const head = mergedHead(pull, repository, parent);
+      if (head !== undefined) {
+        heads.add(head);
+      }
+    }
+    if (pulls.length < pageSize) {
+      break;
+    }
+  }
+  return heads;
+}
+
+/** @param {unknown} receipt @param {Evidence & {prHead:string}} expected @param {Lane[]} lanes @returns {string[]} */
+function mismatches(receipt, expected, lanes) {
+  if (!isRecord(receipt)) {
+    return ["receipt"];
+  }
+  const fields = Object.entries(expected)
+    .filter(([key, value]) => !isDeepStrictEqual(receipt[key], value))
+    .map(([key]) => key);
+  for (const key of ["testedSha", "prBase"]) {
+    if (!isSha(receipt[key])) {
+      fields.push(key);
+    }
+  }
+  const actual = receipt.lanes;
+  if (
+    !Array.isArray(actual) ||
+    !actual.every(isLane) ||
+    !lanes.every((lane) => actual.some((value) => isDeepStrictEqual(value, lane)))
+  ) {
+    fields.push("lanes");
+  }
+  return fields;
+}
+
+/** @param {Record<string,unknown>} run @param {string} workflowPath @param {string} prHead @returns {run is Record<string,unknown> & {id:number}} */
+function isMatchingRun(run, workflowPath, prHead) {
+  return (
+    run.event === "pull_request" &&
+    run.status === "completed" &&
+    run.conclusion === "success" &&
+    run.path === workflowPath &&
+    run.head_sha === prHead &&
+    isId(run.id)
+  );
+}
+
+/** @param {unknown} value @returns {number} */
+function totalCount(value) {
+  if (value === undefined) {
+    return 0;
+  }
+  assert.ok(value === 0 || isId(value), "Invalid GitHub total_count");
+  return value;
+}
+
+/** @param {Receipt} receiptFor @param {number} id @param {Evidence & {prHead:string}} expected @param {Lane[]} lanes @param {Inspection} inspection @returns {Promise<boolean>} */
+async function inspectReceipt(receiptFor, id, expected, lanes, inspection) {
+  try {
+    const fields = mismatches(await receiptFor(id), expected, lanes);
+    for (const field of fields) {
+      inspection.mismatched.add(field);
+    }
+    return fields.length === 0;
+  } catch (error) {
+    failed(`Could not retrieve qualification receipt for PR run ${id}`, error);
+    inspection.artifactErrors = true;
+    return false;
+  }
+}
+
+/** @param {Inputs} inputs @param {Evidence & {prHead:string}} expected @param {Api} api @param {Receipt} receiptFor @param {Inspection} inspection @returns {Promise<number|undefined>} */
+async function findHeadReceipt({ workflowPath, lanes }, expected, api, receiptFor, inspection) {
+  const { prHead } = expected;
+  const workflow = encodeURIComponent(workflowPath.slice(workflowPath.lastIndexOf("/") + 1));
+  const query = `actions/workflows/${workflow}/runs?event=pull_request&status=success&head_sha=${prHead}`;
+  let inspected = 0;
+  let total = 0;
+  for (let page = 1; page <= maxPages; page++) {
+    const response = readRecord(await api(pageQuery(query, page)));
+    const runs = records(response.workflow_runs);
+    total = Math.max(total, totalCount(response.total_count));
+    inspected += runs.length;
+    for (const run of runs) {
+      if (
+        isMatchingRun(run, workflowPath, prHead) &&
+        (await inspectReceipt(receiptFor, run.id, expected, lanes, inspection))
+      ) {
+        return run.id;
+      }
+    }
+    if (runs.length < pageSize || (total > 0 && inspected === total)) {
+      inspection.truncated ||= total > inspected;
+      return;
+    }
+  }
+  inspection.truncated ||= total === 0 || total > inspected;
+  return;
+}
+
+/** @param {Inputs} inputs @param {Set<string>} heads @param {Evidence} evidence @param {Api} api @param {Receipt} receiptFor @returns {Promise<Coverage>} */
+async function findReceipt(inputs, heads, evidence, api, receiptFor) {
+  /** @type {Inspection} */
+  const inspection = { mismatched: new Set(), artifactErrors: false, truncated: false };
+  for (const prHead of heads) {
+    const id = await findHeadReceipt(inputs, { ...evidence, prHead }, api, receiptFor, inspection);
+    if (id !== undefined) {
+      return { covered: true, reason: `PR run ${id} qualified the same tree, hosts and tooling` };
+    }
+  }
+  if (inspection.truncated) {
+    return {
+      covered: false,
+      reason: "Workflow run search truncated before a matching qualification receipt was found",
+    };
+  }
+  if (inspection.mismatched.size > 0) {
+    return {
+      covered: false,
+      reason: `Qualification receipt mismatch: ${[...inspection.mismatched].sort().join(", ")}`,
+    };
+  }
+  if (inspection.artifactErrors) {
+    return {
+      covered: false,
+      reason: "Could not retrieve a qualification receipt from a matching PR run",
+    };
+  }
+  return { covered: false, reason: "No matching successful PR run" };
+}
+
+/** @param {string} repository @returns {GitHubRequest} */
+function githubRequest(repository) {
+  const base = defaulted(process.env.GITHUB_API_URL, "https://api.github.com").replace(/\/+$/, "");
+  const headers = { ...githubHeaders(), "X-GitHub-Api-Version": "2022-11-28" };
+  return (path, redirect = "follow") =>
+    releaseFetch("GitHub", `${base}/repos/${repository}/${path}`, {
+      headers,
+      redirect,
+      attemptTimeoutMs: timeout,
+    });
+}
+
+/** @param {GitHubRequest} request @returns {Api} */
+function githubApi(request) {
+  return async (path) => {
+    const response = await request(path);
+    assert.ok(response.ok, `GitHub returned HTTP ${response.status}`);
+    return parseJson(await response.text(), "GitHub response");
+  };
+}
+
+/** @param {Api} api @param {number} runId @param {string} name @returns {Promise<number>} */
+async function latestArtifact(api, runId, name) {
+  const query = `actions/runs/${runId}/artifacts?name=${encodeURIComponent(name)}`;
+  /** @type {Artifact|undefined} */
+  let newest;
+  let inspected = 0;
+  let complete = false;
+  for (let page = 1; page <= maxPages; page++) {
+    const response = readRecord(await api(pageQuery(query, page)));
+    const artifacts = records(response.artifacts);
+    const total = totalCount(response.total_count);
+    inspected += artifacts.length;
+    for (const artifact of artifacts) {
+      if (artifact.name !== name || artifact.expired === true) {
+        continue;
+      }
+      const createdAt = present(artifact.created_at) ? Date.parse(artifact.created_at) : NaN;
+      assert.ok(
+        isId(artifact.id) && Number.isFinite(createdAt),
+        "Invalid qualification artifact metadata",
+      );
+      if (
+        newest === undefined ||
+        createdAt > newest.createdAt ||
+        (createdAt === newest.createdAt && artifact.id > newest.id)
+      ) {
+        newest = { id: artifact.id, createdAt };
+      }
+    }
+    if (artifacts.length < pageSize || (total > 0 && inspected === total)) {
+      assert.ok(inspected >= total, "Qualification artifact listing is incomplete");
+      complete = true;
+      break;
+    }
+  }
+  if (!complete) {
+    throw new Error("Qualification artifact listing exceeded pagination limit");
+  }
+  assert.ok(newest, "No retained qualification artifact with the requested name");
+  return newest.id;
+}
+
+/** @param {string[]} args @returns {string} */
+function unzip(args) {
+  const result = spawnSync("unzip", args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  assert.ok(
+    result.status === 0 && result.error === undefined,
+    "Could not read qualification receipt from the zip archive",
+  );
+  return result.stdout;
+}
+
+/** @param {GitHubRequest} request @param {number} artifactId @param {string} zip @returns {Promise<void>} */
+async function downloadZip(request, artifactId, zip) {
+  const redirect = await request(`actions/artifacts/${artifactId}/zip`, "manual");
+  const location = redirect.headers.get("location");
+  assert.ok(
+    redirect.status === 302 && present(location),
+    `Expected an artifact download redirect; GitHub returned HTTP ${redirect.status}`,
+  );
+  // The signed storage URL is its own credential. Do not send GitHub headers or log the URL.
+  const response = await releaseFetch("Artifact storage", location, {
+    signal: AbortSignal.timeout(timeout),
+  }).catch(() => {
+    throw new Error("Could not reach qualification artifact storage");
+  });
+  assert.ok(
+    response.ok && response.body !== null,
+    `Artifact storage returned HTTP ${response.status}`,
+  );
+  const sizeError = new Error("Qualification artifact zip exceeds the 8 MiB download limit");
+  if (Number(response.headers.get("content-length")) > maxZipBytes) {
+    await response.body.cancel().catch(() => {
+      // Preserve the size diagnostic if the body already failed.
+    });
+    throw sizeError;
+  }
+  let bytes = 0;
+  const limit = new Transform({
+    transform(/** @type {Buffer} */ chunk, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > maxZipBytes) {
+        done(sizeError);
+      } else {
+        done(null, chunk);
+      }
+    },
+  });
+  try {
+    await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(zip));
+  } catch (error) {
+    if (error === sizeError) {
+      throw sizeError;
+    }
+    throw new Error("Could not save the qualification artifact from storage", { cause: error });
+  }
+}
+
+/** @param {GitHubRequest} request @param {Api} api @param {number} id @param {string} name @returns {Promise<unknown>} */
+async function downloadReceipt(request, api, id, name) {
+  const artifactId = await latestArtifact(api, id, name);
+  const dir = mkdtempSync(join(tmpdir(), "pi-coverage-"));
+  try {
+    const zip = join(dir, "receipt.zip");
+    await downloadZip(request, artifactId, zip);
+    const listing = unzip(["-Z", "-l", zip, receiptFile]).trim();
+    assert.match(
+      listing,
+      /^-[^\r\n]* qualification-receipt\.json$/,
+      "The qualification receipt must be a single regular file",
+    );
+    return parseJson(unzip(["-p", zip, receiptFile]), "Qualification receipt");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 if (import.meta.main) {
   const env = process.env;
   const repository = env.GITHUB_REPOSITORY ?? "";
-  /** @type {Api} */
-  const api = (path) =>
-    JSON.parse(execFileSync("gh", ["api", `repos/${repository}/${path}`], { encoding: "utf8" }));
+  const receiptName = defaulted(env.RECEIPT_NAME, defaultReceiptName);
+  const request = githubRequest(repository);
+  const api = githubApi(request);
   const result = await releaseCoverage(
     {
       source: "extension",
@@ -185,33 +522,15 @@ if (import.meta.main) {
       automationRef: env.AUTOMATION_REF ?? "",
       workflowPath: env.WORKFLOW_PATH,
       requiredLanes: env.REQUIRED_LANES,
+      receiptName,
       extraJson: env.EXTRA_JSON,
     },
     api,
-    (id) => {
-      using dir = mkdtempDisposableSync(join(tmpdir(), "pi-coverage-"));
-      execFileSync(
-        "gh",
-        [
-          "run",
-          "download",
-          String(id),
-          "--repo",
-          repository,
-          "--name",
-          env.RECEIPT_NAME === ""
-            ? "qualification-receipt"
-            : (env.RECEIPT_NAME ?? "qualification-receipt"),
-          "--dir",
-          dir.path,
-        ],
-        { stdio: "pipe" },
-      );
-      return readJson(join(dir.path, "qualification-receipt.json"));
-    },
+    (id) => downloadReceipt(request, api, id, receiptName),
   );
-  console.log(result.reason);
-  if (env.GITHUB_OUTPUT !== undefined && env.GITHUB_OUTPUT !== "") {
-    appendFileSync(env.GITHUB_OUTPUT, `covered=${result.covered}\nreason=${result.reason}\n`);
+  const reason = oneLine(result.reason);
+  console.log(reason);
+  if (present(env.GITHUB_OUTPUT)) {
+    appendFileSync(env.GITHUB_OUTPUT, `covered=${result.covered}\nreason=${reason}\n`);
   }
 }

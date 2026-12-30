@@ -51,6 +51,9 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    concurrency:
+      group: npm-publish-${{ github.repository }}
+      cancel-in-progress: false
     environment:
       name: npm
       url: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}

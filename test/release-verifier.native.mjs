@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { codingAgent, writeJson } from "../scripts/common.mjs";
 
 const verifier = fileURLToPath(new URL("../scripts/npm-release.mjs", import.meta.url));
+const source = "a".repeat(40);
+const forkRef = "b".repeat(40);
+const officialVersion = "1.4.0";
 
-await test("the real release verifier reads a retained candidate from a native absolute path", (t) => {
+/** @param {import("node:test").TestContext} t */
+function createNativeCandidate(t) {
   const root = mkdtempSync(join(tmpdir(), "npm-release-native-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "artifact");
@@ -19,22 +31,19 @@ await test("the real release verifier reads a retained candidate from a native a
     version: "4.0.1",
     repository: { url: "git+https://github.com/fitchmultz/pi-oracle.git" },
   };
-  writeFileSync(join(directory, "package/package.json"), JSON.stringify(manifest));
+  writeJson(join(directory, "package/package.json"), manifest);
   const packed = spawnSync("tar", ["-czf", "candidate.tgz", "package"], {
     cwd: directory,
     encoding: "utf8",
   });
   assert.equal(packed.status, 0, packed.stderr !== "" ? packed.stderr : packed.error?.message);
-  const bytes = readFileSync(join(directory, "candidate.tgz"));
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
-  const source = "a".repeat(40);
-  const forkRef = "b".repeat(40);
-  const cohort = { "@earendil-works/pi-coding-agent": "1.4.0" };
+  const tarball = join(directory, "candidate.tgz");
+  const bytes = readFileSync(tarball);
+  const cohort = { [codingAgent]: officialVersion };
   /** @param {string} flavor @param {object} provenance */
   const host = (flavor, provenance) => {
     const observation = {
-      version: "1.4.0",
+      version: officialVersion,
       indexSha256: "c".repeat(64),
       cliSha256: "d".repeat(64),
     };
@@ -56,17 +65,22 @@ await test("the real release verifier reads a retained candidate from a native a
     name: manifest.name,
     version: manifest.version,
     filename: "candidate.tgz",
-    sha256,
-    integrity,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
     notes: "Native release verifier test.",
     hosts: {
-      official: host("official", { version: "1.4.0", cohort }),
+      official: host("official", { version: officialVersion, cohort }),
       fork: host("fork", { ref: forkRef }),
     },
   };
-  writeFileSync(join(directory, "release.json"), JSON.stringify(candidate));
+  writeJson(join(directory, "release.json"), candidate);
   writeFileSync(join(directory, "release-notes.md"), `${candidate.notes}\n`);
-  const result = spawnSync(
+  return { root, directory, tarball, candidate };
+}
+
+/** @param {string} root @param {string} directory @param {string} repository */
+function runVerifier(root, directory, repository) {
+  return spawnSync(
     process.execPath,
     [
       verifier,
@@ -78,15 +92,28 @@ await test("the real release verifier reads a retained candidate from a native a
       "--release-source",
       source,
       "--official-version",
-      "1.4.0",
+      officialVersion,
       "--fork-ref",
       forkRef,
     ],
     {
       cwd: root,
       encoding: "utf8",
-      env: { ...process.env, GITHUB_REPOSITORY: candidate.repository },
+      env: { ...process.env, GITHUB_REPOSITORY: repository },
     },
   );
+}
+
+await test("the real release verifier reads a retained candidate from a native absolute path", (t) => {
+  const { root, directory, candidate } = createNativeCandidate(t);
+  const result = runVerifier(root, directory, candidate.repository);
   assert.equal(result.status, 0, result.stderr !== "" ? result.stderr : result.error?.message);
+});
+
+await test("the real release verifier exits nonzero with a diagnostic when an artifact is tampered", (t) => {
+  const { root, directory, tarball, candidate } = createNativeCandidate(t);
+  appendFileSync(tarball, "tampered");
+  const result = runVerifier(root, directory, candidate.repository);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Release tarball checksum changed/);
 });
