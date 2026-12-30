@@ -1117,7 +1117,8 @@ await test("CLI retries GitHub and downloads the latest retained artifact withou
     const normalRedirect = sendRedirect;
     const blobOffset = blobRequests.length;
     sendRedirect = (response) => {
-      response.writeHead(200, { Location: `${blob}${blobPath}` }).end("not an archive");
+      response.writeHead(200, { Location: `${blob}${blobPath}` });
+      response.flushHeaders();
     };
     await assertArtifactFailure("Expected an artifact download redirect; GitHub returned HTTP 200");
     sendRedirect = (response) => {

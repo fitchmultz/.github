@@ -375,7 +375,9 @@ function githubApi(repository) {
     releaseFetch("GitHub", url(path), {
       headers,
       redirect,
-      attemptTimeoutMs: timeout,
+      ...(redirect === "manual"
+        ? { signal: AbortSignal.timeout(timeout) }
+        : { attemptTimeoutMs: timeout }),
     });
   /** @type {Api} */
   const api = async (path) => {
