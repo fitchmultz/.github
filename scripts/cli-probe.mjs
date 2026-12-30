@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs, { cpSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isOutsideDirectory,
@@ -19,9 +19,109 @@ const PROBE_TIMEOUT_MS = 45_000;
 // When spawn fails Node can omit the pipes despite the string overload.
 /** @param {string | null | undefined} text */
 const output = (text) => text ?? "";
+/** @param {string} root @param {string} realRoot @param {string} resolved @param {string} kind @param {string} pattern */
+function assertContainedPath(root, realRoot, resolved, kind, pattern) {
+  assert.ok(
+    !isOutsideDirectory(root, resolved),
+    `Packaged ${kind} escapes package directory: ${pattern}`,
+  );
+  if (existsSync(resolved)) {
+    assert.ok(
+      !isOutsideDirectory(realRoot, realpathSync.native(resolved)),
+      `Packaged ${kind} escapes package directory: ${pattern}`,
+    );
+  }
+}
+
+/** @param {string} root @param {string} candidate @param {string} pattern */
+function matchesBangExclude(root, candidate, pattern) {
+  if (pattern === "") {
+    return false;
+  }
+  if (resolve(root, pattern) === candidate) {
+    return true;
+  }
+  const relPosix = relative(root, candidate).split(sep).join("/");
+  const normalized = pattern.replace(/^\.[\\/]/, "").replaceAll("\\", "/");
+  return (
+    matchesGlob(relPosix, normalized) ||
+    (!normalized.includes("/") && matchesGlob(basename(candidate), normalized))
+  );
+}
+
+/** @param {string} root @param {string} realRoot @param {string} kind @param {readonly string[]} sourceEntries */
+function collectResourceCandidates(root, realRoot, kind, sourceEntries) {
+  /** @type {Set<string>} */
+  const candidates = new Set();
+  for (const entry of sourceEntries) {
+    assert.ok(entry !== "", `Missing packaged ${kind}: ${entry}`);
+    const matches = /[?*]/.test(entry)
+      ? fs.globSync(entry, { cwd: root }).map((match) => resolve(root, match))
+      : [resolve(root, entry)];
+    assert.ok(matches.length > 0, `Missing packaged ${kind}: ${entry}`);
+    for (const resolved of matches) {
+      assertContainedPath(root, realRoot, resolved, kind, entry);
+      assert.ok(existsSync(resolved), `Missing packaged ${kind}: ${entry}`);
+      candidates.add(resolved);
+    }
+  }
+  return candidates;
+}
+
+/** @param {string} root @param {string} realRoot @param {string} kind @param {readonly string[]} patterns */
+function checkResourceKind(root, realRoot, kind, patterns) {
+  if (patterns.length === 0) {
+    return;
+  }
+  const sourceEntries = patterns.filter(
+    (pattern) => !pattern.startsWith("!") && !pattern.startsWith("+") && !pattern.startsWith("-"),
+  );
+  const bangExcludes = patterns
+    .filter((pattern) => pattern.startsWith("!"))
+    .map((pattern) => pattern.slice(1));
+  const forceIncludes = patterns
+    .filter((pattern) => pattern.startsWith("+"))
+    .map((pattern) => pattern.slice(1));
+  const forceExcludes = new Set(
+    patterns
+      .filter((pattern) => pattern.startsWith("-") && pattern.length > 1)
+      .map((pattern) => resolve(root, pattern.slice(1))),
+  );
+  for (const target of forceIncludes) {
+    assert.ok(target !== "", `Missing packaged ${kind}: +${target}`);
+    assertContainedPath(root, realRoot, resolve(root, target), kind, `+${target}`);
+  }
+  assert.ok(sourceEntries.length > 0, `Missing packaged ${kind}: ${patterns.join(", ")}`);
+  const candidates = collectResourceCandidates(root, realRoot, kind, sourceEntries);
+  /** @type {Set<string>} */
+  const enabled = new Set(candidates);
+  for (const candidate of candidates) {
+    if (
+      bangExcludes.some((excludePattern) => matchesBangExclude(root, candidate, excludePattern))
+    ) {
+      enabled.delete(candidate);
+    }
+  }
+  for (const target of forceIncludes) {
+    const resolved = resolve(root, target);
+    if (
+      candidates.has(resolved) ||
+      ([...candidates].some((candidate) => !isOutsideDirectory(candidate, resolved)) &&
+        existsSync(resolved))
+    ) {
+      enabled.add(resolved);
+    }
+  }
+  for (const excluded of forceExcludes) {
+    enabled.delete(excluded);
+  }
+  assert.ok(enabled.size > 0, `Missing packaged ${kind}: ${patterns.join(", ")}`);
+}
+
 /** @param {string} packageDir */
 export function checkResources(packageDir) {
   const root = resolve(packageDir);
+  const realRoot = realpathSync.native(root);
   const manifestPath = join(root, "package.json");
   const manifest = readObject(manifestPath);
   assertHostProvidedPackages(manifest, manifestPath);
@@ -29,56 +129,7 @@ export function checkResources(packageDir) {
     const patterns = readArray(readRecord(manifest.pi ?? {})[kind] ?? []).map((pattern) =>
       string(pattern),
     );
-    const bangPatterns = patterns
-      .filter((pattern) => pattern.startsWith("!"))
-      .map((pattern) => pattern.slice(1));
-    const globExcludes = bangPatterns.filter((pattern) => /[?*]/.test(pattern));
-    const bangExactExcludes = new Set(
-      bangPatterns
-        .filter((pattern) => !/[?*]/.test(pattern) && pattern !== "")
-        .map((pattern) => resolve(root, pattern)),
-    );
-    const forceExcludes = new Set(
-      patterns
-        .filter((pattern) => pattern.startsWith("-") && pattern.length > 1)
-        .map((pattern) => resolve(root, pattern.slice(1))),
-    );
-    for (const pattern of patterns) {
-      if (pattern.startsWith("!") || pattern.startsWith("-")) {
-        continue;
-      }
-      const forceInclude = pattern.startsWith("+");
-      const target = forceInclude ? pattern.slice(1) : pattern;
-      assert.ok(target !== "", `Missing packaged ${kind}: ${pattern}`);
-      if (!forceInclude && /[?*]/.test(target)) {
-        const rawMatches = fs
-          .globSync(target, { cwd: root, exclude: globExcludes })
-          .map((match) => resolve(root, match));
-        for (const resolved of rawMatches) {
-          assert.ok(
-            !isOutsideDirectory(root, resolved),
-            `Packaged ${kind} escapes package directory: ${pattern}`,
-          );
-        }
-        const matches = rawMatches.filter(
-          (resolved) => !bangExactExcludes.has(resolved) && !forceExcludes.has(resolved),
-        );
-        assert.ok(matches.length > 0, `Missing packaged ${kind}: ${pattern}`);
-        continue;
-      }
-      const resolved = resolve(root, target);
-      assert.ok(
-        !isOutsideDirectory(root, resolved),
-        `Packaged ${kind} escapes package directory: ${pattern}`,
-      );
-      const relPosix = relative(root, resolved).split(sep).join("/");
-      const excluded =
-        forceExcludes.has(resolved) ||
-        (!forceInclude &&
-          (bangExactExcludes.has(resolved) ||
-            globExcludes.some((excludePattern) => matchesGlob(relPosix, excludePattern))));
-      assert.ok(existsSync(resolved) && !excluded, `Missing packaged ${kind}: ${pattern}`);
-    }
+    checkResourceKind(root, realRoot, kind, patterns);
   }
 }
 

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -363,6 +364,59 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
     assert.equal(existsSync(postPackOutput), false);
   });
 
+  await t.test("preserves a pre-existing dangling symlink output on failure", () => {
+    const dangling = join(root, "dangling-output");
+    symlinkSync(join(root, "missing-target"), dangling);
+    const result = spawnSync(process.execPath, [cli, "fork", "dangling-output", ref], {
+      cwd: root,
+      env,
+      encoding: "utf8",
+    });
+    assert.notEqual(result.status, 0);
+    assert.equal(lstatSync(dangling).isSymbolicLink(), true);
+  });
+
+  await t.test("rejects an install lock with only a nested coding-agent entry", () => {
+    writeJson(sourceLock, {
+      lockfileVersion: 3,
+      packages: {
+        "": installManifest,
+        [`node_modules/foo/node_modules/${codingAgent}`]: { version: "1.2.3" },
+        "node_modules/fixture-optional": optional,
+      },
+    });
+    try {
+      exec("git", ["-c", "core.hooksPath=/dev/null", "add", sourceLock], source);
+      exec(
+        "git",
+        [
+          "-c",
+          "user.name=Pack test",
+          "-c",
+          "user.email=pack@example.invalid",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "commit",
+          "--quiet",
+          "-m",
+          "Nested-only coding-agent lock",
+        ],
+        source,
+      );
+      const nestedRef = exec("git", ["rev-parse", "HEAD"], source);
+      const result = spawnSync(process.execPath, [cli, "fork", "nested-only-out", nestedRef], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Source installer lock is missing top-level node_modules\//);
+      assert.equal(existsSync(join(root, "nested-only-out")), false);
+    } finally {
+      exec("git", ["reset", "--hard", ref], source);
+    }
+  });
+
   await t.test("packs from a sparse workflow checkout using the fork's TypeScript", () => {
     const workflowScripts = join(root, "workflow-source/scripts");
     mkdirSync(workflowScripts, { recursive: true });
@@ -463,6 +517,36 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
       file: "dist/absolute-reference.d.ts",
       declaration: '/// <reference path="/etc/hosts" />',
       specifier: "/etc/hosts",
+    },
+    {
+      kind: "a UNC triple-slash file reference",
+      file: "dist/unc-reference.d.ts",
+      declaration: '/// <reference path="//server/share/types.d.ts" />',
+      specifier: "//server/share/types.d.ts",
+    },
+    {
+      kind: "a Windows drive triple-slash file reference",
+      file: "dist/win-reference.d.ts",
+      declaration: '/// <reference path="C:\\secret\\types.d.ts" />',
+      specifier: "C:\\secret\\types.d.ts",
+    },
+    {
+      kind: "an absolute triple-slash type reference",
+      file: "dist/absolute-types.d.ts",
+      declaration: '/// <reference types="/etc/hosts" />',
+      specifier: "/etc/hosts",
+    },
+    {
+      kind: "a UNC triple-slash type reference",
+      file: "dist/unc-types.d.ts",
+      declaration: '/// <reference types="//server/share/types.d.ts" />',
+      specifier: "//server/share/types.d.ts",
+    },
+    {
+      kind: "a Windows drive triple-slash type reference",
+      file: "dist/win-types.d.ts",
+      declaration: '/// <reference types="C:/secret/types.d.ts" />',
+      specifier: "C:/secret/types.d.ts",
     },
     {
       kind: "a module augmentation",

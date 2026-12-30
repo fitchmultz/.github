@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   copyFileSync,
-  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempDisposableSync,
   readFileSync,
@@ -163,18 +163,23 @@ function checkDeclarationTarball(name, tarballPath, scan) {
     const packageFile = posix.relative(packageRoot, file);
     for (const { specifier, reference } of scan(file)) {
       const path = specifier.replaceAll("\\", "/");
+      const absolute = posix.isAbsolute(path) || /^[A-Za-z]:\//.test(path);
+      assert.ok(
+        !absolute,
+        `Declaration specifier escapes package in ${name}/${packageFile}: ${specifier}. Rebuild the fork outside .git* directories.`,
+      );
       if (!reference && !/^\.\.?(?:\/|$)/.test(path)) {
         continue;
       }
       const target = posix.join(posix.dirname(packageFile), path);
       assert.ok(
-        !(reference && posix.isAbsolute(path)) && target !== ".." && !target.startsWith("../"),
+        target !== ".." && !target.startsWith("../"),
         `Declaration specifier escapes package in ${name}/${packageFile}: ${specifier}. Rebuild the fork outside .git* directories.`,
       );
     }
   }
 }
-const outputExisted = existsSync(output);
+const outputExisted = lstatSync(output, { throwIfNoEntry: false }) !== undefined;
 try {
   const artifactSet = await forkOperation("package-artifacts.mjs", "produceArtifactSet", {
     repoRoot: source,
@@ -205,7 +210,7 @@ try {
   readRecord(installed[""]).dependencies = manifest.dependencies;
   const overrides = readRecord(manifest.overrides);
   const packagesByName = new Map(packages.map((pkg) => [pkg.name, pkg]));
-  const rewritten = new Set();
+  const rewrittenPaths = new Set();
   const marker = "node_modules/";
   for (const [path, value] of Object.entries(installed)) {
     const index = path.lastIndexOf(marker);
@@ -224,9 +229,12 @@ try {
     );
     entry.resolved = overrides[artifact.name];
     entry.integrity = artifact.integrity;
-    rewritten.add(artifact.name);
+    rewrittenPaths.add(path);
   }
-  assert.ok(rewritten.has(codingAgent), `Source installer lock is missing ${codingAgent}`);
+  assert.ok(
+    rewrittenPaths.has(`node_modules/${codingAgent}`),
+    `Source installer lock is missing top-level node_modules/${codingAgent}`,
+  );
   writeJson(join(output, "package-lock.json"), lock);
   writeJson(join(output, "receipt.json"), {
     ref,

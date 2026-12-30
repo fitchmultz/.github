@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -268,47 +276,81 @@ await test("post-report cleanup failure records preservedRoot and secondaryError
   assert.match(String(first.error), /fixture removal denied/);
 });
 
-await test("checkResources enforces +path/-path overrides, literal brackets, and directory containment", (t) => {
+await test("checkResources enforces Pi 1.12 overrides, glob exclusions, literal brackets, and realpath containment", (t) => {
   const parent = mkdtempSync(join(tmpdir(), "qualify-resources-"));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
   writeFileSync(join(parent, "outside.ts"), "export default function () {}\n");
+  writeFileSync(join(parent, "shared.json"), "{}\n");
   const pkg = join(parent, "pkg");
   mkdirSync(join(pkg, "themes"), { recursive: true });
-  writeFileSync(join(pkg, "themes", "b.json"), "{}\n");
-  writeFileSync(join(pkg, "themes", "excluded.json"), "{}\n");
+  writeFileSync(join(pkg, "themes", "dark.json"), "{}\n");
+  writeFileSync(join(pkg, "themes", "light.json"), "{}\n");
 
   /** @param {Record<string, unknown>} pi */
   const setPi = (pi) => writeJson(join(pkg, "package.json"), { name: "fixture-pkg", pi });
 
-  // -path exact exclusions work on globs and literal entries
-  setPi({ themes: ["themes/*.json", "-themes/excluded.json"] });
+  // Pi 1.12 force-include restores a candidate excluded by ! when a plain source entry discovers it
+  setPi({ themes: ["themes/*.json", "!themes/*.json", "+themes/dark.json"] });
   checkResources(pkg);
-  setPi({ themes: ["themes/excluded.json", "-themes/excluded.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/excluded\.json/);
 
-  // +path force-includes override ! exclusions, while -path overrides +path
-  setPi({ themes: ["!themes/*.json", "+themes/b.json"] });
+  // Without any plain source entry, !/+ overrides alone discover nothing and must fail
+  setPi({ themes: ["!themes/*.json", "+themes/dark.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+
+  // Explicit plain entries where one is excluded by ! still pass when another remains enabled
+  setPi({ themes: ["themes/dark.json", "themes/light.json", "!themes/dark.json"] });
   checkResources(pkg);
-  setPi({ themes: ["+themes/b.json", "-themes/b.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: \+themes\/b\.json/);
+
+  // Missing explicit plain entries and non-matching globs still fail even if another entry matches
+  setPi({ themes: ["themes/dark.json", "themes/missing.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/missing\.json/);
+  setPi({ themes: ["themes/dark.json", "themes/missing*.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/missing\*\.json/);
+
+  // -path exact exclusions work on globs, literal entries, and override +path
+  setPi({ themes: ["themes/*.json", "-themes/light.json"] });
+  checkResources(pkg);
+  setPi({ themes: ["themes/light.json", "-themes/light.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+  setPi({ themes: ["themes/*.json", "!themes/*.json", "+themes/dark.json", "-themes/dark.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+
+  // Glob character class in ! exclusion matches dark.json when only dark.json is present
+  rmSync(join(pkg, "themes", "light.json"));
+  setPi({ themes: ["themes/*.json", "!themes/[dl]ark.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
 
   // Literal [cb].json is NOT treated as a glob matching b.json
+  writeFileSync(join(pkg, "themes", "b.json"), "{}\n");
   setPi({ themes: ["themes/[cb].json"] });
   assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\[cb\]\.json/);
   writeFileSync(join(pkg, "themes", "[cb].json"), "{}\n");
   checkResources(pkg);
 
   // Exact -path exclusion targeting literal [cb].json removes only [cb].json, not b.json
+  rmSync(join(pkg, "themes", "dark.json"));
   rmSync(join(pkg, "themes", "b.json"));
-  rmSync(join(pkg, "themes", "excluded.json"));
   setPi({ themes: ["themes/*.json", "-themes/[cb].json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\*\.json/);
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
   writeFileSync(join(pkg, "themes", "b.json"), "{}\n");
   checkResources(pkg);
 
-  // Escapes via ../, +../, glob ../*.ts, and absolute paths are rejected
-  for (const entry of ["../outside.ts", "+../outside.ts", "../*.ts", join(parent, "outside.ts")]) {
+  // Lexical escapes via ../, +../, glob ../*.ts, and absolute paths are rejected
+  for (const entry of ["../outside.ts", "../*.ts", join(parent, "outside.ts")]) {
     setPi({ extensions: [entry] });
+    assert.throws(() => checkResources(pkg), /escapes package directory/);
+  }
+  setPi({ themes: ["themes/b.json", "+../shared.json"] });
+  assert.throws(() => checkResources(pkg), /escapes package directory/);
+
+  // Symlink escapes outside packageDir are rejected via realpath containment
+  symlinkSync("../../shared.json", join(pkg, "themes", "shared.json"));
+  for (const themes of [
+    ["themes/shared.json"],
+    ["themes/*.json"],
+    ["themes/b.json", "+themes/shared.json"],
+  ]) {
+    setPi({ themes });
     assert.throws(() => checkResources(pkg), /escapes package directory/);
   }
 });
