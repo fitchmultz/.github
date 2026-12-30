@@ -248,17 +248,23 @@ function expandWord(word, values) {
   const text = [];
   let length = 0;
   let branched = false;
+  let platformHint = false;
+  let tail = "";
   for (const part of word.parts.flatMap(unquote)) {
     const piece = expandPart(part, values);
     if (piece === BRANCHED_PLATFORM) {
       return BRANCHED_PLATFORM;
     }
     if (piece === BRANCHED) {
-      if (!branched && text.join("").startsWith("--platform=")) {
-        return BRANCHED_PLATFORM;
-      }
       branched = true;
-    } else if (!branched) {
+      tail = "";
+      continue;
+    }
+    if (piece.includes("--platform") || (tail + piece.slice(0, 10)).includes("--platform")) {
+      platformHint = true;
+    }
+    tail = (tail + piece.slice(-10)).slice(-10);
+    if (!branched) {
       length += piece.length;
       if (length > MAX_ARG_STRLEN) {
         branched = true;
@@ -267,7 +273,10 @@ function expandWord(word, values) {
       }
     }
   }
-  return branched ? BRANCHED : text.join("");
+  if (!branched) {
+    return text.join("");
+  }
+  return platformHint ? BRANCHED_PLATFORM : BRANCHED;
 }
 
 /** @param {string} text */

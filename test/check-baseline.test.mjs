@@ -921,6 +921,9 @@ await test(
       {
         run: 'if [ -f flag ]; then plat=linux/amd64; else plat=linux/arm64; fi; opt="--platform=$plat"; docker build "$opt" .',
       },
+      {
+        run: 'if [ -f a ]; then p=""; else p=x; fi; if [ -f b ]; then plat=linux/amd64; else plat=linux/arm64; fi; docker build "${p}--platform=$plat" .',
+      },
       { run: `a=x\n${'a="$a$a"\n'.repeat(30)}curl "https://example.org/$a"` },
     ];
     for (const step of failingSteps) {
