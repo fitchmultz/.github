@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseTree } from "jsonc-parser";
+import { getNodeValue, parseTree } from "jsonc-parser";
 import { parseSync } from "oxc-parser";
 import {
   concurrently,
@@ -34,7 +34,7 @@ import {
 import { tsCommentViolations } from "./oxlint-ts-comments.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
-/** @import { Node, ParseError } from "jsonc-parser" */
+/** @import { ParseError } from "jsonc-parser" */
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
@@ -548,37 +548,6 @@ async function effectiveProject(project, output) {
   return { project, roots, options, references, passed: shown.passed };
 }
 
-/** @param {Node} node @returns {unknown} */
-function jsoncValue(node) {
-  if (node.type === "object") {
-    /** @type {Record<string, unknown>} */
-    const object = {};
-    for (const property of node.children ?? []) {
-      const [key, value] = property.children ?? [];
-      if (key?.type !== "string" || value === undefined) {
-        throw new SyntaxError("Expected a JSONC property");
-      }
-      // Unlike parse(), defining an own property cannot invoke the __proto__ setter.
-      Object.defineProperty(object, string(key.value), {
-        value: jsoncValue(value),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    return object;
-  }
-  if (node.type === "array") {
-    return (node.children ?? []).map(jsoncValue);
-  }
-  /** @type {unknown} */
-  const value = node.value;
-  if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new SyntaxError("Expected a finite JSONC number");
-  }
-  return value;
-}
-
 /** @param {string} file @returns {Record<string, unknown> | undefined} */
 export function readRawTsconfig(file) {
   try {
@@ -589,7 +558,7 @@ export function readRawTsconfig(file) {
     if (errors.length > 0 || tree?.type !== "object") {
       return;
     }
-    return readRecord(jsoncValue(tree));
+    return readRecord(getNodeValue(tree));
   } catch {
     return;
   }

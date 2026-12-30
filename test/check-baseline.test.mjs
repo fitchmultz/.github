@@ -878,9 +878,14 @@ await test(
       { run: `if [[ "$RUNNER_ARCH" == ARM64 && -n "$TOKEN" ]]; then ${arm}; else ${curl}; fi` },
       { run: `if [[ "$RUNNER_ARCH" == ARM64 || -n "$TOKEN" ]]; then ${arm}; else ${curl}; fi` },
       { run: `if [ "$RUNNER_ARCH" = "ARM64" -a -n "$TOKEN" ]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ "$(uname -m)" = aarch64 -a -n "$TOKEN" ]; then ${arm}; else ${curl}; fi` },
       { run: `if [[ "$RUNNER_ARCH" == *ARM* ]]; then ${arm}; else ${curl}; fi` },
       { run: `if [[ "$RUNNER_ARCH" == "$WANTED" ]]; then ${arm}; else ${curl}; fi` },
       { run: `if [ "$RUNNER_ARCH" = ARM64 ]]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ '$(uname -m)' = aarch64 ]; then ${arm}; else ${curl}; fi` },
+      {
+        run: `arch=ARM64; if [[ "$RUNNER_ARCH" == "\${arch:=amd64}" ]]; then ${arm}; else ${curl}; fi`,
+      },
       { run: `case "$(uname -m)" in "a*") ${arm} ;; *) ${curl} ;; esac` },
       { run: `case "$(uname -m)" in 'a*') ${arm} ;; *) ${curl} ;; esac` },
       {
@@ -924,6 +929,7 @@ await test(
       { run: `if ! [ "$(uname -m)" = aarch64 ]; then ${curl}; else ${arm}; fi` },
       { run: `if [[ ! "$(uname -m)" == aarch64 ]]; then ${curl}; else ${arm}; fi` },
       { run: `if test "$(uname -m)" = aarch64; then ${arm}; else ${curl}; fi` },
+      { run: `if test "$(uname -m)" = "\${arch:-"aarch64"}"; then ${arm}; else ${curl}; fi` },
       { if: "success() && runner.arch == 'X64'", run: docker },
       {
         if: "${{ (github.event_name == 'push' || github.event_name == 'pull_request') && (runner.arch == 'X64') }}",
@@ -935,6 +941,7 @@ await test(
       },
       { run: `if [ "\${{ runner.arch }}" = ARM64 ]; then ${arm}; else ${curl}; fi` },
       { run: 'VAR=amd64\necho "$VAR"\ncurl "https://example.org/$$VAR"' },
+      { run: 'arch=vamd64; curl "https://example.org/tool-${arch#v}"' },
       { run: "docker run my-image -- --platform linux/amd64" },
     ]);
     run(0);
@@ -942,7 +949,7 @@ await test(
 );
 
 await test(
-  "home runner word expansion shares variable choices and bounds distinct combinations",
+  "home runner word expansion checks each branch variable without combining their choices",
   options,
   (t) => {
     const { cwd, track } = checkout(t);
@@ -987,14 +994,22 @@ await test(
     );
     check('echo "$(curl https://example.org/tool-amd64)"', x86);
 
-    const names = Array.from({ length: 11 }, (_, i) => `a${i}`);
+    const names = Array.from({ length: 30 }, (_, i) => `a${i}`);
     const alternatives = `if [ -f flag ]; then ${names.map((name) => `${name}=x`).join(" ")}; else ${names.map((name) => `${name}=y`).join(" ")}; fi`;
-    const word = names.map((name) => `$${name}`).join("");
-    const limit =
-      /expansion\.yml: expand step 1: shell word expansion exceeds 1024 branch combinations/;
+    const word = names.map((name) => `\${${name}}`).join("");
+    const setArchitecture = "if [ -f second ]; then a29=amd64; else a29=arm64; fi";
     check(`${alternatives}; echo "${word}"`);
-    check(`${alternatives}; curl "https://example.org/${word}"`, limit);
-    check(`${alternatives}; url="https://example.org/${word}"`, limit);
+    check(`${alternatives}; curl "https://example.org/${word}"`);
+    check(`${alternatives}; ${setArchitecture}; curl "https://example.org/${word}"`, x86);
+    check(
+      `${alternatives}; ${setArchitecture}; curl "https://example.org/$a0/tool-$a29.tar.gz"`,
+      x86,
+    );
+    check(
+      `${alternatives}; ${setArchitecture}; url=https://example.org/tool-amd64; url="https://example.org/${word}"; curl "$url"`,
+    );
+    const transform = 'if [ -f flag ]; then a="${a}x"; else a="${a}y"; fi\n';
+    check(`a=x\n${transform.repeat(30)}echo "$a"`);
   },
 );
 

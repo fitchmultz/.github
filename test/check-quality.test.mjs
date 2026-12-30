@@ -45,11 +45,18 @@ await test(
         "} // EOF comment",
       ].join("\n"),
     );
-    assert.deepEqual(readRawTsconfig(file), {
-      extends: ["https://example.org/tsconfig.json", 'a/*b*/c"d'],
-      ["__proto__"]: { own: true },
-      values: [-12.5, false, null],
-    });
+    const rawConfig = readRawTsconfig(file);
+    assert.ok(rawConfig !== undefined);
+    assert.equal(Object.getPrototypeOf(rawConfig), null);
+    assert.equal(Object.hasOwn(rawConfig, "__proto__"), true);
+    const proto = readRecord(rawConfig["__proto__"]);
+    assert.equal(Object.getPrototypeOf(proto), null);
+    assert.equal(proto.own, true);
+    assert.deepEqual(rawConfig.extends, ["https://example.org/tsconfig.json", 'a/*b*/c"d']);
+    assert.deepEqual(rawConfig.values, [-12.5, false, null]);
+    writeFileSync(file, '{"positive":1e999,"negative":-1e999}');
+    assert.equal(readRawTsconfig(file)?.positive, Infinity);
+    assert.equal(readRawTsconfig(file)?.negative, -Infinity);
     for (const raw of [
       "",
       "[]",
@@ -72,8 +79,6 @@ await test(
       '{ "a": -Infinity }',
       '{ "a": - 1 }',
       '{ "a": -/*comment*/1 }',
-      '{ "a": -1e999 }',
-      '{ "a": 1e999 }',
       '{ "a": 0x10 }',
       "{ 'a': 1 }",
       '{}); sideEffect(); ({ "a": 1 }',
