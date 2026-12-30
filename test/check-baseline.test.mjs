@@ -1176,7 +1176,16 @@ await test(
       // P2: function mutations (unset -f) in subshells/command substitutions/pipelines stay isolated.
       { run: `fetch() { ${x86}; }\n(unset -f fetch)\nfetch` },
       { run: `fetch() { ${x86}; }\nx=$(unset -f fetch)\necho "$x"\nfetch` },
-      { run: `fetch() { ${x86}; }\necho ok | { unset -f fetch; }\nfetch` },
+      { run: `fetch() { ${x86}; }\necho ok | { unset -f fetch; }\nfetch` }, // P2 (PRRT_kwDOUjIs7s7KVo1F): conditional branch joins preserve possible function bindings.
+      {
+        run: `if [[ -n "$TOKEN" ]]; then fetch() { ${x86}; }; else fetch() { :; }; fi\nfetch`,
+      },
+      {
+        run: `fetch() { ${x86}; }\nif [[ -n "$TOKEN" ]]; then unset -f fetch; fi\nfetch`,
+      },
+      {
+        run: `case "$MODE" in a) fetch() { ${x86}; } ;; b) fetch() { :; } ;; esac\nfetch`,
+      },
     ];
     for (const step of unsafeSteps) {
       writeWorkflow([step]);
@@ -1241,6 +1250,14 @@ await test(
         run: [
           `fetch() { ${arm}; }`,
           `(fetch() { ${x86}; }; if [ "$(uname -m)" = x86_64 ]; then fetch; else echo sub; fi)`,
+          "fetch",
+        ].join("\n"),
+      }, // P2 (PRRT_kwDOUjIs7s7KVo1F): function unset on ALL conditional branches is killed.
+      {
+        run: [
+          `fetch() { ${x86}; }`,
+          'if [ "$(uname -m)" = x86_64 ]; then fetch; else echo arm; fi',
+          'if [[ -n "$TOKEN" ]]; then unset -f fetch; else unset -f fetch; fi',
           "fetch",
         ].join("\n"),
       },

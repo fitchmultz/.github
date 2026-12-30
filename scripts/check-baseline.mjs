@@ -71,8 +71,9 @@ async function checkComposite(file, report) {
     const shell = c.string(step.shell, `${loc}: missing step shell`).trim().split(/\s+/)[0];
     if (shell === "bash" || shell === "sh") {
       report.log(loc);
-      const raw = c.string(step.run, `${loc}: invalid step run`);
-      const input = raw.replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
+      const input = c
+        .string(step.run, `${loc}: invalid step run`)
+        .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
       await run(report, shellcheck, ["-s", shell, "-"], { input });
     }
   }
@@ -89,8 +90,9 @@ function shellScript(file) {
   const fd = fs.openSync(file, "r");
   try {
     const buf = Buffer.alloc(256);
-    const head = buf.toString("utf8", 0, fs.readSync(fd, buf));
-    return /^#![^\r\n]*[ /](?:bash|dash|ksh|sh)(?:\s|$)/.test(head);
+    return /^#![^\r\n]*[ /](?:bash|dash|ksh|sh)(?:\s|$)/.test(
+      buf.toString("utf8", 0, fs.readSync(fd, buf)),
+    );
   } finally {
     fs.closeSync(fd);
   }
@@ -228,10 +230,10 @@ function* downloadTargets(cmd, args) {
   }
 }
 
-/** @param {ReadonlyMap<string, Set<string>>} map */
-const cloneValues = (map) => new Map([...map.entries()].map(([k, set]) => [k, new Set(set)]));
+/** @template T @param {ReadonlyMap<string, ReadonlySet<T>>} map */
+const cloneMap = (map) => new Map([...map.entries()].map(([k, set]) => [k, new Set(set)]));
 
-/** @param {Set<string>} target @param {Iterable<string>} items */
+/** @template T @param {Set<T>} target @param {Iterable<T>} items */
 function addBounded(target, items) {
   for (const item of items) {
     if (target.size >= MAX_VALUES) {
@@ -242,31 +244,34 @@ function addBounded(target, items) {
   return target;
 }
 
-/** @param {readonly Map<string, Set<string>>[]} branches */
+/** @template T @param {readonly ReadonlyMap<string, ReadonlySet<T>>[]} branches */
 function mergeMaps(branches) {
-  /** @type {Map<string, Set<string>>} */
+  /** @type {Map<string, Set<T>>} */
   const merged = new Map();
   for (const branch of branches) {
     for (const [name, possible] of branch) {
-      merged.set(name, addBounded(merged.get(name) ?? new Set(), possible));
+      if (possible.size > 0) {
+        merged.set(name, addBounded(merged.get(name) ?? new Set(), possible));
+      }
     }
   }
   return merged;
 }
 
-/** @param {ReadonlySet<string>} left @param {ReadonlySet<string>} right */
+/** @typedef {{ values: Map<string, Set<string>>, functions: Map<string, Set<SyntaxNode>> }} ShellState */
+
+/** @param {readonly ShellState[]} states @returns {ShellState} */
+const mergeStates = (states) => ({
+  values: mergeMaps(states.map((s) => s.values)),
+  functions: mergeMaps(states.map((s) => s.functions)),
+});
+
+/** @param {ReadonlySet<string>} left @param {ReadonlySet<string>} right @returns {Set<string>} */
 function cartesianConcat(left, right) {
-  /** @type {Set<string>} */
-  const out = new Set();
-  for (const a of left) {
-    for (const b of right) {
-      if (out.size >= MAX_VALUES) {
-        return out;
-      }
-      out.add(a + b);
-    }
-  }
-  return out;
+  return addBounded(
+    new Set(),
+    [...left].flatMap((a) => [...right].map((b) => a + b)),
+  );
 }
 
 const expansionToken = /\$\$|\$\{(\w+)(?::-([^}]*))?\}|\$(\w+)/g;
@@ -276,18 +281,11 @@ function tokenReplacements(match, values, singleOnly) {
   if (match[0] === "$$") {
     return ["$$"];
   }
-  const known = values.get(match[1] ?? match[3] ?? "");
+  const vals = [...(values.get(match[1] ?? match[3] ?? "") ?? [])];
   const fb = match[2];
-  let resolved;
-  if (fb !== undefined) {
-    resolved =
-      known === undefined || known.size === 0
-        ? [fb]
-        : [...new Set([...known].map((v) => (v === "" ? fb : v)))];
-  } else if (known !== undefined && known.size > 0) {
-    resolved = [...known];
-  }
-  return resolved === undefined || (singleOnly && resolved.length !== 1) ? [match[0]] : resolved;
+  const list = vals.length === 0 ? [""] : vals;
+  const resolved = fb === undefined ? vals : [...new Set(list.map((v) => (v === "" ? fb : v)))];
+  return resolved.length === 0 || (singleOnly && resolved.length !== 1) ? [match[0]] : resolved;
 }
 
 /** @param {string} text @param {ReadonlyMap<string, Set<string>>} values @param {boolean} singleOnly */
@@ -320,9 +318,6 @@ function expandValues(text, values, singleOnly) {
   }
   return cur;
 }
-
-/** @param {string} text @param {ReadonlyMap<string, Set<string>>} values */
-const expandSingle = (text, values) => [...expandValues(text, values, true)][0] ?? text;
 
 /** @param {string} text */
 const escapeGlob = (text) => text.replaceAll(/[*?[\]{}()!]/g, (ch) => `[${ch}]`);
@@ -637,7 +632,7 @@ function applyAssignmentTo(target, assignment) {
   target.set(assignment.name, next);
 }
 
-/** @param {readonly string[]} args @param {Map<string, Set<string>>} values @param {Map<string, SyntaxNode>} functions */
+/** @param {readonly string[]} args @param {Map<string, Set<string>>} values @param {Map<string, Set<SyntaxNode>>} functions */
 function handleUnset(args, values, functions) {
   let mode = "";
   let parsing = true;
@@ -671,18 +666,17 @@ function joinEvalCandidates(args, possibilities) {
   return [...joined].filter((val) => val.trim() !== "");
 }
 
-/** @param {string} script @param {Map<string, Set<string>>} initialValues @param {string} loc @param {number} [depth] @param {ReadonlyMap<string, SyntaxNode>} [initialFunctions] @returns {Map<string, Set<string>>} */
-function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
+/** @param {string} script @param {ReadonlyMap<string, ReadonlySet<string>>} initialValues @param {string} loc @param {number} [depth] @param {ReadonlyMap<string, ReadonlySet<SyntaxNode>>} [initialFunctions] @returns {ShellState} */
+function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = new Map()) {
   const source = shellSource(script);
-  let values = cloneValues(initialValues);
-  /** @type {Map<string, SyntaxNode>} */
-  let functions = new Map(initialFunctions ?? []);
+  let values = cloneMap(initialValues);
+  let functions = cloneMap(initialFunctions);
   /** @type {Set<string>} */
   const callStack = new Set();
   /** @type {Map<string, Set<string> | undefined>[]} */
   const localFrames = [];
 
-  const expand = (/** @type {string} */ text) => expandSingle(text, values);
+  const expand = (/** @type {string} */ text) => [...expandValues(text, values, true)][0] ?? text;
   const possibilities = (/** @type {string} */ text) => expandValues(text, values, false);
   /** @param {Map<string, Set<string> | undefined> | undefined} map @param {string} key */
   const saveSlot = (map, key) => {
@@ -691,25 +685,21 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
     }
   };
 
-  /** @param {() => void} callback */
+  /** @param {() => void} callback @returns {ShellState} */
   function isolated(callback) {
     const [prevValues, prevFunctions] = [values, functions];
-    values = cloneValues(prevValues);
-    functions = new Map(prevFunctions);
+    values = cloneMap(prevValues);
+    functions = cloneMap(prevFunctions);
     try {
       callback();
-      return values;
+      return { values, functions };
     } finally {
       [values, functions] = [prevValues, prevFunctions];
     }
   }
 
-  /** @param {string} name @param {readonly string[]} callArgs @param {readonly Assignment[]} prefixes */
-  function callFunction(name, callArgs, prefixes) {
-    const body = functions.get(name);
-    if (body === undefined || callStack.has(name)) {
-      return;
-    }
+  /** @param {string} name @param {SyntaxNode} body @param {readonly string[]} callArgs @param {readonly Assignment[]} prefixes */
+  function invokeFunctionBody(name, body, callArgs, prefixes) {
     callStack.add(name);
     const savedPos = takePositionalBindings(values);
     for (const [i, arg] of callArgs.entries()) {
@@ -736,6 +726,21 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
     }
   }
 
+  /** @param {string} name @param {readonly string[]} callArgs @param {readonly Assignment[]} prefixes */
+  function callFunction(name, callArgs, prefixes) {
+    const list = [...(functions.get(name) ?? [])];
+    if (list.length === 0 || callStack.has(name)) {
+      return;
+    }
+    if (list.length === 1 && list[0] !== undefined) {
+      invokeFunctionBody(name, list[0], callArgs, prefixes);
+    } else {
+      ({ values, functions } = mergeStates(
+        list.map((body) => isolated(() => invokeFunctionBody(name, body, callArgs, prefixes))),
+      ));
+    }
+  }
+
   /** @param {string} cmd @param {readonly string[]} args @param {Map<string, Set<string>>} scoped @param {boolean} hasPrefix */
   function checkExternalCommand(cmd, args, scoped, hasPrefix) {
     if (cmd === "eval") {
@@ -745,7 +750,7 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
       const cands = joinEvalCandidates(args, (t) => expandValues(t, scoped, false));
       const branches = cands.map((s) => analyzeShell(s, scoped, loc, depth + 1, functions));
       if (!hasPrefix && branches.length > 0) {
-        values = mergeMaps(branches);
+        ({ values, functions } = mergeStates(branches));
       }
       return;
     }
@@ -807,7 +812,7 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
       return;
     }
     const prefixes = node.prefix.filter((item) => item.type === "Assignment");
-    const scoped = cloneValues(values);
+    const scoped = cloneMap(values);
     for (const a of prefixes) {
       applyAssignmentTo(scoped, a);
     }
@@ -817,12 +822,12 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
           isolated(() => callFunction(n, rawArgs, prefixes)),
         );
         if (branches.length > 0) {
-          values = mergeMaps([values, ...branches]);
+          ({ values, functions } = mergeStates([{ values, functions }, ...branches]));
         }
       } else if (functions.has(rawName)) {
         callFunction(rawName, rawArgs, prefixes);
       }
-      const cmdScope = cloneValues(scoped);
+      const cmdScope = cloneMap(scoped);
       const unwrapped = unwrapExecution(path.basename(rawName), rawArgs, cmdScope);
       if (unwrapped !== undefined) {
         checkExternalCommand(unwrapped.command, unwrapped.args, cmdScope, prefixes.length > 0);
@@ -885,28 +890,30 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
     if (probe.test(selector) && visitKnownCase(node, arm64For(selector))) {
       return;
     }
-    const before = values;
-    /** @type {Map<string, Set<string>>[]} */
+    const before = mergeStates([{ values, functions }]);
+    /** @type {ShellState[]} */
     const finished = [];
-    /** @type {Map<string, Set<string>> | undefined} */
+    /** @type {ShellState | undefined} */
     let carry;
     for (const item of node.items) {
-      values = carry === undefined ? cloneValues(before) : mergeMaps([before, carry]);
+      ({ values, functions } = mergeStates(carry === undefined ? [before] : [before, carry]));
       visit(item.body);
+      const after = { values, functions };
       if (item.terminator !== ";&") {
-        finished.push(values);
+        finished.push(after);
       }
-      carry = item.terminator === ";&" || item.terminator === ";;&" ? values : undefined;
+      carry = item.terminator === ";&" || item.terminator === ";;&" ? after : undefined;
     }
     if (carry !== undefined) {
       finished.push(carry);
     }
     const fallback = node.items.some((item) => item.pattern.some(isWildcardPattern));
-    values = mergeMaps(fallback ? finished : [...finished, before]);
+    ({ values, functions } = mergeStates(fallback ? finished : [...finished, before]));
   }
 
   /** @param {If} node */
   function visitIf(node) {
+    /** @type {ShellState[]} */
     const branches = [];
     for (const clause of [node, ...node.elif]) {
       visit(clause.clause);
@@ -919,20 +926,20 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
         branches.push(isolated(() => visit(clause.then)));
       }
       if (target === true) {
-        values = mergeMaps(branches);
+        ({ values, functions } = mergeStates(branches));
         return;
       }
     }
     if (node.else !== undefined) {
       visit(node.else);
     }
-    values = mergeMaps([...branches, values]);
+    ({ values, functions } = mergeStates([...branches, { values, functions }]));
   }
 
   /** @param {SyntaxNode} node */
   function visit(node) {
     if (node.type === "Function") {
-      functions.set(node.name.value, node.body);
+      functions.set(node.name.value, new Set([node.body]));
     } else if (node.type === "Subshell") {
       isolated(() => visit(node.body));
     } else if ("script" in node && node.script !== undefined) {
@@ -957,7 +964,7 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
   }
 
   visit(parseShellChecked(source, loc));
-  return values;
+  return { values, functions };
 }
 
 /** @param {string} uses @param {Map<string, unknown>} env @param {string} loc @param {Set<string>} visited */
@@ -1103,38 +1110,37 @@ async function checkRust(files, report) {
 
 /** @param {readonly string[]} args */
 async function main(args) {
-  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-    process.stdout.write(usage);
-    return;
-  }
-  const msg =
-    args[0]?.startsWith("-") === true
-      ? `Unknown option: ${args[0]}`
-      : `Unexpected arguments: ${args.join(" ")}`;
   if (args.length > 0) {
-    process.stderr.write(`${msg}\n${usage}`);
+    if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+      process.stdout.write(usage);
+      return;
+    }
+    const err =
+      args[0]?.startsWith("-") === true
+        ? `Unknown option: ${args[0]}`
+        : `Unexpected arguments: ${args.join(" ")}`;
+    process.stderr.write(`${err}\n${usage}`);
     process.exitCode = 1;
     return;
   }
   const scope = inventory(true);
-  const { files } = scope;
-  const baselineUrl = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
+  const urlRe = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
+  const hasLink = (/** @type {string} */ f) =>
+    scope.files.includes(f) && fs.existsSync(f) && urlRe.test(fs.readFileSync(f, "utf8"));
   assert.ok(
-    ["AGENTS.md", "AGENTS.override.md"].some(
-      (f) => files.includes(f) && fs.existsSync(f) && baselineUrl.test(fs.readFileSync(f, "utf8")),
-    ),
+    ["AGENTS.md", "AGENTS.override.md"].some(hasLink),
     "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md",
   );
   const quality = { passed: true };
   /** @type {((r: Reporter) => Promise<unknown>)[]} */
   const tasks = [
-    (r) => checkShell(files, r),
+    (r) => checkShell(scope.files, r),
     async (r) => {
       quality.passed = await checkQuality(scope, "all", r);
     },
-    (r) => checkRust(files, r),
+    (r) => checkRust(scope.files, r),
   ];
-  const python = files.filter((f) => /\.pyi?$/.test(f));
+  const python = scope.files.filter((f) => /\.pyi?$/.test(f));
   if (python.length > 0) {
     const ruffRun = (/** @type {readonly string[]} */ a) => (/** @type {Reporter} */ o) =>
       run(o, ruff, [...a, "--", ...python]);
