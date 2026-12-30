@@ -192,6 +192,22 @@ function parseForPolicy(file, source) {
   return initial;
 }
 
+/** @param {string} path @returns {Stats | undefined} */
+function statOrUndefined(path) {
+  try {
+    return statSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "ELOOP")
+    ) {
+      return;
+    }
+    throw error;
+  }
+}
+
 /**
  * Check parsed comments directly: Oxlint's native directives can suppress even a
  * rule run with a separate configuration and ESLint directives disabled.
@@ -202,7 +218,7 @@ function baselinePolicy(files, output) {
   let passed = true;
   for (const file of files) {
     const fullPath = join(root, file);
-    const stat = statSync(fullPath, { throwIfNoEntry: false });
+    const stat = statOrUndefined(fullPath);
     if (stat === undefined) {
       output.errorLine(`${file}: missing symlink target`);
       passed = false;
@@ -656,7 +672,7 @@ async function buildGraph(files, projects, output) {
 /** @param {string} fromFile @param {string} referencePath */
 function resolveReferencePath(fromFile, referencePath) {
   const target = resolve(root, dirname(fromFile), referencePath);
-  const directory = statSync(target, { throwIfNoEntry: false })?.isDirectory() === true;
+  const directory = statOrUndefined(target)?.isDirectory() === true;
   return relative(root, directory ? join(target, "tsconfig.json") : target);
 }
 
@@ -719,17 +735,17 @@ function resolveLocalExtend(fromFile, specifier) {
     return;
   }
   const candidate = resolve(root, dirname(fromFile), specifier);
-  const stat = statSync(candidate, { throwIfNoEntry: false });
+  const stat = statOrUndefined(candidate);
   if (stat?.isFile() === true) {
     return relative(root, candidate);
   }
   if (
     stat?.isDirectory() === true &&
-    statSync(join(candidate, "tsconfig.json"), { throwIfNoEntry: false })?.isFile() === true
+    statOrUndefined(join(candidate, "tsconfig.json"))?.isFile() === true
   ) {
     return relative(root, join(candidate, "tsconfig.json"));
   }
-  if (statSync(`${candidate}.json`, { throwIfNoEntry: false })?.isFile() === true) {
+  if (statOrUndefined(`${candidate}.json`)?.isFile() === true) {
     return relative(root, `${candidate}.json`);
   }
   return;

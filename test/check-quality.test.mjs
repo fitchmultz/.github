@@ -864,6 +864,34 @@ await test(
     assert.equal(dirLinkLint.status, 1, dirLinkLint.stdout + dirLinkLint.stderr);
     assert.match(dirLinkLint.stderr, /dir-link\.ts: expected a regular file/);
     assert.doesNotMatch(dirLinkLint.stderr, /EISDIR/);
+    rmSync(join(cwd, "dir-link.ts"));
+    execFileSync("git", ["rm", "--quiet", "dir-link.ts"], { cwd });
+
+    // Tracked symlink loop .ts reports missing symlink target without uncaught ELOOP crash.
+    symlinkSync("./loop.ts", join(cwd, "loop.ts"));
+    execFileSync("git", ["add", "--force", "loop.ts"], { cwd });
+    const loopLint = run(["lint"]);
+    assert.equal(loopLint.status, 1, loopLint.stdout + loopLint.stderr);
+    assert.match(loopLint.stderr, /loop\.ts: missing symlink target/);
+    assert.doesNotMatch(loopLint.stderr, /ELOOP/);
+    rmSync(join(cwd, "loop.ts"));
+    execFileSync("git", ["rm", "--quiet", "loop.ts"], { cwd });
+
+    // Symlink loop in extends target does not crash resolveLocalExtend with uncaught ELOOP.
+    symlinkSync("./loop-base.json", join(cwd, "loop-base.json"));
+    execFileSync("git", ["add", "--force", "loop-base.json"], { cwd });
+    track(
+      "tsconfig.json",
+      JSON.stringify({
+        extends: "./loop-base",
+        compilerOptions: { ...baseCompilerOptions, allowJs: true, checkJs: true },
+        files: ["cjs.js", "block.ts"],
+      }),
+    );
+    const loopExtendCheck = run(["check"]);
+    assert.equal(loopExtendCheck.status, 1, loopExtendCheck.stdout + loopExtendCheck.stderr);
+    assert.match(loopExtendCheck.stdout, /compiler config: exit /);
+    assert.doesNotMatch(loopExtendCheck.stderr, /ELOOP/);
   },
 );
 
