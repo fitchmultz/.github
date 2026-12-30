@@ -101,6 +101,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - run: npm ci --omit=dev --ignore-scripts --no-audit
       - id: installer-cache
@@ -224,6 +225,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           # Isolated Linux runners already have a host-side npm tarball cache.
           cache: &npm-cache ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           package-manager-cache: false
@@ -433,6 +435,7 @@ jobs:
         id: node
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: package-cache
@@ -532,6 +535,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+          check-latest: true
           cache: *npm-cache
           package-manager-cache: false
           cache-dependency-path: |

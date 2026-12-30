@@ -72,6 +72,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           # Isolated Linux guests already use the runner's npm registry proxy.
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           package-manager-cache: false
@@ -136,6 +137,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node_version.outputs.version }}
+          check-latest: true
           package-manager-cache: false
       - run: bash automation/scripts/install-baseline-tools.sh
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

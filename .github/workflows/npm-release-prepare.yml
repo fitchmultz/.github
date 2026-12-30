@@ -71,6 +71,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - name: Select the original draft candidate before preparing hosts
         id: select
@@ -151,6 +152,7 @@ jobs:
         id: node
         with:
           node-version: '26'
+          check-latest: true
           cache: npm
           cache-dependency-path: .pi-fork-cache-inputs/package-lock.json
       - if: needs.select.outputs.recovered == 'true'
