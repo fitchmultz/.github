@@ -119,11 +119,8 @@ function neutralHomeRunner(runsOn, loc) {
     return false;
   }
   const names = new Set(labels.filter(c.present).map((l) => l.toLowerCase()));
-  return (
-    ["self-hosted", "linux", "home-linux-isolated"].every((l) => names.has(l)) &&
-    !names.has("x64") &&
-    !names.has("arm64")
-  );
+  const req = ["self-hosted", "linux", "home-linux-isolated"];
+  return req.every((l) => names.has(l)) && !names.has("x64") && !names.has("arm64");
 }
 
 /** @param {string} text @param {number} start */
@@ -176,10 +173,8 @@ const x64GuardClause = /^(?:runner\.arch\s*==\s*'X64'|'X64'\s*==\s*runner\.arch)
 
 /** @param {string} expression @returns {boolean} */
 function isX64StepGuard(expression) {
-  const text = expression
-    .trim()
-    .replace(/^\$\{\{([\s\S]*)\}\}$/, "$1")
-    .trim();
+  const raw = expression.trim();
+  const text = raw.replace(/^\$\{\{([\s\S]*)\}\}$/, "$1").trim();
   if (x64GuardClause.test(text)) {
     return true;
   }
@@ -258,20 +253,44 @@ function mergeMaps(branches) {
   return merged;
 }
 
-/** @typedef {{ values: Map<string, Set<string>>, functions: Map<string, Set<SyntaxNode>> }} ShellState */
+/** @typedef {{ values: Map<string, Set<string>>, functions: Map<string, Set<SyntaxNode | undefined>> }} ShellState */
+
+/** @param {SyntaxNode} body @returns {Set<SyntaxNode | undefined>} */
+const boundFn = (body) => new Set([body]);
+
+/** @param {readonly ReadonlyMap<string, ReadonlySet<SyntaxNode | undefined>>[]} branches */
+function mergeFunctions(branches) {
+  /** @type {Map<string, Set<SyntaxNode | undefined>>} */
+  const merged = new Map();
+  for (const name of new Set(branches.flatMap((b) => [...b.keys()]))) {
+    /** @type {Set<SyntaxNode | undefined>} */
+    const bodies = new Set();
+    let unbound = false;
+    for (const branch of branches) {
+      const e = branch.get(name);
+      unbound = unbound || e === undefined || e.size === 0 || e.has(undefined);
+      if (e !== undefined) {
+        const concrete = [...e].filter((b) => b !== undefined);
+        addBounded(bodies, concrete);
+      }
+    }
+    if (bodies.size > 0) {
+      merged.set(name, unbound ? bodies.add(undefined) : bodies);
+    }
+  }
+  return merged;
+}
 
 /** @param {readonly ShellState[]} states @returns {ShellState} */
 const mergeStates = (states) => ({
   values: mergeMaps(states.map((s) => s.values)),
-  functions: mergeMaps(states.map((s) => s.functions)),
+  functions: mergeFunctions(states.map((s) => s.functions)),
 });
 
 /** @param {ReadonlySet<string>} left @param {ReadonlySet<string>} right @returns {Set<string>} */
 function cartesianConcat(left, right) {
-  return addBounded(
-    new Set(),
-    [...left].flatMap((a) => [...right].map((b) => a + b)),
-  );
+  const all = [...left].flatMap((a) => [...right].map((b) => a + b));
+  return addBounded(new Set(), all);
 }
 
 const expansionToken = /\$\$|\$\{(\w+)(?::-([^}]*))?\}|\$(\w+)/g;
@@ -337,37 +356,37 @@ function expandWordPart(part, evalText) {
 }
 
 /** @param {Word} word @param {ReadonlyMap<string, Set<string>>} values @param {boolean} multi */
-const expandWord = (word, values, multi) =>
-  word.parts === undefined
-    ? new Set([word.value])
-    : word.parts.reduce(
-        (acc, p) =>
-          cartesianConcat(
-            acc,
-            expandWordPart(p, (t) => expandValues(t, values, !multi)),
-          ),
-        new Set([""]),
-      );
+function expandWord(word, values, multi) {
+  if (word.parts === undefined) {
+    return new Set([word.value]);
+  }
+  const evalText = (/** @type {string} */ t) => expandValues(t, values, !multi);
+  return word.parts.reduce(
+    (acc, p) => cartesianConcat(acc, expandWordPart(p, evalText)),
+    new Set([""]),
+  );
+}
 
 /** @param {Word} word @param {(text: string) => string} expand */
-const caseGlobPattern = (word, expand) =>
-  word.parts === undefined
-    ? escapeGlob(word.value)
-    : word.parts
-        .map((p) => {
-          if (p.type === "Glob") {
-            return p.text;
-          }
-          if (p.type === "DoubleQuoted" || p.type === "LocaleString") {
-            return p.parts
-              .map((ch) => escapeGlob(ch.type === "Literal" ? ch.value : expand(ch.text)))
-              .join("");
-          }
-          return p.type === "SimpleExpansion" || p.type === "ParameterExpansion"
-            ? expand(p.text)
-            : escapeGlob("value" in p ? p.value : p.text);
-        })
+function caseGlobPattern(word, expand) {
+  if (word.parts === undefined) {
+    return escapeGlob(word.value);
+  }
+  const partText = (/** @type {WordPart} */ p) => {
+    if (p.type === "Glob") {
+      return p.text;
+    }
+    if (p.type === "DoubleQuoted" || p.type === "LocaleString") {
+      return p.parts
+        .map((ch) => escapeGlob(ch.type === "Literal" ? ch.value : expand(ch.text)))
         .join("");
+    }
+    return p.type === "SimpleExpansion" || p.type === "ParameterExpansion"
+      ? expand(p.text)
+      : escapeGlob("value" in p ? p.value : p.text);
+  };
+  return word.parts.map(partText).join("");
+}
 
 /** @param {Word} word */
 const isWildcardPattern = (word) =>
@@ -533,10 +552,11 @@ const arm64For = (s) => {
 const archTestRe = /^(!\s+)?(\[\[|\[|test)\s+(!\s+)?(.+?)\s+(==?|!=)\s+(.+?)(?:\s+(\]\]|\]))?$/;
 /** @type {Record<string, string | undefined>} */
 const closingBracket = { "[[": "]]", "[": "]", test: undefined };
+const archLiteral = /^[A-Za-z0-9._-]+$/;
 const unquote = (/** @type {string} */ s) => (/^"[^"]*"$|^'[^']*'$/.test(s) ? s.slice(1, -1) : s);
 const probeOf = (/** @type {string} */ s) => (probe.test(unquote(s)) ? unquote(s) : undefined);
 const literalOf = (/** @type {string} */ s) =>
-  /^[A-Za-z0-9._-]+$/.test(unquote(s)) ? unquote(s) : undefined;
+  archLiteral.test(unquote(s)) ? unquote(s) : undefined;
 
 /** @param {If | Elif} node @param {string} source @param {(text: string) => string} expand */
 function architectureTest(node, source, expand) {
@@ -625,14 +645,11 @@ function applyAssignmentTo(target, assignment) {
     return;
   }
   const rhs = expandWord(assignment.value, target, true);
-  const next =
-    assignment.append === true
-      ? cartesianConcat(target.get(assignment.name) ?? new Set([""]), rhs)
-      : rhs;
-  target.set(assignment.name, next);
+  const prev = target.get(assignment.name) ?? new Set([""]);
+  target.set(assignment.name, assignment.append === true ? cartesianConcat(prev, rhs) : rhs);
 }
 
-/** @param {readonly string[]} args @param {Map<string, Set<string>>} values @param {Map<string, Set<SyntaxNode>>} functions */
+/** @param {readonly string[]} args @param {Map<string, Set<string>>} values @param {Map<string, Set<SyntaxNode | undefined>>} functions */
 function handleUnset(args, values, functions) {
   let mode = "";
   let parsing = true;
@@ -659,14 +676,13 @@ function handleUnset(args, values, functions) {
 function joinEvalCandidates(args, possibilities) {
   let joined = new Set([""]);
   for (const [i, arg] of args.entries()) {
-    const piece =
-      i === 0 ? possibilities(arg) : cartesianConcat(new Set([" "]), possibilities(arg));
-    joined = cartesianConcat(joined, piece);
+    const part = possibilities(arg);
+    joined = cartesianConcat(joined, i === 0 ? part : cartesianConcat(new Set([" "]), part));
   }
   return [...joined].filter((val) => val.trim() !== "");
 }
 
-/** @param {string} script @param {ReadonlyMap<string, ReadonlySet<string>>} initialValues @param {string} loc @param {number} [depth] @param {ReadonlyMap<string, ReadonlySet<SyntaxNode>>} [initialFunctions] @returns {ShellState} */
+/** @param {string} script @param {ReadonlyMap<string, ReadonlySet<string>>} initialValues @param {string} loc @param {number} [depth] @param {ReadonlyMap<string, ReadonlySet<SyntaxNode | undefined>>} [initialFunctions] @returns {ShellState} */
 function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = new Map()) {
   const source = shellSource(script);
   let values = cloneMap(initialValues);
@@ -702,9 +718,9 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
   function invokeFunctionBody(name, body, callArgs, prefixes) {
     callStack.add(name);
     const savedPos = takePositionalBindings(values);
-    for (const [i, arg] of callArgs.entries()) {
+    callArgs.forEach((arg, i) => {
       values.set(String(i + 1), possibilities(arg));
-    }
+    });
     /** @type {Map<string, Set<string> | undefined>} */
     const savedPrefix = new Map();
     for (const a of prefixes) {
@@ -728,26 +744,28 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
 
   /** @param {string} name @param {readonly string[]} callArgs @param {readonly Assignment[]} prefixes */
   function callFunction(name, callArgs, prefixes) {
-    const list = [...(functions.get(name) ?? [])];
-    if (list.length === 0 || callStack.has(name)) {
+    const cands = functions.get(name);
+    if (cands === undefined || callStack.has(name)) {
       return;
     }
-    if (list.length === 1 && list[0] !== undefined) {
-      invokeFunctionBody(name, list[0], callArgs, prefixes);
-    } else {
-      ({ values, functions } = mergeStates(
-        list.map((body) => isolated(() => invokeFunctionBody(name, body, callArgs, prefixes))),
-      ));
+    const unbound = cands.has(undefined);
+    const bodies = [...cands].filter((b) => b !== undefined);
+    if (bodies.length === 0) {
+      return;
     }
+    if (!unbound && bodies.length === 1 && bodies[0] !== undefined) {
+      invokeFunctionBody(name, bodies[0], callArgs, prefixes);
+      return;
+    }
+    const out = bodies.map((b) => isolated(() => invokeFunctionBody(name, b, callArgs, prefixes)));
+    ({ values, functions } = mergeStates(unbound ? [...out, { values, functions }] : out));
   }
 
   /** @param {string} cmd @param {readonly string[]} args @param {Map<string, Set<string>>} scoped @param {boolean} hasPrefix */
   function checkExternalCommand(cmd, args, scoped, hasPrefix) {
     if (cmd === "eval") {
-      if (depth >= MAX_INLINE_DEPTH) {
-        return;
-      }
-      const cands = joinEvalCandidates(args, (t) => expandValues(t, scoped, false));
+      const ev = (/** @type {string} */ t) => expandValues(t, scoped, false);
+      const cands = depth < MAX_INLINE_DEPTH ? joinEvalCandidates(args, ev) : [];
       const branches = cands.map((s) => analyzeShell(s, scoped, loc, depth + 1, functions));
       if (!hasPrefix && branches.length > 0) {
         ({ values, functions } = mergeStates(branches));
@@ -904,11 +922,9 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
       }
       carry = item.terminator === ";&" || item.terminator === ";;&" ? after : undefined;
     }
-    if (carry !== undefined) {
-      finished.push(carry);
-    }
+    const all = carry === undefined ? finished : [...finished, carry];
     const fallback = node.items.some((item) => item.pattern.some(isWildcardPattern));
-    ({ values, functions } = mergeStates(fallback ? finished : [...finished, before]));
+    ({ values, functions } = mergeStates(fallback ? all : [...all, before]));
   }
 
   /** @param {If} node */
@@ -939,7 +955,7 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
   /** @param {SyntaxNode} node */
   function visit(node) {
     if (node.type === "Function") {
-      functions.set(node.name.value, new Set([node.body]));
+      functions.set(node.name.value, boundFn(node.body));
     } else if (node.type === "Subshell") {
       isolated(() => visit(node.body));
     } else if ("script" in node && node.script !== undefined) {
@@ -971,12 +987,8 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions = 
 function checkLocalAction(uses, env, loc, visited) {
   const dir = path.resolve(uses);
   const rel = path.relative("", dir);
-  if (
-    !uses.startsWith("./") ||
-    rel === ".." ||
-    rel.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(rel)
-  ) {
+  const outside = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (!uses.startsWith("./") || outside) {
     return;
   }
   const found = ["action.yml", "action.yaml"].map((n) => path.resolve(dir, n)).find(fs.existsSync);
@@ -988,13 +1000,8 @@ function checkLocalAction(uses, env, loc, visited) {
   try {
     const runs = c.readRecord(parseYamlRecord(actionFile).runs, `${actionFile}: missing runs`);
     if (runs.using === "composite") {
-      checkStepsArchitecture(
-        readRecords(runs.steps, `${actionFile}: runs.steps`),
-        env,
-        `${loc} -> ${actionFile}`,
-        true,
-        visited,
-      );
+      const steps = readRecords(runs.steps, `${actionFile}: runs.steps`);
+      checkStepsArchitecture(steps, env, `${loc} -> ${actionFile}`, true, visited);
     }
   } finally {
     visited.delete(actionFile);
@@ -1002,12 +1009,10 @@ function checkLocalAction(uses, env, loc, visited) {
 }
 
 /** @param {Map<string, unknown>} env */
-const envToValues = (env) =>
-  new Map(
-    [...env.entries()]
-      .filter((entry) => typeof entry[1] === "string")
-      .map(([k, v]) => [k, new Set([shellSource(String(v))])]),
-  );
+function envToValues(env) {
+  const pairs = [...env].filter((e) => typeof e[1] === "string");
+  return new Map(pairs.map(([k, v]) => [k, new Set([shellSource(String(v))])]));
+}
 
 /** @param {readonly Record<string, unknown>[]} steps @param {Map<string, unknown>} baseEnv @param {string} parentLoc @param {boolean} requireBash @param {Set<string>} visited */
 function checkStepsArchitecture(steps, baseEnv, parentLoc, requireBash, visited) {
@@ -1049,22 +1054,23 @@ function validatedQueue(file) {
     return false;
   }
   const { concurrency, jobs } = parseYamlRecord(file);
-  return (
+  const ok =
     c.isRecord(concurrency) &&
     concurrency.queue === "max" &&
-    (concurrency["cancel-in-progress"] ?? false) === false &&
-    !Object.values(c.readRecord(jobs, `${file}: missing jobs`)).some(
-      (job) => c.isRecord(job) && c.isRecord(job.concurrency) && "queue" in job.concurrency,
-    )
+    (concurrency["cancel-in-progress"] ?? false) === false;
+  const list = Object.values(c.readRecord(jobs, `${file}: missing jobs`));
+  return (
+    ok && !list.some((j) => c.isRecord(j) && c.isRecord(j.concurrency) && "queue" in j.concurrency)
   );
 }
 
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkShell(files, report) {
   const scripts = files.filter(shellScript);
-  const actions = files.filter((p) => /(?:^|\/)action\.ya?ml$/.test(p));
   /** @type {((o: Reporter) => Promise<unknown>)[]} */
-  const tasks = actions.map((f) => (o) => checkComposite(f, o));
+  const tasks = files
+    .filter((p) => /(?:^|\/)action\.ya?ml$/.test(p))
+    .map((f) => (o) => checkComposite(f, o));
   if (scripts.length > 0) {
     tasks.push((o) => run(o, shellcheck, ["--", ...scripts]));
   }
@@ -1113,24 +1119,24 @@ async function main(args) {
   if (args.length > 0) {
     if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
       process.stdout.write(usage);
-      return;
-    }
-    const err =
-      args[0]?.startsWith("-") === true
-        ? `Unknown option: ${args[0]}`
+    } else {
+      const first = args[0] ?? "";
+      const err = first.startsWith("-")
+        ? `Unknown option: ${first}`
         : `Unexpected arguments: ${args.join(" ")}`;
-    process.stderr.write(`${err}\n${usage}`);
-    process.exitCode = 1;
+      process.stderr.write(`${err}\n${usage}`);
+      process.exitCode = 1;
+    }
     return;
   }
   const scope = inventory(true);
   const urlRe = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
-  const hasLink = (/** @type {string} */ f) =>
-    scope.files.includes(f) && fs.existsSync(f) && urlRe.test(fs.readFileSync(f, "utf8"));
-  assert.ok(
-    ["AGENTS.md", "AGENTS.override.md"].some(hasLink),
-    "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md",
+  const okLink = ["AGENTS.md", "AGENTS.override.md"].some(
+    (f) => scope.files.includes(f) && fs.existsSync(f) && urlRe.test(fs.readFileSync(f, "utf8")),
   );
+  const linkErr =
+    "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md";
+  assert.ok(okLink, linkErr);
   const quality = { passed: true };
   /** @type {((r: Reporter) => Promise<unknown>)[]} */
   const tasks = [
