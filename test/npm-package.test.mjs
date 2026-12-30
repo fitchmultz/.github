@@ -298,11 +298,19 @@ await test("buildPackage rejects .npmrc URL credentials, symlinks, and directori
     runtimeLockSha256: "",
     runtimeGraphSha256: "",
   };
-  writeFileSync(npmrc, "registry=https://test:secret@example.invalid/npm\n");
-  assert.throws(
-    () => buildPackage(source, join(root, "userinfo"), host, env),
-    /must not contain credentials/,
-  );
+  for (const [label, userinfo] of /** @type {const} */ ([
+    ["both", "test:secret"],
+    ["opaque", "abc123"],
+    ["password-only", ":secret"],
+    ["username-only", "test:"],
+  ])) {
+    writeFileSync(npmrc, `registry=https://${userinfo}@example.invalid/npm\n`);
+    assert.throws(
+      () => buildPackage(source, join(root, `userinfo-${label}`), host, env),
+      /must not contain credentials/,
+      label,
+    );
+  }
   rmSync(npmrc);
   symlinkSync("missing-npmrc", npmrc);
   assert.throws(
@@ -317,7 +325,7 @@ await test("buildPackage rejects .npmrc URL credentials, symlinks, and directori
     /must be a regular file/,
   );
   rmSync(npmrc, { recursive: true });
-  writeFileSync(npmrc, "registry=https://example.invalid/npm\n");
+  writeFileSync(npmrc, "registry=https://example.invalid:8443/@scope\n");
   assert.throws(() => buildPackage(source, join(root, "anonymous"), host, env), /npm exited 42/);
 });
 

@@ -240,8 +240,11 @@ async function fetchRedirects(request, options) {
   let init = { ...options, redirect: /** @type {const} */ ("manual") };
   for (let hops = 0; ; hops++) {
     const response = await fetch(url.href, init);
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
     const location = response.headers.get("location");
-    if (!REDIRECT_STATUSES.has(response.status) || location === null) {
+    if (location === null) {
       return response;
     }
     await discardResponse(response);
@@ -259,9 +262,17 @@ async function fetchRedirects(request, options) {
 
 /** @param {URL} url @param {FetchOptions} options */
 function checkRequestOptions(url, options) {
+  const { body, ...withoutBody } = options;
+  const method = (options.method ?? "GET").toUpperCase();
   try {
     // Distinguish native construction errors from other TypeErrors thrown by a transport.
-    return new Request(url.href, options);
+    // A transport can already have consumed a valid streaming upload.
+    return new Request(
+      url.href,
+      body instanceof ReadableStream && method !== "GET" && method !== "HEAD"
+        ? withoutBody
+        : options,
+    );
   } catch (cause) {
     return cause;
   }

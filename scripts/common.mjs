@@ -147,7 +147,9 @@ export function writeJson(file, value) {
   const json = JSON.stringify(value, null, 2);
   assert.ok(typeof json === "string", `Cannot serialize JSON for ${file}`);
   const temporary = join(dirname(file), `.json-${randomUUID()}.tmp`);
-  const fd = openSync(temporary, "wx", lstatSync(file, { throwIfNoEntry: false })?.mode);
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  const mode = stat?.isFile() === true ? stat.mode & 0o777 : undefined;
+  const fd = openSync(temporary, "wx", mode);
   try {
     try {
       writeFileSync(fd, `${json}\n`);

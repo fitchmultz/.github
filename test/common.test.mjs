@@ -553,11 +553,13 @@ await test("JSON helpers report the filename, preserve syntax causes, and replac
   );
   writeJson(file, [1]);
   assert.throws(() => readObject(file), { message: `${file}: Expected a JSON object` });
+  chmodSync(file, 0o600);
   const before = openSync(file, "r");
   try {
     writeJson(file, { value: 2 });
     assert.equal(readFileSync(before, "utf8"), "[\n  1\n]\n");
     assert.deepEqual(readObject(file), { value: 2 });
+    assert.equal(lstatSync(file).mode & 0o777, 0o600);
   } finally {
     closeSync(before);
   }
@@ -568,6 +570,25 @@ await test("JSON helpers report the filename, preserve syntax causes, and replac
   assert.throws(() => writeJson(join(directory, "blocked"), { value: 3 }));
   assert.deepEqual(readdirSync(directory).sort(), ["blocked", "metadata.json"]);
   assert.deepEqual(readObject(file), { value: 2 });
+});
+
+await test("writeJson replaces a symlink without inheriting its permissions or modifying its target", (t) => {
+  const directory = temporaryDirectory(t, "pi-json-link-");
+  const file = join(directory, "link.json");
+  const target = join(directory, "target.json");
+  const umask = process.umask(0o022);
+  try {
+    writeJson(target, { old: true });
+    symlinkSync("target.json", file);
+    writeJson(file, { new: true });
+    const replacement = lstatSync(file);
+    assert.ok(replacement.isFile());
+    assert.equal(replacement.mode & 0o777, 0o644);
+    assert.deepEqual(readObject(file), { new: true });
+    assert.deepEqual(readObject(target), { old: true });
+  } finally {
+    process.umask(umask);
+  }
 });
 
 await test("readMatch and digest helpers accept exact values and report mismatches", (t) => {

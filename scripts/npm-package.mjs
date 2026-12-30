@@ -125,7 +125,7 @@ export function buildPackage(source, development, official, env) {
   if (npmrcStat !== undefined) {
     assert.ok(npmrcStat.isFile(), "Project .npmrc must be a regular file");
     assert.ok(
-      !/auth|password|username|token|otp|certfile|keyfile|:\/\/[^/\s:@]+:[^/\s@]+@/i.test(
+      !/auth|password|username|token|otp|certfile|keyfile|:\/\/[^/\s@]+@/i.test(
         readFileSync(npmrc, "utf8"),
       ),
       "Project npm configuration must not contain credentials",

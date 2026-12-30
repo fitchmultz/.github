@@ -523,6 +523,7 @@ await test("releaseFetch redacts native invalid-header and request-construction 
     { headers: { Authorization: "Bearer sentinel-token\r\nX-Test: value" } },
     { headers: { Authorization: "Bearer sentinel-unicode🔑" } },
     { method: "GET", body: "sentinel-body" },
+    { method: "HEAD", body: new ReadableStream() },
   ]) {
     await assert.rejects(releaseFetch("GitHub", base, init), (error) => {
       assert.ok(error instanceof Error && error.cause instanceof TypeError);
@@ -532,6 +533,42 @@ await test("releaseFetch redacts native invalid-header and request-construction 
     });
   }
   assert.equal(delay.mock.callCount(), 0);
+});
+
+await test("releaseFetch does not inspect redirect headers on a minimal success response", async (t) => {
+  const response = { ok: true, json: async () => ({ data: "fixture" }) };
+  const fetchCall = t.mock.method(globalThis, "fetch", async () => response);
+  assert.equal(await releaseFetch("GitHub", "https://example.invalid/report"), response);
+  assert.equal(fetchCall.mock.callCount(), 1);
+});
+
+await test("releaseFetch preserves a transport error after a POST has consumed its streaming body", async (t) => {
+  const body = new Blob(["fixture"]).stream();
+  const cause = new TypeError("transport interrupted the streaming POST");
+  const fetchCall = t.mock.method(
+    globalThis,
+    "fetch",
+    async (/** @type {unknown} */ _input, /** @type {RequestInit | undefined} */ options) => {
+      assert.equal(options?.body, body);
+      const reader = body.getReader();
+      try {
+        assert.equal((await reader.read()).done, false);
+      } finally {
+        reader.releaseLock();
+      }
+      throw cause;
+    },
+  );
+  const options = /** @type {const} */ ({ method: "post", body, duplex: "half" });
+  await assert.rejects(
+    releaseFetch("GitHub", "https://example.invalid/upload", options),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.cause, cause);
+      return true;
+    },
+  );
+  assert.equal(fetchCall.mock.callCount(), 1);
 });
 
 await test("releaseFetch HEAD retries 408 and 504, but 4xx and 500 are returned immediately", async (t) => {
