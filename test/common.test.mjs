@@ -716,6 +716,90 @@ await test("stageSource overlays modes, symlinks, kind transitions, and only Git
   }
 });
 
+/** @param {import("node:test").TestContext} t @param {readonly (readonly [string, string])[]} links */
+function checkoutWithSymlinks(t, links) {
+  const root = temporaryDirectory(t, "pi-stage-links-");
+  const source = join(root, "source");
+  const target = join(root, "target");
+  mkdirSync(join(source, "sub"), { recursive: true });
+  writeFileSync(join(source, "sub/known.txt"), "internal");
+  git(source, ["init", "--quiet"]);
+  for (const [path, destination] of links) {
+    const link = join(source, path);
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(destination, link);
+  }
+  git(source, ["add", "."]);
+  git(source, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "--quiet",
+    "-m",
+    "Symlink fixture",
+  ]);
+  return { source, target };
+}
+
+await test("stageSource rejects symlinks that escape the checkout or form a resolution cycle", async (t) => {
+  for (const [label, links, error] of /** @type {const} */ ([
+    ["escaping relative leaf", [["package.json", "../outside"]], /escapes the staged checkout/],
+    ["absolute link", [["link", "/outside-checkout"]], /absolute target/],
+    [
+      "escaping chain",
+      [
+        ["a", "sub"],
+        ["sub/b", "../../outside"],
+      ],
+      /escapes the staged checkout/,
+    ],
+    [
+      "escaping after expansion",
+      [
+        ["a/alias", "../sub"],
+        ["a/link", "alias/../../outside"],
+      ],
+      /escapes the staged checkout/,
+    ],
+    ["leaves then reenters", [["link", "../target/sub/known.txt"]], /escapes the staged checkout/],
+    [
+      "symlink cycle",
+      [
+        ["first", "second"],
+        ["second", "first"],
+      ],
+      /symlink cycle/,
+    ],
+    ["points to checkout root", [["root", "."]], /resolves to the checkout root/],
+  ])) {
+    await t.test(label, (subtest) => {
+      const { source, target } = checkoutWithSymlinks(subtest, links);
+      assert.throws(() => stageSource(source, target), error);
+    });
+  }
+});
+
+await test("stageSource preserves valid internal symlinks and dangling links after validating chains", (t) => {
+  const links = /** @type {const} */ ([
+    ["docs/link", "missing.md"],
+    ["a/b", "../c/missing.md"],
+    ["a/alias", "../sub"],
+    ["a/revisited", "alias/../a/alias/known.txt"],
+    ["a/non-directory", "../sub/known.txt/missing.md"],
+  ]);
+  const { source, target } = checkoutWithSymlinks(t, links);
+  stageSource(source, target);
+  for (const [path, destination] of links) {
+    assert.equal(readlinkSync(join(target, path)), destination);
+  }
+  assert.equal(readFileSync(join(target, "a/revisited"), "utf8"), "internal");
+  assert.equal(existsSync(join(target, "docs/link")), false);
+  assert.equal(existsSync(join(target, "a/b")), false);
+  assert.equal(existsSync(join(target, "a/non-directory")), false);
+});
+
 await test("worktreePaths deduplicates unmerged entries and stageSource refuses to clone them", (t) => {
   const root = temporaryDirectory(t, "pi-stage-conflict-");
   const source = join(root, "source");

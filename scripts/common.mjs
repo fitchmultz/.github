@@ -11,13 +11,15 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** @import { SpawnSyncOptions } from "node:child_process" */
 
@@ -754,6 +756,94 @@ function stageEntry(source, target, file) {
   }
 }
 
+/** @param {string} root @param {string} link */
+function stagedLinkFrame(root, link) {
+  const destination = readlinkSync(link);
+  assert.ok(
+    !isAbsolute(destination),
+    `Staged symlink ${relative(root, link)} has an absolute target`,
+  );
+  const parts = destination.split(sep).filter((part) => part !== "" && part !== ".");
+  return { link, parts: parts.reverse() };
+}
+
+/** @param {string} path */
+function isStagedSymlink(path) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOTDIR") {
+      // An in-tree path through a regular file is dangling just like a missing path.
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** @param {string} root @param {string} link @param {Map<string, string>} resolved */
+function resolveStagedSymlink(root, link, resolved) {
+  const frames = [stagedLinkFrame(root, link)];
+  const active = new Set([link]);
+  let current = dirname(link);
+  while (frames.length > 0) {
+    const frame = frames.at(-1);
+    assert.ok(frame !== undefined);
+    const part = frame.parts.pop();
+    if (part === undefined) {
+      assert.ok(
+        current !== root,
+        `Staged symlink ${relative(root, frame.link)} resolves to the checkout root`,
+      );
+      resolved.set(frame.link, current);
+      active.delete(frame.link);
+      frames.pop();
+      continue;
+    }
+    if (part === "..") {
+      assert.ok(
+        current !== root,
+        `Staged symlink ${relative(root, frame.link)} escapes the staged checkout`,
+      );
+      current = dirname(current);
+      continue;
+    }
+    const candidate = join(current, part);
+    const cached = resolved.get(candidate);
+    if (cached !== undefined) {
+      current = cached;
+    } else if (isStagedSymlink(candidate)) {
+      assert.ok(!active.has(candidate), `Staged symlink cycle at ${relative(root, candidate)}`);
+      active.add(candidate);
+      // Resolve this link before applying the remaining components of its parent frame.
+      frames.push(stagedLinkFrame(root, candidate));
+    } else {
+      current = candidate;
+    }
+  }
+}
+
+/** @param {string} root */
+function validateStagedSymlinks(root) {
+  const directories = [root];
+  /** @type {Map<string, string>} */
+  const resolved = new Map();
+  while (directories.length > 0) {
+    const directory = directories.pop();
+    assert.ok(directory !== undefined);
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === ".git") {
+        continue;
+      }
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        directories.push(path);
+      } else if (entry.isSymbolicLink() && !resolved.has(path)) {
+        resolveStagedSymlink(root, path, resolved);
+      }
+    }
+  }
+}
+
 /**
  * @param {string} source
  * @param {string} target
@@ -771,4 +861,5 @@ export function stageSource(source, target) {
   for (const file of paths) {
     stageEntry(source, target, file);
   }
+  validateStagedSymlinks(realpathSync(target));
 }
