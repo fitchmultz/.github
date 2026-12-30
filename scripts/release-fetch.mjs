@@ -4,7 +4,7 @@ import { addAbortListener } from "node:events";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
-import { pipeline, Readable } from "node:stream";
+import { addAbortSignal, PassThrough, pipeline, Readable } from "node:stream";
 import timers from "node:timers/promises";
 import { callbackify } from "node:util";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
@@ -157,6 +157,35 @@ function deleteEncodingHeaders(headers) {
   headers.delete("content-length");
 }
 
+/** @param {AsyncIterable<Buffer>} source @param {string[]} codings @param {AbortSignal} signal */
+async function* decodeRedirect(source, codings, signal) {
+  const iterator = source[Symbol.asyncIterator]();
+  const chunks = { [Symbol.asyncIterator]: () => iterator };
+  for await (const first of chunks) {
+    if (first.length === 0) {
+      continue;
+    }
+    // Empty HTTP bodies never reach a decoder, regardless of response framing.
+    const decoders = codings.reverse().map((coding) => {
+      const decode = redirectDecoders.get(coding);
+      assert.ok(decode);
+      return decode();
+    });
+    const decoded = decoders.at(-1);
+    assert.ok(decoded);
+    const input = Readable.from(
+      (async function* () {
+        yield first;
+        yield* chunks;
+      })(),
+      { objectMode: false },
+    );
+    pipeline([input, ...decoders], () => undefined);
+    yield* addAbortSignal(signal, decoded);
+    return;
+  }
+}
+
 /** @param {import("node:http").IncomingMessage} incoming @param {Headers} headers */
 function redirectBody(incoming, headers) {
   const codings = headers
@@ -167,21 +196,20 @@ function redirectBody(incoming, headers) {
   if (!codings || !codings.every((coding) => redirectDecoders.has(coding))) {
     return Readable.toWeb(incoming, { type: "bytes" });
   }
-  const empty = headers.get("content-length") === "0";
   deleteEncodingHeaders(headers);
-  if (empty) {
-    return Readable.toWeb(incoming, { type: "bytes" });
-  }
-  const decoders = codings.reverse().map((coding) => {
-    const decode = redirectDecoders.get(coding);
-    assert.ok(decode);
-    return decode();
+  const body = new PassThrough();
+  const canceled = new AbortController();
+  // Cancel the socket even when the decoder is still waiting for its first chunk.
+  body.once("close", () => {
+    canceled.abort();
+    incoming.destroy();
   });
-  const body = decoders.at(-1);
-  assert.ok(body);
-  pipeline([incoming, ...decoders], () => {
-    // The output stream carries decompression and transport failures to the consumer.
-  });
+  pipeline(
+    incoming,
+    (source) => decodeRedirect(source, codings, canceled.signal),
+    body,
+    () => undefined, // The body stream carries decompression and transport errors.
+  );
   return Readable.toWeb(body, { type: "bytes" });
 }
 
