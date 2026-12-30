@@ -15,6 +15,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -591,6 +592,44 @@ await test("writeJson replaces a symlink without inheriting its permissions or m
   }
 });
 
+await test("readJson rejects a FIFO without waiting for a writer", (t) => {
+  const file = join(temporaryDirectory(t, "pi-json-fifo-"), "metadata.json");
+  run("mkfifo", [file], { quiet: true });
+  const common = new URL("../scripts/common.mjs", import.meta.url);
+  const result = childProcess.spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { readJson } from ${JSON.stringify(common.href)}; readJson(process.argv[1]);`,
+      file,
+    ],
+    { encoding: "utf8", timeout: 2_000 },
+  );
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /metadata\.json: Expected a regular file/);
+});
+
+await test("readJson enforces the byte limit before reading an oversized regular file", (t) => {
+  const file = join(temporaryDirectory(t, "pi-json-oversized-"), "metadata.json");
+  writeFileSync(file, "{}");
+  truncateSync(file, 32 * 1024 * 1024 + 1);
+  assert.throws(() => readJson(file), /metadata\.json: Text exceeds 33554432 bytes/);
+});
+
+await test("readJson rejects malformed UTF-8 instead of substituting a replacement character", (t) => {
+  const file = join(temporaryDirectory(t, "pi-json-encoding-"), "metadata.json");
+  const text = "👋";
+  writeFileSync(file, `${" ".repeat(64 * 1024 - 7)}{"a":"${text}"}`);
+  assert.deepEqual(readJson(file), { a: text });
+  writeFileSync(
+    file,
+    Buffer.concat([Buffer.from('{"a":"'), Buffer.from([0xff]), Buffer.from('"}')]),
+  );
+  assert.throws(() => readJson(file), /metadata\.json: Invalid UTF-8/);
+});
+
 await test("readMatch and digest helpers accept exact values and report mismatches", (t) => {
   assert.equal(readMatch("abc-12", /^[a-z]+-\d+$/), "abc-12");
   assert.throws(() => readMatch(12, /^\d+$/, "expected text"), { message: "expected text" });
@@ -677,9 +716,23 @@ await test("stageSource overlays modes, symlinks, kind transitions, and only Git
   }
 });
 
-await test("worktreePaths emits a conflicted index path only once", (t) => {
-  const source = temporaryDirectory(t, "pi-stage-conflict-");
+await test("worktreePaths deduplicates unmerged entries and stageSource refuses to clone them", (t) => {
+  const root = temporaryDirectory(t, "pi-stage-conflict-");
+  const source = join(root, "source");
+  const target = join(root, "target");
+  mkdirSync(source);
   git(source, ["init", "--quiet"]);
+  git(source, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "Initial",
+  ]);
   const blob = git(source, ["hash-object", "-w", "--stdin"], "conflict\n").trim();
   git(
     source,
@@ -689,4 +742,6 @@ await test("worktreePaths emits a conflicted index path only once", (t) => {
   writeFileSync(join(source, "untracked"), "");
   assert.deepEqual(worktreePaths(source, true), ["conflict"]);
   assert.deepEqual(worktreePaths(source).sort(), ["conflict", "untracked"]);
+  assert.throws(() => stageSource(source, target), /Git index has unmerged entries/);
+  assert.equal(existsSync(target), false);
 });

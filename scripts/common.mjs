@@ -4,12 +4,13 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  constants,
   cpSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -124,12 +125,55 @@ export const awaitsFirstPublication = (entry, name = entry?.npmPackage) =>
   name === entry.npmPackage &&
   name === `@fitchmultz/${entry.repo}` &&
   entry.npmRelease === "automatic";
+
+const MAX_TEXT_BYTES = 32 * 1024 * 1024;
+
+/** @param {string} file */
+function readBoundedText(file) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    assert.ok(stat.isFile(), `${file}: Expected a regular file`);
+    const sizeError = `${file}: Text exceeds ${String(MAX_TEXT_BYTES)} bytes`;
+    assert.ok(stat.size <= MAX_TEXT_BYTES, sizeError);
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const chunks = [];
+    let remaining = MAX_TEXT_BYTES;
+    while (remaining > 0) {
+      const bytes = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+      if (bytes === 0) {
+        break;
+      }
+      chunks.push(decoder.decode(buffer.subarray(0, bytes), { stream: true }));
+      remaining -= bytes;
+    }
+    if (remaining === 0) {
+      // The file can grow after the first fstat; never read past the bound to check for EOF.
+      assert.ok(fstatSync(fd).size <= MAX_TEXT_BYTES, sizeError);
+    }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  } catch (error) {
+    if (
+      error instanceof TypeError &&
+      "code" in error &&
+      error.code === "ERR_ENCODING_INVALID_ENCODED_DATA"
+    ) {
+      throw new TypeError(`${file}: Invalid UTF-8`, { cause: error });
+    }
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * @param {string} file
  * @returns {unknown}
  */
 export function readJson(file) {
-  const source = readFileSync(file, "utf8");
+  const source = readBoundedText(file);
   try {
     return JSON.parse(source);
   } catch (error) {
@@ -715,6 +759,8 @@ function stageEntry(source, target, file) {
  * @param {string} target
  */
 export function stageSource(source, target) {
+  const unmerged = run("git", ["ls-files", "--unmerged", "-z"], { cwd: source, quiet: true });
+  assert.ok(unmerged === "", `Cannot stage ${source}: Git index has unmerged entries`);
   run("git", ["clone", "--no-hardlinks", "--quiet", source, target]);
   const paths = new Set(worktreePaths(source));
   for (const file of worktreePaths(target, true)) {

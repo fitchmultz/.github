@@ -124,6 +124,17 @@ await test("package comparison uses fresh extraction directories and preserves r
   assert.equal(readFileSync(join(unrelated, "untouched"), "utf8"), "still here");
 });
 
+await test("package comparison rejects tar paths with escaped newline, tab, octal controls, and DEL", (t) => {
+  const root = workspace(t);
+  const { pack, diff } = archiveFixture(root);
+  const valid = pack((pkg) => writeJson(join(pkg, "package.json"), { name: "fixture" }));
+  for (const character of ["\n", "\t", "\u001b", "\u007f"]) {
+    const invalid = pack((pkg) => writeFileSync(join(pkg, `before${character}after`), "data"));
+    assert.throws(() => diff(invalid, valid), /Invalid tar entry path/, JSON.stringify(character));
+    assert.equal(existsSync(join(root, "extracted/candidate/package")), false);
+  }
+});
+
 await test("manifest comparison canonicalizes object keys without reordering export/import conditions or arrays", (t) => {
   const { pack, diff } = archiveFixture(workspace(t));
   const exports = { ".": { node: "./node.js", default: "./main.js" } };

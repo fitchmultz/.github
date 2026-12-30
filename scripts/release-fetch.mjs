@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { addAbortListener } from "node:events";
+import { BlockList, isIP } from "node:net";
 import timers from "node:timers/promises";
 
 const TRANSIENT_STATUSES = new Set([408, 429, 502, 503, 504]);
@@ -20,9 +23,19 @@ const LONG_WEEKDAYS = [
   "Saturday",
 ];
 
+const nativeFetch = globalThis.fetch;
+const localAddresses = new BlockList();
+localAddresses.addSubnet("0.0.0.0", 8, "ipv4");
+localAddresses.addSubnet("127.0.0.0", 8, "ipv4");
+localAddresses.addSubnet("169.254.0.0", 16, "ipv4");
+localAddresses.addAddress("::", "ipv6");
+localAddresses.addAddress("::1", "ipv6");
+localAddresses.addSubnet("fe80::", 10, "ipv6");
+
 /** @typedef {NonNullable<Parameters<typeof fetch>[1]>} FetchOptions */
-/** @typedef {FetchOptions & { attemptTimeoutMs?: number | undefined, preserveErrorBody?: boolean }} ReleaseFetchOptions */
-/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number }} ReleaseRequest */
+/** @typedef {(hostname: string) => Promise<readonly {address: string}[]>} RedirectLookup */
+/** @typedef {FetchOptions & { attemptTimeoutMs?: number | undefined, preserveErrorBody?: boolean, lookup?: RedirectLookup }} ReleaseFetchOptions */
+/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number, fetchImpl: typeof fetch, lookup: RedirectLookup|undefined }} ReleaseRequest */
 
 class InvalidReleaseRequest extends Error {}
 
@@ -43,6 +56,64 @@ function requestUrl(service, input, base) {
     throw new InvalidReleaseRequest(`${service} redirect would downgrade HTTPS to HTTP`);
   }
   return url;
+}
+
+/** @param {URL} url */
+const addressHostname = (url) => url.hostname.replace(/^\[|\]$/g, "");
+
+/** @param {string} hostname */
+function isLocalAddress(hostname) {
+  const family = isIP(hostname);
+  if (family !== 0) {
+    // BlockList also matches IPv4 rules against IPv4-mapped IPv6 addresses.
+    return localAddresses.check(hostname, family === 4 ? "ipv4" : "ipv6");
+  }
+  const name = hostname.replace(/\.$/, "");
+  return name === "localhost" || name.endsWith(".localhost");
+}
+
+/** @param {string} hostname */
+const lookupRedirectHost = (hostname) => dnsLookup(hostname, { all: true });
+
+/** @param {RedirectLookup} lookup @param {string} hostname @param {AbortSignal|null|undefined} signal */
+async function resolveRedirectHost(lookup, hostname, signal) {
+  if (!signal) {
+    return await lookup(hostname);
+  }
+  signal.throwIfAborted();
+  /** @type {PromiseWithResolvers<undefined>} */
+  const aborted = Promise.withResolvers();
+  const subscription = addAbortListener(signal, () => aborted.resolve(undefined));
+  try {
+    const addresses = await Promise.race([lookup(hostname), aborted.promise]);
+    signal.throwIfAborted();
+    return addresses ?? [];
+  } finally {
+    subscription[Symbol.dispose]();
+  }
+}
+
+/** @param {ReleaseRequest} request @param {URL} target @param {AbortSignal|null|undefined} signal */
+async function validateRedirectTarget(request, target, signal) {
+  if (isLocalAddress(addressHostname(request.url))) {
+    return;
+  }
+  const hostname = addressHostname(target);
+  const message = `${request.service} redirect target is a local address`;
+  if (isLocalAddress(hostname)) {
+    throw new InvalidReleaseRequest(message);
+  }
+  if (request.lookup !== undefined && isIP(hostname) === 0) {
+    const addresses = await resolveRedirectHost(request.lookup, hostname, signal);
+    if (addresses.some(({ address }) => isLocalAddress(address))) {
+      throw new InvalidReleaseRequest(message);
+    }
+    if (addresses.length === 0) {
+      throw new InvalidReleaseRequest(
+        `${request.service} redirect target did not resolve to an address`,
+      );
+    }
+  }
 }
 
 /** @param {string} value @returns {number|undefined} */
@@ -234,12 +305,13 @@ function redirectOptions(options, status, crossOrigin) {
 /** @param {ReleaseRequest} request @param {FetchOptions} options */
 async function fetchRedirects(request, options) {
   let url = request.url;
+  const { fetchImpl } = request;
   if (options.redirect !== undefined && options.redirect !== "follow") {
-    return await fetch(url.href, options);
+    return await fetchImpl(url.href, options);
   }
   let init = { ...options, redirect: /** @type {const} */ ("manual") };
   for (let hops = 0; ; hops++) {
-    const response = await fetch(url.href, init);
+    const response = await fetchImpl(url.href, init);
     if (!REDIRECT_STATUSES.has(response.status)) {
       return response;
     }
@@ -252,6 +324,7 @@ async function fetchRedirects(request, options) {
       throw new InvalidReleaseRequest(`${request.service} exceeded the HTTP redirect limit`);
     }
     const target = requestUrl(request.service, location, url);
+    await validateRedirectTarget(request, target, init.signal);
     init = {
       ...redirectOptions(init, response.status, target.origin !== url.origin),
       redirect: "manual",
@@ -355,8 +428,8 @@ async function preserveErrorResponse(response) {
   });
 }
 
-/** @param {string} service @param {string | URL} input @param {FetchOptions} fetchOptions @param {number | undefined} attemptTimeoutMs @returns {ReleaseRequest} */
-function createRequest(service, input, fetchOptions, attemptTimeoutMs) {
+/** @param {string} service @param {string | URL} input @param {FetchOptions} fetchOptions @param {number | undefined} attemptTimeoutMs @param {RedirectLookup | undefined} lookup @returns {ReleaseRequest} */
+function createRequest(service, input, fetchOptions, attemptTimeoutMs, lookup) {
   assert.ok(
     attemptTimeoutMs === undefined ||
       (Number.isSafeInteger(attemptTimeoutMs) &&
@@ -365,6 +438,7 @@ function createRequest(service, input, fetchOptions, attemptTimeoutMs) {
     `${service} attemptTimeoutMs must be a positive integer no greater than 2147483647`,
   );
   const method = fetchOptions.method ?? "GET";
+  const fetchImpl = globalThis.fetch;
   return {
     service,
     method,
@@ -373,13 +447,16 @@ function createRequest(service, input, fetchOptions, attemptTimeoutMs) {
     signal: fetchOptions.signal,
     attemptTimeoutMs,
     remainingBudgetMs: RETRY_BUDGET_MS,
+    fetchImpl,
+    // Fetch stubs can opt into DNS validation with a deterministic resolver.
+    lookup: lookup ?? (fetchImpl === nativeFetch ? lookupRedirectHost : undefined),
   };
 }
 
 /** @param {string} service @param {string | URL} input @param {ReleaseFetchOptions} [options] */
 export async function releaseFetch(service, input, options = {}) {
-  const { attemptTimeoutMs, preserveErrorBody = false, ...fetchOptions } = options;
-  const request = createRequest(service, input, fetchOptions, attemptTimeoutMs);
+  const { attemptTimeoutMs, lookup, preserveErrorBody = false, ...fetchOptions } = options;
+  const request = createRequest(service, input, fetchOptions, attemptTimeoutMs, lookup);
   for (let attempt = 0; ; attempt++) {
     const response = await fetchAttempt(request, fetchOptions, attempt);
     if (response === undefined) {

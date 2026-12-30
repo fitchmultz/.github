@@ -736,6 +736,106 @@ await test("releaseFetch stops redirect loops and rejects invalid targets withou
   assert.equal(wait.mock.callCount(), 0);
 });
 
+await test("releaseFetch blocks public redirects to local hostnames and normalized IPv4 and IPv6 addresses", async (t) => {
+  const start = "https://public.example.invalid/start";
+  let location = "";
+  const fetchCall = t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) =>
+    url === start
+      ? new Response(null, { status: 302, headers: { Location: location } })
+      : new Response("target was fetched"),
+  );
+  for (const host of [
+    "localhost",
+    "demo.LOCALHOST.",
+    "127.0.0.1",
+    "127.4.5.6",
+    "0x7f000001",
+    "169.254.169.254",
+    "0.0.0.0",
+    "0.5.6.7",
+    "[::1]",
+    "[::]",
+    "[fe80::1]",
+    "[febf::1]",
+    "[::ffff:127.0.0.1]",
+    "[0:0:0:0:0:ffff:7f01:0203]",
+    "[::ffff:a9fe:a9fe]",
+    "[::ffff:0.5.6.7]",
+  ]) {
+    location = `https://${host}/target`;
+    const before = fetchCall.mock.callCount();
+    await assert.rejects(releaseFetch("npm", start), /redirect target.*local address/, host);
+    assert.equal(fetchCall.mock.callCount(), before + 1, host);
+  }
+});
+
+await test("releaseFetch rejects a public redirect if any resolved address is local, before fetching it", async (t) => {
+  const start = "https://public.example.invalid/start";
+  const target = "https://cdn.example.invalid/archive";
+  const fetchCall = t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) =>
+    url === start ? Response.redirect(target) : new Response("downloaded"),
+  );
+  let addresses = [{ address: "8.8.8.8" }];
+  const lookup = t.mock.fn(async (/** @type {string} */ hostname) => {
+    assert.equal(hostname, "cdn.example.invalid");
+    return addresses;
+  });
+  assert.equal(await (await releaseFetch("npm", start, { lookup })).text(), "downloaded");
+  for (const address of [
+    "127.0.0.1",
+    "169.254.169.254",
+    "0.0.0.0",
+    "::1",
+    "fe80::1",
+    "::",
+    "::ffff:a9fe:a9fe",
+  ]) {
+    addresses = [{ address: "8.8.8.8" }, { address }];
+    const before = fetchCall.mock.callCount();
+    await assert.rejects(
+      releaseFetch("npm", start, { lookup }),
+      /redirect target.*local address/,
+      address,
+    );
+    assert.equal(fetchCall.mock.callCount(), before + 1, address);
+  }
+  addresses = [];
+  const beforeEmpty = fetchCall.mock.callCount();
+  await assert.rejects(releaseFetch("npm", start, { lookup }), /did not resolve to an address/);
+  assert.equal(fetchCall.mock.callCount(), beforeEmpty + 1);
+  assert.equal(lookup.mock.callCount(), 9);
+});
+
+await test("releaseFetch can abort while checking a public redirect's DNS records", async (t) => {
+  const fetchCall = t.mock.method(globalThis, "fetch", async () =>
+    Response.redirect("https://cdn.example.invalid/archive"),
+  );
+  const controller = new AbortController();
+  const reason = new Error("canceled during redirect lookup");
+  /** @type {PromiseWithResolvers<{address: string}[]>} */
+  const resolution = Promise.withResolvers();
+  const response = releaseFetch("npm", "https://public.example.invalid/start", {
+    signal: controller.signal,
+    lookup: () => {
+      controller.abort(reason);
+      return resolution.promise;
+    },
+  });
+  let observedRejection = false;
+  const rejection = assert.rejects(response, (error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.cause, reason);
+    observedRejection = true;
+    return true;
+  });
+  await timers.setImmediate();
+  const rejectedBeforeResolution = observedRejection;
+  resolution.resolve([{ address: "8.8.8.8" }]);
+  await rejection;
+  assert.equal(rejectedBeforeResolution, true);
+  assert.equal(fetchCall.mock.callCount(), 1);
+});
+
 await test("releaseFetch preserves short error text only on request and cancels after at most 4 KiB", async (t) => {
   const base = await localServer(t, (_incoming, outgoing) => {
     outgoing

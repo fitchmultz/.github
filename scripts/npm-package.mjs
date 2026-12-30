@@ -246,10 +246,10 @@ function validateTarInventory(inventory) {
       );
     const path = entry?.[2];
     assert.ok(path !== undefined, "Unexpected or unsupported tar entry");
-    // In the C locale both tar implementations escape literal backslashes as `\\`.
+    // Keep escaped UTF-8 bytes, but reject literal backslashes and escaped ASCII controls.
     assert.ok(
       (path === "package" || path.startsWith("package/")) &&
-        !path.includes("\\\\") &&
+        !/\\(?:[abfnrtv\\]|0[0-3][0-7]|177)/.test(path) &&
         !path.split("/").includes(".."),
       `Invalid tar entry path: ${path}`,
     );
