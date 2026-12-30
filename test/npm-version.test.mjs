@@ -901,8 +901,16 @@ await test("release notes keep fenced code intact inside Markdown lists and quot
     `1. first\n2. ${orderedFence}`,
     `Steps:\n1. ${orderedFence}`,
     `Steps:\n===\n2. ${orderedFence}`,
+    `Steps:\n---\n2. ${orderedFence}`,
+    `Steps:\n\n---\n2. ${orderedFence}`,
+    `Steps:\n* * *\n2. ${orderedFence}`,
     `Steps:\n___\n2. ${orderedFence}`,
+    `### Heading\n2. ${orderedFence}`,
+    `    Indented code\n2. ${orderedFence}`,
     `<!-- comment -->\n2. ${orderedFence}`,
+    `<!--\ncomment\n-->\n2. ${orderedFence}`,
+    `<!--\n## Commented heading\n\`\`\`md\n-->\n2. ${orderedFence}`,
+    "> <!--\n> ## Quoted comment\n> ~~~\n> -->\n> 2. ~~~js\n>    example()\n>    ~~~",
     "> Steps:\n> 2. ~~~js\n>    example()",
   ];
   mkdirSync(dir);
@@ -910,7 +918,7 @@ await test("release notes keep fenced code intact inside Markdown lists and quot
   for (const [index, example] of examples.entries()) {
     writeFileSync(join(dir, `container-${index}.md`), `${example}\n`);
   }
-  const preamble = "# Changes\n\n> > ```md\n> > ## 4.0.1";
+  const preamble = "# Changes\n\n<!--\n## 4.0.1\n~~~\n-->\n\n> > ```md\n> > ## 4.0.1";
   writeFileSync(
     join(f.writer, "CHANGELOG.md"),
     `${preamble}\n\n## Unreleased\n\n## 4.0.0\n\nPrevious release.\n`,

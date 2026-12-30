@@ -43,7 +43,8 @@ const rawDiffHeader = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADM])$/;
 const quotePrefix = /^ {0,3}> ?/;
 const listMarker = /^ {0,3}(?:[-*+]|(\d{1,9})[.)])(?= |$)/;
 const thematicBreak = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$/;
-const headingOrComment = /^ {0,3}(?:#{1,6}(?: |$)|<!--.*-->)/;
+const atxHeading = /^ {0,3}#{1,6}(?: |$)/;
+const htmlCommentStart = /^ {0,3}<!--/;
 const setextUnderline = /^ {0,3}(?:=+|-+) *$/;
 /** @typedef {"quote" | number} Container */
 
@@ -116,10 +117,20 @@ function lineFence(line) {
 
 /** @param {string} line @param {boolean} continuing */
 function isParagraphLine(line, continuing) {
-  if (line.trim() === "" || headingOrComment.test(line) || thematicBreak.test(line)) {
+  if (
+    line.trim() === "" ||
+    atxHeading.test(line) ||
+    htmlCommentStart.test(line) ||
+    thematicBreak.test(line)
+  ) {
     return false;
   }
   return continuing ? !setextUnderline.test(line) : !line.startsWith("    ");
+}
+
+/** @param {string} line @param {number} depth */
+function remainingCommentDepth(line, depth) {
+  return line.includes("-->") ? -1 : depth;
 }
 
 /** @param {string} text */
@@ -128,11 +139,17 @@ function* outsideFences(text) {
   const containers = [];
   /** @type {{marker:string, depth:number} | null} */
   let fence = null;
+  let commentDepth = -1;
   let paragraphDepth = -1;
   for (const { 0: line, index } of text.matchAll(/^[^\n]*/gm)) {
     // Expand tabs only for matching block prefixes. Keep the original line for the changelog.
     const { content, depth } = continueContainers(tabColumns(line), containers);
     containers.length = depth;
+    if (commentDepth === depth) {
+      commentDepth = remainingCommentDepth(content, depth);
+      continue;
+    }
+    commentDepth = -1;
     // Only a paragraph in the same container can block a list marker. A dedent can start a sibling.
     const paragraph = paragraphDepth === depth ? depth : -1;
     if (fence !== null && depth < fence.depth) {
@@ -152,6 +169,9 @@ function* outsideFences(text) {
       fence = { marker, depth: containers.length };
       paragraphDepth = -1;
     } else {
+      commentDepth = htmlCommentStart.test(block)
+        ? remainingCommentDepth(block, containers.length)
+        : -1;
       paragraphDepth = isParagraphLine(block, paragraph === containers.length)
         ? containers.length
         : -1;
