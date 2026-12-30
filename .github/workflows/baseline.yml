@@ -8,7 +8,10 @@ on:
         type: string
         default: ''
       node-version:
-        description: Node.js version or semver range; empty reads source/.nvmrc, source/.node-version or source/package.json, then defaults to 26
+        description: >-
+          Node.js version or semver range; empty reads source/.nvmrc, source/.node-version,
+          or source/package.json (volta.node -> devEngines.runtime node -> engines.node),
+          then defaults to 26
         type: string
         default: ''
 
@@ -51,6 +54,7 @@ jobs:
       ${{ toJSON(github.event.repository.private) == 'false' && (
         startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on || 'ubuntu-latest'
       ) || fromJSON('["self-hosted","Linux","home-linux-isolated"]') }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,11 +94,15 @@ jobs:
             value="${value#"${value%%[![:space:]]*}"}"
             printf '%s' "${value%"${value##*[![:space:]]}"}"
           }
+          if [[ "$REQUESTED_NODE_VERSION" == *$'\n'* || "$REQUESTED_NODE_VERSION" == *$'\r'* ]]; then
+            printf 'Invalid multiline Node.js version from caller configuration\n' >&2
+            exit 1
+          fi
           version="$(trim "$REQUESTED_NODE_VERSION")"
           if [[ -z "$version" ]]; then
             for file in .nvmrc .node-version; do
               if [[ -f "$file" ]]; then
-                version="$(awk '{ sub(/\r$/, ""); sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if (length($0) > 0) { print; exit } }' "$file")"
+                version="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/\r$/, ""); sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if (length($0) > 0) { print; exit } }' "$file")"
                 if [[ -n "$version" ]]; then
                   break
                 fi
@@ -114,8 +122,17 @@ jobs:
           }
           const object = (value) =>
             value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-          const trimmed = (value) =>
-            typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+          const trimmed = (value) => {
+            if (typeof value !== "string") {
+              return undefined;
+            }
+            if (/[\r\n]/.test(value)) {
+              console.error("Invalid multiline Node.js version from caller configuration");
+              process.exit(1);
+            }
+            const clean = value.trim();
+            return clean !== "" ? clean : undefined;
+          };
           const root = object(manifest);
           const runtime = object(root.devEngines).runtime;
           const entries = Array.isArray(runtime) ? runtime : [runtime];
@@ -139,12 +156,11 @@ jobs:
               exit 1
             fi
           fi
-          version="${version//$'\r'/}"
-          version="$(trim "$version")"
-          if [[ "$version" == *$'\n'* ]]; then
+          if [[ "$version" == *$'\n'* || "$version" == *$'\r'* ]]; then
             printf 'Invalid multiline Node.js version from caller configuration\n' >&2
             exit 1
           fi
+          version="$(trim "$version")"
           if [[ -z "$version" ]]; then
             version=26
           fi
@@ -173,7 +189,7 @@ jobs:
               esac </dev/null
             done
       - name: Add Rust checks to the selected toolchain
-        if: hashFiles('source/**/Cargo.toml') != ''
+        if: hashFiles('source/**/Cargo.toml', '!source/**/node_modules/**') != ''
         working-directory: source
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -181,4 +197,6 @@ jobs:
           rustup component add rustfmt clippy
       - name: Check tracked sources
         working-directory: source
-        run: '"${{ steps.automation_node.outputs.node }}" ../automation/scripts/check-baseline.mjs'
+        env:
+          AUTOMATION_NODE: ${{ steps.automation_node.outputs.node }}
+        run: '"$AUTOMATION_NODE" ../automation/scripts/check-baseline.mjs'

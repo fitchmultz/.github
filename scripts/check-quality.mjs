@@ -2,29 +2,33 @@ import {
   constants,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempDisposableSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSync } from "oxc-parser";
 import {
   concurrently,
   consoleReporter,
+  isRecord,
   readArray,
   readRecord,
   spawnCapture,
   string,
   worktreePaths,
 } from "./common.mjs";
-import { tsCommentViolation } from "./oxlint-ts-comments.mjs";
+import { tsCommentViolations } from "./oxlint-ts-comments.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
 
@@ -32,14 +36,20 @@ import { tsCommentViolation } from "./oxlint-ts-comments.mjs";
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
 const automation = realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 const root = realpathSync.native(process.cwd());
+const defaultCheckTimeoutMs = 600_000;
+const usage =
+  "Usage: node scripts/check-quality.mjs [all|check|lint|format:check]\n\n" +
+  "Options:\n  -h, --help  Show this help message\n";
 
 /** @param {boolean} trackedOnly */
 export function inventory(trackedOnly) {
-  const files = worktreePaths(root, trackedOnly).filter(
-    (path) =>
-      (root !== automation || !path.startsWith("test/fixtures/fork-pack/scripts/")) &&
-      (trackedOnly || existsSync(join(root, path))),
-  );
+  const files = worktreePaths(root, trackedOnly).filter((path) => {
+    if (root === automation && path.startsWith("test/fixtures/fork-pack/scripts/")) {
+      return false;
+    }
+    const entry = lstatSync(join(root, path), { throwIfNoEntry: false });
+    return entry !== undefined && (entry.isFile() || entry.isSymbolicLink());
+  });
   const sources = files.filter((path) => /\.[cm]?[jt]sx?$/.test(path));
   const configs = files.filter((file) => /(?:^|\/)tsconfig(?:\.[^/]+)?\.json$/.test(file));
   const records =
@@ -94,12 +104,19 @@ const oxlint = tool("oxlint");
  * @param {string} label
  * @param {string} script
  * @param {readonly string[]} args
- * @param {{ quiet?: boolean, cwd?: string }} [options]
+ * @param {{ quiet?: boolean, cwd?: string, timeout?: number }} [options]
  * @returns {Promise<{ passed: boolean, stdout: string }>}
  */
-async function check(output, label, script, args, { quiet = false, cwd = root } = {}) {
+async function check(
+  output,
+  label,
+  script,
+  args,
+  { quiet = false, cwd = root, timeout = defaultCheckTimeoutMs } = {},
+) {
   const result = await spawnCapture(process.execPath, [script, ...args], {
     cwd,
+    timeout,
     // The type-aware Oxlint subprocess needs the pinned tsrs even in a separate checkout.
     env: {
       ...process.env,
@@ -139,6 +156,25 @@ async function directivesAbsent(files, output) {
   ).passed;
 }
 
+/** @param {string} file @param {string} source */
+function parseForPolicy(file, source) {
+  if (!file.endsWith("js")) {
+    return parseSync(file, source);
+  }
+  // Oxlint accepts JSX in JavaScript files, including CommonJS.
+  const initial = parseSync(file, source, {
+    lang: "jsx",
+    sourceType: file.endsWith(".cjs") ? "commonjs" : "unambiguous",
+  });
+  if (file.endsWith(".js") && initial.errors.length > 0) {
+    const commonjs = parseSync(file, source, { lang: "jsx", sourceType: "commonjs" });
+    if (commonjs.errors.length === 0) {
+      return commonjs;
+    }
+  }
+  return initial;
+}
+
 /**
  * Check parsed comments directly: Oxlint's native directives can suppress even a
  * rule run with a separate configuration and ESLint directives disabled.
@@ -148,27 +184,26 @@ async function directivesAbsent(files, output) {
 function baselinePolicy(files, output) {
   let passed = true;
   for (const file of files) {
-    const source = readFileSync(join(root, file), "utf8");
+    const fullPath = join(root, file);
+    if (!existsSync(fullPath)) {
+      output.errorLine(`${file}: missing symlink target`);
+      passed = false;
+      continue;
+    }
+    const source = readFileSync(fullPath, "utf8");
     if (!/@ts-/i.test(source)) {
       continue;
     }
-    // Oxlint accepts JSX in JavaScript files, including CommonJS.
-    const { comments, errors } = parseSync(
-      file,
-      source,
-      file.endsWith("js")
-        ? { lang: "jsx", sourceType: file.endsWith(".cjs") ? "commonjs" : "unambiguous" }
-        : undefined,
-    );
+    const { comments, errors } = parseForPolicy(file, source);
     for (const error of errors) {
       output.errorLine(error.codeframe ?? `${file}: ${error.message}`);
       passed = false;
     }
     for (const comment of comments) {
-      const message = tsCommentViolation(file, comment.value);
-      if (message !== undefined) {
-        const line = source.slice(0, comment.start).split(/\r\n|[\r\n\u2028\u2029]/).length;
-        output.errorLine(`${file}:${line}: repo-policy/ban-ts-comment: ${message}`);
+      const baseLine = source.slice(0, comment.start).split(/\r\n|[\r\n\u2028\u2029]/).length;
+      for (const violation of tsCommentViolations(file, comment.value)) {
+        const line = baseLine + violation.lineOffset;
+        output.errorLine(`${file}:${line}: repo-policy/ban-ts-comment: ${violation.message}`);
         passed = false;
       }
     }
@@ -176,29 +211,93 @@ function baselinePolicy(files, output) {
   return passed;
 }
 
+/** @param {string} project */
+const projectArg = (project) => (project.startsWith("-") ? `./${project}` : project);
+
+/** @param {string} base @param {string} projectDir @param {string} configuredPath */
+function escapesDirectory(base, projectDir, configuredPath) {
+  if (isAbsolute(configuredPath)) {
+    return true;
+  }
+  const rel = relative(base, resolve(projectDir, configuredPath));
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+/**
+ * Overrides `tsBuildInfoFile` into `sandboxDir` and confines escaping output directories.
+ * @param {string} base
+ * @param {string} projectDir
+ * @param {Record<string, unknown>} options
+ * @param {string} sandboxDir
+ * @param {string} key
+ */
+function sandboxCompilerOverrides(base, projectDir, options, sandboxDir, key) {
+  /** @type {Record<string, string>} */
+  const overrides = {
+    tsBuildInfoFile: join(sandboxDir, `${key}.tsbuildinfo`),
+  };
+  if (typeof options.outDir === "string" && escapesDirectory(base, projectDir, options.outDir)) {
+    overrides.outDir = join(sandboxDir, `${key}-out`);
+  }
+  if (
+    typeof options.declarationDir === "string" &&
+    escapesDirectory(base, projectDir, options.declarationDir)
+  ) {
+    overrides.declarationDir = join(sandboxDir, `${key}-decl`);
+  }
+  if (typeof options.outFile === "string" && escapesDirectory(base, projectDir, options.outFile)) {
+    overrides.outFile = join(sandboxDir, `${key}-out.js`);
+  }
+  return overrides;
+}
+
 /**
  * TypeScript's include globs don't read Git ignores. Select roots from Git while still
  * following imports. Keep the temporary project local so TypeScript can resolve @types/node.
  * @param {string} project
+ * @param {Record<string, unknown>} options
  * @param {readonly string[]} files
  * @param {Reporter} output
  */
-async function checkProgram(project, files, output) {
+async function checkProgram(project, options, files, output) {
   using directory = mkdtempDisposableSync(join(dirname(join(root, project)), ".quality-"));
+  const compilerInfo = join(directory.path, "compiler.tsbuildinfo");
+  const membershipInfo = join(directory.path, "membership.tsbuildinfo");
+  const projectDir = dirname(join(root, project));
+  const overrides = sandboxCompilerOverrides(root, projectDir, options, directory.path, "compiler");
+  if (overrides.outDir !== undefined || overrides.declarationDir !== undefined) {
+    overrides.rootDir =
+      typeof options.rootDir === "string" ? resolve(projectDir, options.rootDir) : projectDir;
+  }
   writeFileSync(
     join(directory.path, "tsconfig.json"),
     JSON.stringify({
       extends: join(root, project),
+      compilerOptions: overrides,
       include: [],
       files: files.map((file) => join(root, file)),
     }),
   );
-  const compiler = await check(output, "compiler", tsc, ["-p", directory.path, "--noEmit"]);
+  const compiler = await check(output, "compiler", tsc, [
+    "-p",
+    directory.path,
+    "--noEmit",
+    "--tsBuildInfoFile",
+    compilerInfo,
+  ]);
   const membership = await check(
     output,
     "compiler membership",
     tsc,
-    ["-p", directory.path, "--listFilesOnly", "--noEmit", ...listingOptions],
+    [
+      "-p",
+      directory.path,
+      "--listFilesOnly",
+      "--noEmit",
+      "--tsBuildInfoFile",
+      membershipInfo,
+      ...listingOptions,
+    ],
     { quiet: true },
   );
   return {
@@ -227,7 +326,28 @@ function stagedLink(directory, source) {
   }
   const workspace = relative(root, realpathSync.native(source));
   const parts = workspace.split(sep);
-  return parts[0] === ".." || parts.includes("node_modules") ? source : join(directory, workspace);
+  if (parts[0] === ".." || parts.includes("node_modules")) {
+    return source;
+  }
+  const staged = join(directory, workspace);
+  return existsSync(staged) ? staged : source;
+}
+
+/** @param {string} staged @param {string} source */
+function needsDirectSymlink(staged, source) {
+  if (lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
+    return false;
+  }
+  const raw = readlinkSync(source);
+  if (isAbsolute(raw)) {
+    return false;
+  }
+  const resolved = existsSync(source) ? realpathSync.native(source) : resolve(dirname(source), raw);
+  const rel = relative(root, resolved);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return true;
+  }
+  return !rel.split(sep).includes("node_modules") && !existsSync(join(staged, rel));
 }
 
 /**
@@ -260,6 +380,44 @@ function dependencyEntries(directory, modules, outputs) {
 }
 
 /**
+ * Wraps each staged tsconfig in `projects` to keep build info and escaping outputs inside `sandbox`.
+ * @param {string} staged
+ * @param {string} sandbox
+ * @param {readonly Awaited<ReturnType<typeof effectiveProject>>[]} projects
+ */
+function sandboxStagedProjects(staged, sandbox, projects) {
+  for (const [index, { project, options, references }] of projects.entries()) {
+    const stagedConfig = join(staged, project);
+    if (!existsSync(stagedConfig)) {
+      continue;
+    }
+    const stagedDir = dirname(stagedConfig);
+    const original = `.quality-orig-${index}.json`;
+    renameSync(stagedConfig, join(stagedDir, original));
+    const overrides = sandboxCompilerOverrides(
+      staged,
+      stagedDir,
+      options,
+      sandbox,
+      `project-${index}`,
+    );
+    const wrapper = {
+      extends: `./${original}`,
+      compilerOptions: overrides,
+      ...(references.length > 0
+        ? {
+            references: references.map((reference) => {
+              const rel = relative(stagedDir, join(staged, reference));
+              return { path: rel.startsWith(".") ? rel : `./${rel}` };
+            }),
+          }
+        : {}),
+    };
+    writeFileSync(stagedConfig, JSON.stringify(wrapper));
+  }
+}
+
+/**
  * References are not inherited through extends. Build the original configs together:
  * --noEmit breaks composite imports (TS6310) and still writes build info.
  * @param {readonly string[]} files
@@ -268,10 +426,15 @@ function dependencyEntries(directory, modules, outputs) {
  */
 async function buildGraph(files, projects, output) {
   using directory = mkdtempDisposableSync(join(tmpdir(), "quality-build-"));
+  const staged = join(directory.path, "work");
+  const sandbox = join(directory.path, "out");
+  mkdirSync(staged);
+  mkdirSync(sandbox);
   const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
   for (const file of files) {
-    cpSync(join(root, file), join(directory.path, file), copy);
+    cpSync(join(root, file), join(staged, file), copy);
   }
+  sandboxStagedProjects(staged, sandbox, projects);
   const outputs = projects.flatMap(({ project, options }) =>
     [options.tsBuildInfoFile, options.outDir, options.declarationDir, options.outFile]
       .filter((path) => typeof path === "string")
@@ -279,15 +442,17 @@ async function buildGraph(files, projects, output) {
   );
   const dependencies = [...new Set(files.map(dirname))].flatMap((parent) => {
     const modules = join(parent, "node_modules");
-    return existsSync(modules) ? dependencyEntries(directory.path, modules, outputs) : [];
+    return existsSync(modules) ? dependencyEntries(staged, modules, outputs) : [];
   });
   // TypeScript realpaths imported declarations. A linked dependency importing a workspace
   // peer would otherwise read stale declarations from the checkout instead of this build.
   const hasWorkspaces = dependencies.some(({ source, target }) => source !== target);
   for (const { path, source, target } of dependencies) {
-    const destination = join(directory.path, path);
-    if (hasWorkspaces && source === target) {
+    const destination = join(staged, path);
+    if (hasWorkspaces && source === target && !needsDirectSymlink(staged, source)) {
       cpSync(source, destination, copy);
+    } else if (hasWorkspaces && source === target) {
+      symlinkSync(source, destination);
     } else {
       symlinkSync(target, destination, "dir");
     }
@@ -301,24 +466,28 @@ async function buildGraph(files, projects, output) {
       "--force",
       "--listFiles",
       ...listingOptions,
-      ...projects.map(({ project }) => project),
+      ...projects.map(({ project }) => projectArg(project)),
     ],
-    { quiet: true, cwd: directory.path },
+    { quiet: true, cwd: staged },
   );
   if (!build.passed) {
     output.errorLine(build.stdout);
   }
   return {
     passed: build.passed,
-    program: programFiles(realpathSync.native(directory.path), build.passed ? build.stdout : ""),
+    program: programFiles(realpathSync.native(staged), build.passed ? build.stdout : ""),
   };
 }
 
 /** @param {string} project @param {Reporter} output */
 async function effectiveProject(project, output) {
-  const shown = await check(output, "compiler config", tsc, ["-p", project, "--showConfig"], {
-    quiet: true,
-  });
+  const shown = await check(
+    output,
+    "compiler config",
+    tsc,
+    ["-p", projectArg(project), "--showConfig"],
+    { quiet: true },
+  );
   if (!shown.passed) {
     output.errorLine(`${project} ${shown.stdout}`);
   }
@@ -339,6 +508,116 @@ async function effectiveProject(project, output) {
 }
 
 /**
+ * Strips JSONC comments and trailing commas so raw tsconfig files can be inspected.
+ * @param {string} file
+ * @returns {Record<string, unknown> | undefined}
+ */
+function readRawTsconfig(file) {
+  let raw;
+  try {
+    raw = readFileSync(join(root, file), "utf8").replace(/^\uFEFF/, "");
+  } catch {
+    return;
+  }
+  const uncommented = raw.replaceAll(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (token) =>
+    token.startsWith('"') ? token : "",
+  );
+  const cleaned = uncommented.replaceAll(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (token) =>
+    token.startsWith('"') ? token : "",
+  );
+  try {
+    /** @type {unknown} */
+    const parsed = JSON.parse(cleaned);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return;
+  }
+}
+
+/** @param {string} fromFile @param {string} specifier */
+function resolveLocalExtend(fromFile, specifier) {
+  if (!specifier.startsWith(".")) {
+    return;
+  }
+  const candidate = resolve(root, dirname(fromFile), specifier);
+  const stat = statSync(candidate, { throwIfNoEntry: false });
+  if (stat?.isFile() === true) {
+    return relative(root, candidate);
+  }
+  if (stat?.isDirectory() === true && existsSync(join(candidate, "tsconfig.json"))) {
+    return relative(root, join(candidate, "tsconfig.json"));
+  }
+  if (existsSync(`${candidate}.json`)) {
+    return relative(root, `${candidate}.json`);
+  }
+  return;
+}
+
+/** @param {Record<string, unknown>} raw */
+function rawExtendsSpecs(raw) {
+  if (typeof raw.extends === "string") {
+    return [raw.extends];
+  }
+  return Array.isArray(raw.extends) ? raw.extends.filter((spec) => typeof spec === "string") : [];
+}
+
+/** @param {string} file @param {Record<string, unknown>} raw */
+function rawReferencePaths(file, raw) {
+  if (!Array.isArray(raw.references)) {
+    return [];
+  }
+  /** @type {string[]} */
+  const targets = [];
+  for (const reference of raw.references) {
+    if (isRecord(reference) && typeof reference.path === "string") {
+      const target = resolve(root, dirname(file), reference.path);
+      const dir = statSync(target, { throwIfNoEntry: false })?.isDirectory() === true;
+      targets.push(relative(root, dir ? join(target, "tsconfig.json") : target));
+    }
+  }
+  return targets;
+}
+
+/** @param {readonly string[]} configs */
+function extendsOnlyBases(configs) {
+  /** @type {Map<string, Record<string, unknown> | undefined>} */
+  const rawByPath = new Map();
+  /** @type {Set<string>} */
+  const extended = new Set();
+  const pending = [...configs];
+  for (const file of pending) {
+    if (rawByPath.has(file)) {
+      continue;
+    }
+    const raw = readRawTsconfig(file);
+    rawByPath.set(file, raw);
+    if (raw === undefined) {
+      continue;
+    }
+    for (const spec of rawExtendsSpecs(raw)) {
+      const target = resolveLocalExtend(file, spec);
+      if (target !== undefined) {
+        extended.add(target);
+        pending.push(target);
+      }
+    }
+    pending.push(...rawReferencePaths(file, raw));
+  }
+  return new Set(
+    configs.filter((file) => {
+      const raw = rawByPath.get(file);
+      return (
+        extended.has(file) &&
+        raw !== undefined &&
+        raw.files === undefined &&
+        raw.include === undefined &&
+        raw.references === undefined
+      );
+    }),
+  );
+}
+
+/**
  * @param {Awaited<ReturnType<typeof effectiveProject>>} config
  * @param {readonly string[]} expected
  * @param {Reporter} output
@@ -348,7 +627,7 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
   if (!passed || expected.length === 0) {
     return passed;
   }
-  const compiler = graph ?? (await checkProgram(project, expected, output));
+  const compiler = graph ?? (await checkProgram(project, options, expected, output));
   output.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
   const missingEntrypoints = expected.filter((file) => !compiler.program.has(file));
   for (const file of missingEntrypoints) {
@@ -428,7 +707,8 @@ async function typecheckAutomation(sources, output) {
 async function typecheckSolution({ files, configs, sources }, output) {
   // A solution can have no roots and reference arbitrarily named project files.
   // Expand the graph once, without writing build outputs or .tsbuildinfo into the checkout.
-  const paths = new Set(configs);
+  const skippedBases = extendsOnlyBases(configs);
+  const paths = new Set(configs.filter((config) => !skippedBases.has(config)));
   /** @type {Awaited<ReturnType<typeof effectiveProject>>[]} */
   const projects = [];
   for (const path of paths) {
@@ -519,36 +799,53 @@ export async function checkQuality(scope, task = "all", reporter = consoleReport
   if (!skip("check")) {
     tasks.push((output) => typecheck(scope, output));
   }
-  if (sources.length > 0) {
-    if (!skip("lint")) {
-      tasks.push((output) => lintSources(sources, output));
-    }
-    if (!skip("format:check")) {
-      const config = root === automation ? ["-c", ".oxfmtrc.json"] : [];
-      tasks.push(
-        async (output) =>
-          (
-            await check(output, "format", tool("oxfmt"), [
-              "--check",
-              ...config,
-              ...selection,
-              "--",
-              ...sources,
-              ...records,
-            ])
-          ).passed,
-      );
-    }
+  if (sources.length > 0 && !skip("lint")) {
+    tasks.push((output) => lintSources(sources, output));
+  }
+  if (sources.length + records.length > 0 && !skip("format:check")) {
+    const config = root === automation ? ["-c", ".oxfmtrc.json"] : [];
+    tasks.push(
+      async (output) =>
+        (
+          await check(output, "format", tool("oxfmt"), [
+            "--check",
+            ...config,
+            ...selection,
+            "--",
+            ...sources,
+            ...records,
+          ])
+        ).passed,
+    );
   }
   const results = await concurrently(reporter, tasks);
   return results.every((passed) => passed);
 }
 
+/** @param {readonly string[]} args */
+async function runCli(args) {
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+    process.stdout.write(usage);
+    return;
+  }
+  if (args.length > 1) {
+    process.stderr.write(`Unexpected arguments: ${args.slice(1).join(" ")}\n${usage}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (args[0]?.startsWith("-") === true) {
+    process.stderr.write(`Unknown option: ${args[0]}\n${usage}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (!(await checkQuality(inventory(false), args[0]))) {
+    process.exitCode = 1;
+  }
+}
+
 if (import.meta.main) {
   try {
-    if (!(await checkQuality(inventory(false), process.argv[2]))) {
-      process.exitCode = 1;
-    }
+    await runCli(process.argv.slice(2));
   } catch (error) {
     const failure = error instanceof Error ? error : new Error(String(error));
     process.stderr.write(`${failure.stack ?? failure.message}\n`);
