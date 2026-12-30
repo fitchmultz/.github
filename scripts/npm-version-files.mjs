@@ -181,6 +181,7 @@ function* outsideFences(text) {
     }
   }
   assert.ok(fence === null, "Unclosed fenced code block in changelog or release notes");
+  assert.ok(commentDepth !== 0, "Unclosed top-level HTML comment in changelog or release notes");
 }
 
 // Note content nests under its version heading; a level-2 heading would end the version section.

@@ -922,6 +922,11 @@ await test("malformed changelog sections and supersession markers fail before ve
   const cases = /** @type {const} */ ([
     ["```md\n", releaseNotes, /Unclosed fenced code block/],
     ["# Changes\n\n~~~~md\n## Example\n~~~", releaseNotes, /Unclosed fenced code block/],
+    [
+      "# Changes\n\n<!-- draft\n## Unreleased\n## 4.0.0",
+      releaseNotes,
+      /Unclosed top-level HTML comment/,
+    ],
     ["## [v4.0.1] - yesterday\n", releaseNotes, /already has a heading/],
     ["## Unreleased\n\n## [UNRELEASED]\n", releaseNotes, /Duplicate changelog heading/],
     [`## Unreleased\n\n${pending}`, releaseNotes, /embedded npm-release markers/],
@@ -968,18 +973,21 @@ await test("an unclosed committed fragment aborts reconciliation before staging 
   const f = fixture(t);
   const dir = join(f.writer, "changelog.d");
   mkdirSync(dir);
-  for (const text of [
-    "~~~md\n## Example\n",
-    "- ~~~md\n  ## Example\n",
-    "> > ```md\n> > ## Example\n\n",
-    "Steps:\n\n2. ~~~js\n   example()",
-    "Steps:\n01) ~~~js\n    example()",
-  ]) {
+  const fence = /Unclosed fenced code block/;
+  const cases = /** @type {const} */ ([
+    ["~~~md\n## Example\n", fence],
+    ["- ~~~md\n  ## Example\n", fence],
+    ["> > ```md\n> > ## Example\n\n", fence],
+    ["Steps:\n\n2. ~~~js\n   example()", fence],
+    ["Steps:\n01) ~~~js\n    example()", fence],
+    ["<!-- draft\n## Example\n", /Unclosed top-level HTML comment/],
+  ]);
+  for (const [text, error] of cases) {
     writeFileSync(join(dir, "unclosed.md"), text);
-    const main = f.advance("Add an unclosed fragment fence");
+    const main = f.advance("Add an unclosed Markdown block");
     const result = f.reconcile();
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /Unclosed fenced code block/);
+    assert.match(result.stderr, error);
     assert.equal(f.ref(), main);
     assert.match(readFileSync(join(f.source, "package.json"), "utf8"), /"version": "4\.0\.0"/);
     assert.equal(readFileSync(f.output, "utf8"), "");
