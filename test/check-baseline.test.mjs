@@ -1277,10 +1277,15 @@ await test(
         `test -f flag || url=${arm}`,
       ].map((line) => ({ run: `url=${x86}\n${line}\n${download}` })),
       { run: `url=${arm}\nfor _ in 1 2; do ${download}; url=${x86}; done` },
+      { run: `url=${arm}\nfor _ in 1 2; do for _ in 1 2; do ${download}; url=${x86}; done; done` },
       { run: `url=${arm}\nuntil test -f done; do ${download}; url=${x86}; done` },
       { run: `if test "$ARCH" = aarch64; ${guard}`, env: { ARCH: "$(uname -m)" } },
       { run: `ARCH='$(uname -m)'\nif test "$ARCH" = aarch64; ${guard}` },
       { run: "curl 'https://example.org/tool-${{ env.ARCH }}'", env: { ARCH: "amd64" } },
+      {
+        run: "ARCH=arm64\nprintf '%s\\n' \"$ARCH\"\ncurl 'https://example.org/tool-${{ env.ARCH }}'",
+        env: { ARCH: "amd64" },
+      },
       { run: "curl $'https://example.org/tool-${{ env.ARCH }}\\x36\\x34'", env: { ARCH: "amd" } },
       {
         run: 'curl "https://example.org/tool-${{ env.ARCH }}"\necho "`printf %s \'\\$ and a long literal printed from a backtick substitution\'`"',
@@ -1334,6 +1339,17 @@ await test(
       { run: 'curl "https://example.org/tool-${ARCH-amd64}"', env: { ARCH: "" } },
       {
         run: `[ "$(uname -m)" = x86_64 ] && curl ${x86}\n[ "$(uname -m)" != x86_64 ] || curl ${x86}`,
+      },
+      {
+        run: "ARCH=amd64\nprintf '%s\\n' \"$ARCH\"\ncurl 'https://example.org/tool-${{ env.ARCH }}'",
+        env: { ARCH: "arm64" },
+      },
+      {
+        run: `if test "\${{ runner.arch }}" = ARM64; ${guard}`,
+        env: { RUNNER_ARCH: "amd64" },
+      },
+      {
+        run: `${"for _ in 1; do ".repeat(20)}x=1; printf '%s\\n' "$x"; ${"done; ".repeat(20)}`,
       },
     ]);
     run(0);

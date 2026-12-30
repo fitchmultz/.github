@@ -114,31 +114,32 @@ function shellScript(file) {
   }
 }
 
-/** @param {string} list @param {string} loc */
-function parseRunnerJson(list, loc) {
-  try {
-    return /** @type {unknown} */ (JSON.parse(list));
-  } catch (e) {
-    throw new Error(`${loc}: invalid runs-on fromJSON expression: ${c.errorMessage(e)}`, {
-      cause: e,
-    });
-  }
-}
-
 /** @param {unknown} runsOn @param {string} loc @returns {boolean} */
 function neutralHomeRunner(runsOn, loc) {
   const labels = c.isRecord(runsOn) ? runsOn.labels : runsOn;
   if (typeof labels === "string") {
-    return [...labels.matchAll(/fromJSON\(\s*'(\[[^']*\])'\s*\)/gi)].some(
-      ([, list]) => list !== undefined && neutralHomeRunner(parseRunnerJson(list, loc), loc),
-    );
+    return [...labels.matchAll(/fromJSON\(\s*'(\[[^']*\])'\s*\)/gi)].some(([, list]) => {
+      if (list === undefined) {
+        return false;
+      }
+      try {
+        return neutralHomeRunner(JSON.parse(list), loc);
+      } catch (e) {
+        throw new Error(`${loc}: invalid runs-on fromJSON expression: ${c.errorMessage(e)}`, {
+          cause: e,
+        });
+      }
+    });
   }
   if (!Array.isArray(labels)) {
     return false;
   }
   const names = new Set(labels.filter(c.present).map((l) => l.toLowerCase()));
-  const req = ["self-hosted", "linux", "home-linux-isolated"];
-  return req.every((l) => names.has(l)) && !names.has("x64") && !names.has("arm64");
+  return (
+    ["self-hosted", "linux", "home-linux-isolated"].every((l) => names.has(l)) &&
+    !names.has("x64") &&
+    !names.has("arm64")
+  );
 }
 
 /** @param {string} expression @returns {boolean} */
@@ -184,13 +185,12 @@ function guardConjuncts(text) {
   if (wrapped) {
     return [text.slice(1, -1)];
   }
-  if (start > 0) {
-    conjuncts.push(text.slice(start));
-  }
-  return conjuncts;
+  return start > 0 ? [...conjuncts, text.slice(start)] : conjuncts;
 }
 
 const workflowExpression = /\$\{\{(?:\s*(runner\.arch|env\.(\w+))\s*|.*?)\}\}/gis;
+const ghaRunnerArchVar = "__GHA_RUNNER_ARCH";
+const ghaEnvPrefix = "__GHA_ENV_";
 
 /** @param {string} text @param {string} loc */
 function shellSource(text, loc) {
@@ -208,34 +208,20 @@ function shellSource(text, loc) {
     }
     forEachChild(node, findSingleQuotes);
   }
-  if (
-    text.includes("'") &&
-    [...text.matchAll(workflowExpression)].some((match) => match[1] !== undefined)
-  ) {
+  if (text.includes("'") && /\$\{\{\s*(?:runner\.arch|env\.\w+)\s*\}\}/i.test(text)) {
     // Keep offsets while letting unbash distinguish quotes from apostrophes in comments and strings.
-    findSingleQuotes(
-      parseShellChecked(
-        text.replaceAll(workflowExpression, (s) => "_".repeat(s.length)),
-        loc,
-      ),
-    );
+    const masked = text.replaceAll(workflowExpression, (s) => "_".repeat(s.length));
+    findSingleQuotes(parseShellChecked(masked, loc));
   }
-  return text.replaceAll(
-    workflowExpression,
-    (
-      _,
-      /** @type {string | undefined} */ context,
-      /** @type {string | undefined} */ name,
-      /** @type {number} */ offset,
-    ) => {
-      if (context === undefined) {
-        return "EXPRESSION";
-      }
-      const expansion = `\${${name ?? "RUNNER_ARCH"}}`;
-      const quotePrefix = quoted.get(offset);
-      return quotePrefix === undefined ? expansion : `'"${expansion}"${quotePrefix}'`;
-    },
-  );
+  return text.replaceAll(workflowExpression, (_, context, name, offset) => {
+    if (typeof context !== "string") {
+      return "EXPRESSION";
+    }
+    const expr =
+      typeof name === "string" ? `\${${ghaEnvPrefix}${name}}` : `\${${ghaRunnerArchVar}}`;
+    const quotePrefix = typeof offset === "number" ? quoted.get(offset) : undefined;
+    return quotePrefix === undefined ? expr : `'"${expr}"${quotePrefix}'`;
+  });
 }
 
 // Workflow scripts are trusted repository files; track definite single-string values directly
@@ -303,8 +289,19 @@ const isPlatformFlag = (value) =>
 const shellArgument = (value) =>
   typeof value !== "string" && "arm64" in value ? value.arm64 : value;
 
-/** @param {WordPart} part @param {Values} values @returns {Value} */
-function expandPart(part, values) {
+/** @param {string} name @param {Values} values @param {Values} stepEnv @returns {Value | undefined} */
+function resolveVariable(name, values, stepEnv) {
+  if (name === ghaRunnerArchVar) {
+    return runnerArchitecture;
+  }
+  if (name.startsWith(ghaEnvPrefix)) {
+    return stepEnv.get(name.slice(ghaEnvPrefix.length)) ?? "";
+  }
+  return values.get(name) ?? (name === "RUNNER_ARCH" ? runnerArchitecture : undefined);
+}
+
+/** @param {WordPart} part @param {Values} values @param {Values} stepEnv @returns {Value} */
+function expandPart(part, values, stepEnv) {
   if (part.type === "CommandExpansion" && architectureCommand.test(part.text)) {
     return part.text.includes("dpkg") ? debianArchitecture : machineArchitecture;
   }
@@ -312,16 +309,15 @@ function expandPart(part, values) {
   if (ref === undefined) {
     return partText(part);
   }
-  const bound =
-    values.get(ref.name) ?? (ref.name === "RUNNER_ARCH" ? runnerArchitecture : undefined);
+  const bound = resolveVariable(ref.name, values, stepEnv);
   if (ref.fallback === undefined) {
     return bound ?? part.text;
   }
   if (bound === undefined || (bound === "" && ref.emptyIsUnset)) {
-    return expandWord(ref.fallback, values);
+    return expandWord(ref.fallback, values, stepEnv);
   }
   if (typeof bound !== "string" && "prefix" in bound) {
-    return isPlatformFlag(shellArgument(expandWord(ref.fallback, values)))
+    return isPlatformFlag(shellArgument(expandWord(ref.fallback, values, stepEnv)))
       ? branchedValue(bound.prefix, true)
       : bound;
   }
@@ -341,12 +337,12 @@ function appendValue(left, right) {
   return typeof b === "string" ? a + b : branchedValue(a + b.prefix, b.platform);
 }
 
-/** @param {Word} word @param {Values} values @returns {Value} */
-function expandWord(word, values) {
+/** @param {Word} word @param {Values} values @param {Values} stepEnv @returns {Value} */
+function expandWord(word, values, stepEnv) {
   /** @type {Value} */
   let value = "";
   for (const part of word.parts?.flatMap(unquote) ?? []) {
-    value = appendValue(value, expandPart(part, values));
+    value = appendValue(value, expandPart(part, values, stepEnv));
   }
   return word.parts === undefined ? word.value : value;
 }
@@ -482,31 +478,29 @@ function testComparison(pipeline) {
     negations += expression.negations.length;
     expression = expression.operand;
   }
-  if (expression.type === "TestBinary") {
-    const { left, operator, right } = expression;
-    return { left, operator, right, negations };
-  }
-  return;
+  return expression.type === "TestBinary"
+    ? { left: expression.left, operator: expression.operator, right: expression.right, negations }
+    : undefined;
 }
 
-/** @param {Word} word @param {Values} values */
-function archOperand(word, values) {
+/** @param {Word} word @param {Values} values @param {Values} stepEnv */
+function archOperand(word, values, stepEnv) {
   if (word.parts?.some((part) => part.type === "Glob") === true) {
     return;
   }
-  const value = expandWord(word, values);
+  const value = expandWord(word, values, stepEnv);
   return typeof value === "string" || "arm64" in value ? value : undefined;
 }
 
-/** @param {PipelineNode} command @param {Values} values */
-function architectureTest(command, values) {
+/** @param {PipelineNode} command @param {Values} values @param {Values} stepEnv */
+function architectureTest(command, values, stepEnv) {
   const comparison = testComparison(command);
   if (comparison === undefined || !["=", "==", "!="].includes(comparison.operator)) {
     return;
   }
   const { left, right, operator, negations } = comparison;
-  const a = archOperand(left, values);
-  const b = archOperand(right, values);
+  const a = archOperand(left, values, stepEnv);
+  const b = archOperand(right, values, stepEnv);
   if (a === undefined || b === undefined) {
     return;
   }
@@ -599,6 +593,7 @@ function parseShellChecked(source, loc) {
   return parsed;
 }
 
+const loopNodes = new Set(["For", "ArithmeticFor", "While", "Select"]);
 const subshellNodes = new Set([
   "Subshell",
   "CommandExpansion",
@@ -606,10 +601,18 @@ const subshellNodes = new Set([
   "ArithmeticCommandExpansion",
   "Coproc",
 ]);
+const isBranched = (/** @type {Value | undefined} */ v) => typeof v === "object" && "prefix" in v;
+/** @param {Value | undefined} a @param {Value | undefined} b */
+const sameValue = (a, b) =>
+  a === b || (isBranched(a) && isBranched(b) && a.prefix === b.prefix && a.platform === b.platform);
+/** @param {Values} a @param {Values} b */
+const sameValues = (a, b) => a.size === b.size && [...a].every(([k, v]) => sameValue(v, b.get(k)));
 
 /** @param {string} script @param {Values} env @param {string} loc */
 function checkHomeCommands(script, env, loc) {
-  let values = env;
+  const stepEnv = new Map(env);
+  let values = new Map(env);
+  let loopDepth = 0;
   /** @type {Map<string, Value | undefined> | undefined} */
   let locals;
   /** @param {SyntaxNode} branch @param {boolean} [isolated] */
@@ -636,13 +639,8 @@ function checkHomeCommands(script, env, loc) {
       if (first !== undefined && vals.every((val) => val === first)) {
         values.set(name, first);
       } else {
-        values.set(
-          name,
-          branchedValue(
-            "",
-            vals.some((v) => v !== undefined && isPlatformFlag(shellArgument(v))),
-          ),
-        );
+        const hasPlatform = vals.some((v) => v !== undefined && isPlatformFlag(shellArgument(v)));
+        values.set(name, branchedValue("", hasPlatform));
       }
     }
   }
@@ -667,7 +665,7 @@ function checkHomeCommands(script, env, loc) {
 
   /** @param {Case} node */
   function visitCase(node) {
-    const selector = archOperand(node.word, values);
+    const selector = archOperand(node.word, values, stepEnv);
     const patterns = node.items.map((item) => item.pattern.map(caseGlobPattern));
     if (
       typeof selector === "object" &&
@@ -713,7 +711,7 @@ function checkHomeCommands(script, env, loc) {
         statement === undefined ||
         statement.command.type === "AndOr"
           ? undefined
-          : architectureTest(statement.command, values);
+          : architectureTest(statement.command, values, stepEnv);
       if (target !== false) {
         branches.push(branchValues(clause.then));
       }
@@ -743,7 +741,7 @@ function checkHomeCommands(script, env, loc) {
       } else {
         visit(command);
       }
-      const result = architectureTest(command, values);
+      const result = architectureTest(command, values, stepEnv);
       status = conditional && result === required ? undefined : result;
     }
   }
@@ -757,7 +755,7 @@ function checkHomeCommands(script, env, loc) {
     const invocation = unwrapExecution(
       name,
       node.args.map((arg) =>
-        arg.type === "Word" ? shellArgument(expandWord(arg, values)) : arg.text,
+        arg.type === "Word" ? shellArgument(expandWord(arg, values, stepEnv)) : arg.text,
       ),
     );
     if (invocation === undefined) {
@@ -832,7 +830,7 @@ function checkHomeCommands(script, env, loc) {
       return;
     }
     if (node.type === "Assignment" && node.index === undefined && node.value.type === "Word") {
-      const value = expandWord(node.value, values);
+      const value = expandWord(node.value, values, stepEnv);
       values.set(
         node.name,
         node.append === true
@@ -841,6 +839,28 @@ function checkHomeCommands(script, env, loc) {
       );
     }
     forEachChild(node, visit);
+  }
+
+  /** @param {SyntaxNode} node */
+  function visitLoop(node) {
+    const outer = loopDepth === 0;
+    loopDepth += 1;
+    try {
+      forEachChild(node, (child) => {
+        if ("body" in node && child === node.body) {
+          const before = values;
+          const firstPass = branchValues(child);
+          mergeValues([before, firstPass]);
+          if (outer && !sameValues(before, values)) {
+            mergeValues([before, firstPass, branchValues(child)]);
+          }
+        } else {
+          visit(child);
+        }
+      });
+    } finally {
+      loopDepth -= 1;
+    }
   }
 
   /** @param {SyntaxNode} node */
@@ -858,22 +878,8 @@ function checkHomeCommands(script, env, loc) {
       (node.type === "Pipeline" && node.commands.length > 1)
     ) {
       forEachChild(node, (child) => branchValues(child, true));
-    } else if (
-      node.type === "For" ||
-      node.type === "ArithmeticFor" ||
-      node.type === "While" ||
-      node.type === "Select"
-    ) {
-      forEachChild(node, (child) => {
-        if (child === node.body) {
-          const before = values;
-          const firstPass = branchValues(child);
-          mergeValues([before, firstPass]);
-          mergeValues([before, firstPass, branchValues(child)]);
-        } else {
-          visit(child);
-        }
-      });
+    } else if (loopNodes.has(node.type)) {
+      visitLoop(node);
     } else {
       visitSimple(node);
     }
@@ -886,8 +892,12 @@ function checkHomeCommands(script, env, loc) {
 function checkLocalAction(uses, env, loc, visited, yaml) {
   const dir = path.resolve(uses);
   const rel = path.relative("", dir);
-  const outside = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
-  if (!uses.startsWith("./") || outside) {
+  if (
+    !uses.startsWith("./") ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
     return;
   }
   const found = ["action.yml", "action.yaml"].map((n) => path.resolve(dir, n)).find(fs.existsSync);
@@ -897,9 +907,8 @@ function checkLocalAction(uses, env, loc, visited, yaml) {
   }
   const runs = c.readRecord(yaml(actionFile).runs, `${actionFile}: missing runs`);
   if (runs.using === "composite") {
-    const steps = readRecords(runs.steps, `${actionFile}: runs.steps`);
     checkStepsArchitecture(
-      steps,
+      readRecords(runs.steps, `${actionFile}: runs.steps`),
       env,
       `${loc} -> ${actionFile}`,
       "",
@@ -954,12 +963,10 @@ function checkStepsArchitecture(steps, baseEnv, parentLoc, defaultShell, visited
 }
 
 /** @param {Record<string, unknown>} config */
-function defaultRunShell({ defaults }) {
-  const config = c.isRecord(defaults) ? defaults.run : undefined;
-  return c.isRecord(config) && typeof config.shell === "string"
-    ? stepShellName(config.shell)
+const defaultRunShell = ({ defaults }) =>
+  c.isRecord(defaults) && c.isRecord(defaults.run) && typeof defaults.run.shell === "string"
+    ? stepShellName(defaults.run.shell)
     : undefined;
-}
 
 /** @param {string} file @param {ReadYamlRecord} yaml */
 function checkRunnerArchitecture(file, yaml) {
@@ -972,9 +979,15 @@ function checkRunnerArchitecture(file, yaml) {
     const env = envToValues(
       Object.fromEntries([workflow.env, job.env].filter(c.isRecord).flatMap(Object.entries)),
     );
-    const steps = readRecords(job.steps, `${jobLoc}: steps`);
     const shell = defaultRunShell(job) ?? defaultRunShell(workflow) ?? "bash";
-    checkStepsArchitecture(steps, env, jobLoc, shell, new Set(), yaml);
+    checkStepsArchitecture(
+      readRecords(job.steps, `${jobLoc}: steps`),
+      env,
+      jobLoc,
+      shell,
+      new Set(),
+      yaml,
+    );
   }
 }
 
@@ -985,13 +998,13 @@ function validatedQueue(file, yaml) {
     return false;
   }
   const { concurrency, jobs } = yaml(file);
-  const ok =
+  return (
     c.isRecord(concurrency) &&
     concurrency.queue === "max" &&
-    (concurrency["cancel-in-progress"] ?? false) === false;
-  const list = Object.values(c.readRecord(jobs, `${file}: missing jobs`));
-  return (
-    ok && !list.some((j) => c.isRecord(j) && c.isRecord(j.concurrency) && "queue" in j.concurrency)
+    (concurrency["cancel-in-progress"] ?? false) === false &&
+    !Object.values(c.readRecord(jobs, `${file}: missing jobs`)).some(
+      (j) => c.isRecord(j) && c.isRecord(j.concurrency) && "queue" in j.concurrency,
+    )
   );
 }
 
@@ -1013,31 +1026,32 @@ async function checkShell(files, report) {
     tasks.push((o) => run(o, shellcheck, ["--", ...scripts]));
   }
   const workflows = files.filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f));
-  for (const file of workflows) {
-    tasks.push(async (o) => {
-      try {
-        checkRunnerArchitecture(file, yaml);
-        return true;
-      } catch (error) {
-        o.errorLine(c.errorMessage(error));
-        return false;
-      }
-    });
-  }
+  const checkWorkflow = (/** @type {string} */ file) => async (/** @type {Reporter} */ o) => {
+    try {
+      checkRunnerArchitecture(file, yaml);
+      return true;
+    } catch (error) {
+      o.errorLine(c.errorMessage(error));
+      return false;
+    }
+  };
+  tasks.push(...workflows.map(checkWorkflow));
   if (workflows.length > 0) {
     tasks.push(async (o) => {
       await run(o, shellcheck, ["--version"]);
-      const ignoreWf = 'property "workflow_(sha|repository)" is not defined';
-      const base = ["-shellcheck", shellcheck, "-ignore", ignoreWf];
+      const base = [
+        "-shellcheck",
+        shellcheck,
+        "-ignore",
+        'property "workflow_(sha|repository)" is not defined',
+      ];
       const queued = workflows.filter((file) => validatedQueue(file, yaml));
       const strict = workflows.filter((f) => !queued.includes(f));
-      if (strict.length > 0) {
-        await run(o, actionlint, [...base, ...strict]);
-      }
-      if (queued.length > 0) {
-        const q = ["-ignore", 'unexpected key "queue" for "concurrency" section'];
-        await run(o, actionlint, [...base, ...q, ...queued]);
-      }
+      /** @param {string[]} list @param {string[]} [extra] */
+      const lint = (list, extra = []) =>
+        list.length > 0 ? run(o, actionlint, [...base, ...extra, ...list]) : Promise.resolve();
+      await lint(strict);
+      await lint(queued, ["-ignore", 'unexpected key "queue" for "concurrency" section']);
     });
   }
   const results = await c.concurrently(report, tasks);
@@ -1067,27 +1081,28 @@ async function checkRust(files, report) {
 
 /** @param {readonly string[]} args */
 async function main(args) {
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+    process.stdout.write(usage);
+    return;
+  }
   if (args.length > 0) {
-    if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-      process.stdout.write(usage);
-    } else {
-      const first = args[0] ?? "";
-      const isFlag = first.startsWith("-") && first !== "--help" && first !== "-h";
-      const detail = isFlag
+    const first = args[0] ?? "";
+    const detail =
+      first.startsWith("-") && first !== "--help" && first !== "-h"
         ? `Unknown option: ${first}`
         : `Unexpected arguments: ${args.join(" ")}`;
-      process.stderr.write(`${detail}\n${usage}`);
-      process.exitCode = 1;
-    }
+    process.stderr.write(`${detail}\n${usage}`);
+    process.exitCode = 1;
     return;
   }
   const scope = inventory(true);
-  const url = "https://fitchhub.com/standards/agent-baseline.md";
-  const urlRe = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
-  const okLink = ["AGENTS.md", "AGENTS.override.md"].some(
-    (f) => scope.files.includes(f) && fs.existsSync(f) && urlRe.test(fs.readFileSync(f, "utf8")),
+  const docPattern = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
+  const hasBaseline = (/** @type {string} */ f) =>
+    scope.files.includes(f) && fs.existsSync(f) && docPattern.test(fs.readFileSync(f, "utf8"));
+  assert.ok(
+    ["AGENTS.md", "AGENTS.override.md"].some(hasBaseline),
+    "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md",
   );
-  assert.ok(okLink, `Link ${url} in AGENTS.md or AGENTS.override.md`);
   const quality = { passed: true };
   /** @type {((r: Reporter) => Promise<unknown>)[]} */
   const tasks = [
@@ -1099,9 +1114,12 @@ async function main(args) {
   ];
   const python = scope.files.filter((f) => /\.pyi?$/.test(f));
   if (python.length > 0) {
-    const py = (/** @type {string[]} */ a) => (/** @type {Reporter} */ o) =>
-      run(o, ruff, [...a, "--", ...python]);
-    tasks.push((r) => c.concurrently(r, [py(["check"]), py(["format", "--check"])]));
+    tasks.push((r) =>
+      c.concurrently(r, [
+        (o) => run(o, ruff, ["check", "--", ...python]),
+        (o) => run(o, ruff, ["format", "--check", "--", ...python]),
+      ]),
+    );
   }
   try {
     await c.concurrently(c.consoleReporter, tasks);
