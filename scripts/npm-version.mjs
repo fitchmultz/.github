@@ -1,6 +1,7 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempDisposableSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { appendFileSync, mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,6 +49,8 @@ import {
 } from "./npm-version-files.mjs";
 const stable = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const releaseSubject = /^chore\(release\): \S+(?: \(#\d+\))?(?:\r?\n|$)/;
+const commitSha = /^[a-f0-9]{40}$/;
+const attemptTimeoutMs = 30_000;
 /** @param {Recovery} recovery */
 const supersessionMarker = ({ version, source }) =>
   `<!-- pi-npm-supersedes: ${version} ${source} -->`;
@@ -57,7 +60,9 @@ function nextVersion(manifestVersion, publishedVersions, tags) {
     manifestVersion,
     ...publishedVersions,
     ...tags.map((tag) => tag.replace(/^v/, "")),
-  ].filter((version) => stable.test(version));
+  ].filter(
+    (version) => stable.test(version) && version.split(".").map(Number).every(Number.isSafeInteger),
+  );
   assert.ok(versions.length > 0, "No stable version available");
   const latest = versions.reduce((a, b) => (newer(b, a) ? b : a));
   const [major, minor, patch] = versionParts(latest);
@@ -82,38 +87,60 @@ export function history(source, ref = "HEAD") {
   return commits;
 }
 
-/** @param {unknown} details @param {string} sha */
-function signedByBot(details, sha) {
+/** @param {unknown} committer */
+function trustedCommitter(committer) {
+  return (
+    committer === undefined ||
+    committer === null ||
+    (isRecord(committer) && (committer.login === "web-flow" || committer.type === "Bot"))
+  );
+}
+
+/** @param {unknown} details @param {string} sha @param {string} [expectedBotLogin] */
+function signedByBot(details, sha, expectedBotLogin) {
   return (
     isRecord(details) &&
     details.sha === sha &&
     isRecord(details.author) &&
     details.author.type === "Bot" &&
+    (expectedBotLogin === undefined || details.author.login === expectedBotLogin) &&
+    trustedCommitter(details.committer) &&
     isRecord(details.commit) &&
     isRecord(details.commit.verification) &&
     details.commit.verification.verified === true
   );
 }
-/** @param {Commit} commit @param {string|undefined} parent @param {InspectCommit} inspectCommit @param {string} [source] */
-export async function isVersionCommit(commit, parent, inspectCommit, source) {
+/** @param {Commit} commit @param {string|undefined} parent @param {InspectCommit} inspectCommit @param {string} [source] @param {string} [expectedBotLogin] */
+export async function isVersionCommit(commit, parent, inspectCommit, source, expectedBotLogin) {
   const marked = markedSource(commit.message);
   if (marked === undefined || !releaseSubject.test(commit.message)) {
     return null;
   }
-  if (present(source) && present(parent) && !versionOnly(source, parent, commit.sha)) {
+  if (!signedByBot(await inspectCommit(commit.sha), commit.sha, expectedBotLogin)) {
     return null;
   }
-  const details = await inspectCommit(commit.sha);
-  if (signedByBot(details, commit.sha)) {
-    return { ...commit, source: marked };
+  if (present(source)) {
+    const ancestry = git(source, ["rev-list", "--parents", "-1", commit.sha]);
+    if (!present(parent) || ancestry !== `${commit.sha} ${parent}`) {
+      return null;
+    }
+    if (!versionOnly(source, parent, commit.sha)) {
+      return null;
+    }
   }
-  return null;
+  return { ...commit, source: marked };
 }
 
-/** @param {Commit[]} commits @param {InspectCommit} inspectCommit @param {string} [source] */
-export async function versionCommit(commits, inspectCommit, source) {
+/** @param {Commit[]} commits @param {InspectCommit} inspectCommit @param {string} source @param {string} expectedBotLogin */
+async function versionCommit(commits, inspectCommit, source, expectedBotLogin) {
   for (const [index, commit] of commits.entries()) {
-    const found = await isVersionCommit(commit, commits[index + 1]?.sha, inspectCommit, source);
+    const found = await isVersionCommit(
+      commit,
+      commits[index + 1]?.sha,
+      inspectCommit,
+      source,
+      expectedBotLogin,
+    );
     if (found) {
       return found;
     }
@@ -158,13 +185,73 @@ async function comparePublishedPackage(source, main, published, root) {
 
 /** @param {string} path */
 function githubUrl(path) {
-  return path.startsWith("https://")
+  const url = /^https?:\/\//i.test(path)
     ? path
     : `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY ?? ""}/${path}`;
+  const parsed = URL.parse(url);
+  assert.ok(parsed === null || secureGitHubUrl(parsed), "GitHub requests require HTTPS");
+  return url;
 }
-/** @param {Response} response */
-function nextPage(response) {
-  return /<([^>]+)>;\s*rel="next"/.exec(response.headers.get("link") ?? "")?.[1];
+/** @param {string} parameters */
+function isNextLink(parameters) {
+  for (const [, name, value] of parameters.matchAll(
+    /;\s*([^\s;=]+)(?:\s*=\s*("(?:\\.|[^"\\])*"|[^\s;]+))?/g,
+  )) {
+    if (name?.toLowerCase() === "rel") {
+      return (value ?? "").replace(/^"|"$/g, "").toLowerCase().split(/\s+/).includes("next");
+    }
+  }
+  return false;
+}
+
+/** @param {Response} response @param {URL} current @param {URL} initial */
+function nextPage(response, current, initial) {
+  const links = response.headers.get("link") ?? "";
+  // A comma inside a URI reference or a quoted parameter is not a link separator.
+  for (const [, href, parameters] of links.matchAll(/<([^>]*)>((?:[^,"<]|"(?:\\.|[^"\\])*")*)/g)) {
+    if (!isNextLink(parameters ?? "")) {
+      continue;
+    }
+    const next = URL.parse(href ?? "", current.href);
+    assert.ok(
+      next !== null &&
+        next.origin === initial.origin &&
+        secureGitHubUrl(next) &&
+        next.username === "" &&
+        next.password === "",
+      "Invalid GitHub pagination link: expected the initial origin without credentials",
+    );
+    next.hash = "";
+    return next.href;
+  }
+  return null;
+}
+
+/** @param {URL} url */
+function secureGitHubUrl(url) {
+  return (
+    url.protocol === "https:" ||
+    (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+  );
+}
+
+/** @param {string} service @param {string} method @param {URL} url @param {Response} response @param {string} text @returns {unknown} */
+function parseJson(service, method, url, response, text) {
+  try {
+    return JSON.parse(text);
+  } catch (cause) {
+    // V8 can include the input in a SyntaxError. Keep the cause without response bytes.
+    if (cause instanceof SyntaxError) {
+      cause.message = "Response is not valid JSON";
+      delete cause.stack;
+    }
+    throw new Error(
+      `${service} ${method} ${url.origin}${url.pathname}: invalid JSON (HTTP ${response.status})`,
+      {
+        cause,
+      },
+    );
+  }
 }
 /** @param {string} path @param {RequestOptions} [options] */
 export async function request(
@@ -172,8 +259,10 @@ export async function request(
   { method = "GET", body, token = process.env.RELEASE_GH_TOKEN, paginate = false } = {},
 ) {
   assert.ok(present(token), "GitHub token is missing");
-  /** @type {string|undefined} */
+  /** @type {string|null} */
   let url = githubUrl(path);
+  const initial = URL.parse(url);
+  const visited = new Set();
   /** @type {unknown[]} */
   const pages = [];
   /** @type {Record<string,string>} */
@@ -182,24 +271,32 @@ export async function request(
     Authorization: `Bearer ${token}`,
     "X-GitHub-Api-Version": "2022-11-28",
   };
-  /** @type {NonNullable<Parameters<typeof fetch>[1]>} */
-  const options = { method, headers };
+  /** @type {import("./release-fetch.mjs").ReleaseFetchOptions} */
+  const options = { method, headers, attemptTimeoutMs };
   if (body) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
   do {
+    const current = URL.parse(url);
+    if (paginate && current !== null) {
+      current.hash = "";
+      assert.ok(!visited.has(current.href), "GitHub pagination link repeats a visited URL");
+      assert.ok(visited.size < 50, "GitHub pagination exceeded 50 pages");
+      visited.add(current.href);
+    }
     const response = await releaseFetch("GitHub", url, options);
+    assert.ok(current !== null && initial !== null);
     assert.ok(
       response.ok,
-      `GitHub ${method} ${new URL(url).origin}${new URL(url).pathname}: HTTP ${response.status}`,
+      `GitHub ${method} ${current.origin}${current.pathname}: HTTP ${response.status}`,
     );
     const text = await response.text();
-    if (text !== "") {
-      pages.push(JSON.parse(text));
+    if (text !== "" || (paginate && response.status === 200)) {
+      pages.push(parseJson("GitHub", method, current, response, text));
     }
-    url = paginate ? nextPage(response) : undefined;
-  } while (url !== undefined);
+    url = paginate ? nextPage(response, current, initial) : null;
+  } while (url !== null);
   return paginate ? pages.flat() : pages[0];
 }
 
@@ -209,6 +306,7 @@ async function fastForwardMain(sha, token = process.env.RELEASE_GH_TOKEN) {
   const url = `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY ?? ""}/git/refs/heads/main`;
   const response = await releaseFetch("GitHub", url, {
     method: "PATCH",
+    attemptTimeoutMs,
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${token}`,
@@ -232,9 +330,13 @@ async function fastForwardMain(sha, token = process.env.RELEASE_GH_TOKEN) {
 
 /** @param {Channel} entry @param {string} repository */
 async function npmMetadata(entry, repository) {
-  const response = await releaseFetch("npm", `${registry}${encodeURIComponent(entry.npmPackage)}`);
+  const url = new URL(encodeURIComponent(entry.npmPackage), registry);
+  const response = await releaseFetch("npm", url, { attemptTimeoutMs });
   assert.ok(response.ok, `Owned npm package metadata: HTTP ${response.status}`);
-  const data = registryData(await response.json(), entry.npmPackage);
+  const data = registryData(
+    parseJson("npm", "GET", url, response, await response.text()),
+    entry.npmPackage,
+  );
   assert.ok(
     data.latest !== undefined && isRecord(data.versions[data.latest]),
     "npm latest metadata is missing",
@@ -253,6 +355,33 @@ function output(values) {
   }
 }
 
+/** @param {string} sha @param {string} [token] */
+async function releaseRuns(sha, token) {
+  const pages = await request(
+    `actions/workflows/npm-release.yml/runs?head_sha=${sha}&branch=main&per_page=100`,
+    { token, paginate: true },
+  );
+  return records(pages)
+    .flatMap((page) => records(page.workflow_runs))
+    .filter(
+      (item) =>
+        item.head_sha === sha &&
+        item.head_branch === "main" &&
+        typeof item.event === "string" &&
+        ["push", "schedule", "workflow_dispatch"].includes(item.event),
+    );
+}
+
+/** @param {Record<string,unknown>} item */
+function runId(item) {
+  const { id } = item;
+  assert.ok(
+    typeof id === "number" && Number.isSafeInteger(id) && id > 0,
+    "Invalid npm release run ID",
+  );
+  return id;
+}
+
 /** @param {string} sha @param {string} main @param {boolean} draft */
 async function rerunRelease(sha, main, draft, publishedDraft = false) {
   const event = process.env.GITHUB_EVENT_NAME;
@@ -261,10 +390,8 @@ async function rerunRelease(sha, main, draft, publishedDraft = false) {
     return;
   }
   const token = process.env.GH_TOKEN;
-  const runs = await request(`actions/workflows/npm-release.yml/runs?head_sha=${sha}&per_page=10`, {
-    token,
-  });
-  const releaseRun = records(readRecord(runs).workflow_runs).find((item) => item.head_sha === sha);
+  const runs = await releaseRuns(sha, token);
+  const releaseRun = runs.find((item) => item.status !== "completed") ?? runs[0];
   if (!releaseRun) {
     if (workflowRunFinalize) {
       return;
@@ -279,21 +406,25 @@ async function rerunRelease(sha, main, draft, publishedDraft = false) {
       token,
     });
     console.log(`Dispatched npm release on main; no run exists for ${sha}`);
-  } else if (releaseRun.status === "completed") {
-    await retryCandidate(releaseRun, sha, workflowRunFinalize, token);
   } else {
-    console.log(`npm release run ${String(releaseRun.id)} is ${string(releaseRun.status)}`);
+    const id = runId(releaseRun);
+    if (releaseRun.status === "completed") {
+      await retryCandidate(releaseRun, id, sha, workflowRunFinalize, token);
+    } else {
+      const status = typeof releaseRun.status === "string" ? releaseRun.status : "pending";
+      console.log(`npm release run ${id} is ${status}`);
+    }
   }
 }
-/** @param {Record<string,unknown>} releaseRun @param {string} sha @param {boolean} workflowRunFinalize @param {string|undefined} token */
-async function retryCandidate(releaseRun, sha, workflowRunFinalize, token) {
+/** @param {Record<string,unknown>} releaseRun @param {number} id @param {string} sha @param {boolean} workflowRunFinalize @param {string|undefined} token */
+async function retryCandidate(releaseRun, id, sha, workflowRunFinalize, token) {
   if (
     workflowRunFinalize &&
     (releaseRun.conclusion !== "failure" || Number(releaseRun.run_attempt ?? 1) >= 3)
   ) {
     return;
   }
-  const pages = await request(`actions/runs/${String(releaseRun.id)}/artifacts?per_page=100`, {
+  const pages = await request(`actions/runs/${id}/artifacts?per_page=100`, {
     token,
     paginate: true,
   });
@@ -304,8 +435,26 @@ async function retryCandidate(releaseRun, sha, workflowRunFinalize, token) {
     return;
   }
   const retry = releaseRun.conclusion === "failure" && candidate ? "rerun-failed-jobs" : "rerun";
-  await request(`actions/runs/${String(releaseRun.id)}/${retry}`, { method: "POST", token });
-  console.log(`Requested ${retry} for npm release run ${String(releaseRun.id)}`);
+  await request(`actions/runs/${id}/${retry}`, { method: "POST", token });
+  console.log(`Requested ${retry} for npm release run ${id}`);
+}
+
+/** @param {string} source @param {string} tree @param {string} file */
+function committedBlob(source, tree, file) {
+  const result = spawnSync("git", ["show", `${tree}:${file}`], {
+    cwd: source,
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 60_000,
+  });
+  if (result.error) {
+    throw result.error;
+  }
+  assert.equal(
+    result.status,
+    0,
+    `Could not read committed blob ${file}: ${result.stderr.toString()}`,
+  );
+  return result.stdout.toString("base64");
 }
 
 /** @param {string} source @param {string} main @param {string} message @param {string[]} versionFiles @param {string[]} deletedPaths @param {string} localTree */
@@ -319,7 +468,7 @@ async function publishSignedCommit(source, main, message, versionFiles, deletedP
     const mode = string(modes.get(file), `Missing release file in the local tree: ${file}`);
     const blob = await request("git/blobs", {
       method: "POST",
-      body: { content: readFileSync(join(source, file), "utf8"), encoding: "utf-8" },
+      body: { content: committedBlob(source, localTree, file), encoding: "base64" },
     });
     assert.match(
       string(readRecord(blob).sha ?? ""),
@@ -349,7 +498,8 @@ async function publishSignedCommit(source, main, message, versionFiles, deletedP
     true,
     "GitHub did not sign the automatic version commit",
   );
-  const sha = string(createdCommit.sha);
+  const sha = string(createdCommit.sha, "GitHub did not return a signed commit SHA");
+  assert.match(sha, commitSha, "GitHub did not return a valid signed commit SHA");
   const updated = await fastForwardMain(sha);
   return { updated, sha };
 }
@@ -370,8 +520,9 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
   const scopedGit = (args) => git(source, args, { env: appEnv });
   /** @param {string} sha */
   const inspectCommit = (sha) => request(`commits/${sha}`, { token: process.env.GH_TOKEN });
-  scopedGit(["config", "user.name", `${appSlug}[bot]`]);
-  scopedGit(["config", "user.email", `${appSlug}[bot]@users.noreply.github.com`]);
+  const expectedBotLogin = `${appSlug}[bot]`;
+  scopedGit(["config", "user.name", expectedBotLogin]);
+  scopedGit(["config", "user.email", `${expectedBotLogin}@users.noreply.github.com`]);
 
   for (let attempt = 1; attempt <= 3; attempt++) {
     const advanced = await reconcileMain();
@@ -387,7 +538,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
     git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "--tags"]);
     const main = git(source, ["rev-parse", "refs/remotes/origin/main"]);
     const commits = history(source, "refs/remotes/origin/main");
-    const latestBump = await versionCommit(commits, inspectCommit, source);
+    const latestBump = await versionCommit(commits, inspectCommit, source, expectedBotLogin);
     const data = await npmMetadata(entry, repository);
     // GitHub lists draft releases only to tokens with push access, so this read uses the release App token.
     const releases = readArray(await request("releases?per_page=100", { paginate: true })).map(
@@ -437,16 +588,19 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         readRecord(JSON.parse(git(source, ["show", `${bump.sha}:package.json`]))),
       );
       const releasedVersion = bumpManifest.version;
-      const release = releases.find((item) => item.tag_name === `v${releasedVersion}`);
+      const matching = releases.filter(
+        (item) => item.tag_name === `v${releasedVersion}` && !item.prerelease,
+      );
+      const release = matching.find((item) => !item.draft) ?? matching[0];
       const published = data.versions[releasedVersion];
       const { released, matches } = releaseMarker(release?.body, published);
-      if (
-        release &&
-        !release.draft &&
-        matches &&
-        released !== undefined &&
-        releaseVerified(released, bump, release.body, releasedVersion)
-      ) {
+      if (release && !release.draft) {
+        assert.ok(
+          matches &&
+            released !== undefined &&
+            releaseVerified(released, bump, release.body, releasedVersion),
+          `Published GitHub release v${releasedVersion} does not match its npm bytes, source, or tag`,
+        );
         return { released, releasedVersion };
       }
       console.log(
@@ -460,9 +614,10 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
     function releaseVerified(released, bump, body, version) {
       return (
         markedSource(body) === bump.source &&
+        git(source, ["tag", "--list", `v${version}`]) === `v${version}` &&
+        git(source, ["rev-parse", `refs/tags/v${version}^{commit}`]) === released &&
         isAncestor(source, bump.sha, released) &&
-        isAncestor(source, released, main) &&
-        git(source, ["rev-parse", `refs/tags/v${version}^{commit}`]) === released
+        isAncestor(source, released, main)
       );
     }
     async function releaseBaseline() {
@@ -534,7 +689,15 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
       for (let index = cursor - 1; index >= 0; index--) {
         const commit = commits[index];
         assert.ok(commit);
-        if (!(await isVersionCommit(commit, commits[index + 1]?.sha, inspectCommit, source))) {
+        if (
+          !(await isVersionCommit(
+            commit,
+            commits[index + 1]?.sha,
+            inspectCommit,
+            source,
+            expectedBotLogin,
+          ))
+        ) {
           return commit.sha;
         }
       }
@@ -572,22 +735,21 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
       const notes = await releaseNotes(version);
       /** @param {string} next */
       async function releaseNotes(next) {
-        const previous = releases.find(
-          (item) => !item.draft && item.tag_name === `v${data.latest}`,
-        )?.tag_name;
         const generated = await request("releases/generate-notes", {
           method: "POST",
           body: {
             tag_name: `v${next}`,
             target_commitish: main,
-            ...(present(previous) ? { previous_tag_name: previous } : {}),
+            previous_tag_name: `v${previousVersion}`,
           },
         });
+        const body = string(readRecord(generated).body ?? "").trim();
+        assert.ok(body !== "", "Generated release notes are empty");
         const subject = git(source, ["show", "-s", "--format=%s", selectedSource]);
         const replacement = recovery
           ? `- Supersedes unpublished ${recovery.version} from ${recovery.source}. Includes all changes since v${previousVersion}; the original release records remain unchanged.\n\n`
           : "";
-        return `${replacement}- ${subject} ([${selectedSource.slice(0, 7)}](https://github.com/${repository}/commit/${selectedSource}))\n\n${string(readRecord(generated).body ?? "")}`;
+        return `${replacement}- ${subject} ([${selectedSource.slice(0, 7)}](https://github.com/${repository}/commit/${selectedSource}))\n\n${body}`;
       }
       const fragments = treeFragments(source, "HEAD");
       const versionFiles = stageVersion(source, {
@@ -598,7 +760,7 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
         fragmentNotes: fragments.notes,
       });
       if (fragments.paths.length > 0) {
-        scopedGit(["rm", "-q", "--", ...fragments.paths]);
+        scopedGit(["--literal-pathspecs", "rm", "-q", "--", ...fragments.paths]);
       }
       formatVersion(source, modules);
       scopedGit(["--literal-pathspecs", "add", "--", ...versionFiles]);
@@ -640,40 +802,37 @@ function releaseMarker(body, published) {
 }
 /** @param {string} source */
 async function checkFailedRun(source) {
-  const runs = readRecord(
-    await request(`actions/workflows/npm-release.yml/runs?head_sha=${source}&per_page=1`, {
-      token: process.env.GH_TOKEN,
-    }),
-  );
-  const original = records(runs.workflow_runs)[0];
+  const token = process.env.GH_TOKEN;
+  const runs = await releaseRuns(source, token);
+  const [original] = runs;
   const message = "Supersession requires a failed or skipped-publish original main release run";
   assert.ok(
-    original?.head_sha === source &&
-      original.head_branch === "main" &&
-      ["push", "schedule", "workflow_dispatch"].includes(string(original.event)) &&
-      original.status === "completed",
+    original &&
+      runs.every((item) => item.status === "completed") &&
+      (original.conclusion === "failure" || original.conclusion === "success"),
     message,
   );
-  if (original.conclusion === "failure") {
-    return;
+  for (const item of runs) {
+    const response = await request(`actions/runs/${runId(item)}/jobs?filter=all&per_page=100`, {
+      token,
+      paginate: true,
+    });
+    const publish = records(response)
+      .flatMap((page) => records(page.jobs ?? []))
+      .filter((job) => job.status === "completed" && isPublishJob(job.name));
+    assert.ok(!publish.some((job) => job.conclusion === "success"), message);
+    if (item === original && original.conclusion === "success") {
+      assert.ok(
+        publish.some((job) => job.conclusion === "skipped"),
+        message,
+      );
+    }
   }
-  assert.ok(original.conclusion === "success" && Boolean(original.id), message);
-  const response = await request(`actions/runs/${String(original.id)}/jobs?per_page=100`, {
-    token: process.env.GH_TOKEN,
-    paginate: true,
-  });
-  const jobs = records(response).flatMap((page) => records(page.jobs ?? []));
-  assert.ok(
-    jobs.some(
-      (job) => job.name === "publish" && job.status === "completed" && job.conclusion === "skipped",
-    ) &&
-      !jobs.some(
-        (job) =>
-          (job.name === "publish" || string(job.name).endsWith(" / publish")) &&
-          job.conclusion === "success",
-      ),
-    message,
-  );
+}
+
+/** @param {unknown} name */
+function isPublishJob(name) {
+  return typeof name === "string" && (name === "publish" || name.endsWith(" / publish"));
 }
 
 async function versionCli() {
@@ -692,14 +851,20 @@ async function versionCli() {
     console.log(`Usage:
   npm-version.mjs reconcile --source PATH --app-slug APP [--package-qualified]
     [--supersede-version X.Y.Z --supersede-source FAILED_VERSION_COMMIT_SHA]
+  npm-version.mjs -h | --help
 
 Version automation runs only in GitHub Actions on main. It compares main against the
-published npm tarball and commits a GitHub-signed version, lockfile, and changelog update
-directly onto main when installable package contents changed. Supersession requires an
-operator workflow_dispatch of the trusted npm-version.yml caller to advance past a failed,
-npm-unpublished automatic version while preserving existing release records.`);
+published npm tarball and commits a GitHub-signed version, lockfile, changelog, and
+declared chord.plugins manifest update directly onto main when installable package contents
+changed. Supersession requires an operator workflow_dispatch of the trusted npm-version.yml
+caller to advance past a failed, npm-unpublished version while preserving release records.
+
+Required environment: GITHUB_ACTIONS, GITHUB_REF, GITHUB_REPOSITORY, GITHUB_EVENT_NAME,
+GH_TOKEN, and RELEASE_GH_TOKEN. Supersession also requires GITHUB_WORKFLOW_REF.
+Exit codes: 0 on success (including no change) or help, 1 on error.`);
     return;
   }
+  assert.ok(positionals.length === 1 && positionals[0] === "reconcile", "Choose reconcile");
   assert.equal(
     process.env.GITHUB_ACTIONS,
     "true",
@@ -716,10 +881,9 @@ npm-unpublished automatic version while preserving existing release records.`);
     versionParts(values["supersede-version"]);
     assert.match(
       values["supersede-source"],
-      /^[a-f0-9]{40}$/,
+      commitSha,
       "Supersession requires an exact failed version commit SHA",
     );
-    assert.equal(positionals[0], "reconcile", "Supersession inputs apply only to reconcile");
     assert.equal(
       process.env.GITHUB_EVENT_NAME,
       "workflow_dispatch",
@@ -738,7 +902,6 @@ npm-unpublished automatic version while preserving existing release records.`);
     !entry.releaseQualification || values["package-qualified"],
     `${repository} requires its package-specific release qualification before automatic versioning`,
   );
-  assert.equal(positionals[0], "reconcile", "Choose reconcile");
   assert.ok(
     present(values.source) && present(values["app-slug"]),
     "reconcile requires --source and --app-slug",

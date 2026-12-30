@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
-  existsSync,
   lstatSync,
   mkdtempDisposableSync,
   mkdtempSync,
@@ -13,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
   isolatedEnvironment,
   readObject,
@@ -37,18 +36,176 @@ const pendingEnd = "<!-- npm-release:unreleased:end -->";
 const carriedStart = "<!-- npm-release:carried:start -->";
 const carriedEnd = "<!-- npm-release:carried:end -->";
 const npmFiles = ["package.json", "package-lock.json", "CHANGELOG.md"];
+const reservedMarker = /<!--\s*npm-release:(?:unreleased|carried):(?:start|end)\s*-->/;
+const levelTwo = /^ {0,3}##[ \t]+/;
+const regularGitMode = /^100(?:644|755)$/;
+const rawDiffHeader = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADM])$/;
+const quotePrefix = /^ {0,3}> ?/;
+const listMarker = /^ {0,3}(?:[-*+]|(\d{1,9})[.)])(?= |$)/;
+const thematicBreak = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$/;
+const atxHeading = /^ {0,3}#{1,6}(?: |$)/;
+const htmlCommentStart = /^ {0,3}<!--/;
+const setextUnderline = /^ {0,3}(?:=+|-+) *$/;
+/** @typedef {"quote" | number} Container */
+
+/** @param {string} line */
+function tabColumns(line) {
+  let extra = 0;
+  return line.replace(/\t/g, (_tab, /** @type {number} */ index) => {
+    const width = 4 - ((index + extra) % 4);
+    extra += width - 1;
+    return " ".repeat(width);
+  });
+}
+
+/** @param {string} line @param {Container[]} containers */
+function continueContainers(line, containers) {
+  let content = line;
+  let depth = 0;
+  for (const container of containers) {
+    if (container === "quote") {
+      const prefix = quotePrefix.exec(content)?.[0];
+      if (prefix === undefined) {
+        break;
+      }
+      content = content.slice(prefix.length);
+    } else if (content.startsWith(" ".repeat(container)) || content.trim() === "") {
+      content = content.slice(container);
+    } else {
+      break;
+    }
+    depth++;
+  }
+  return { content, depth };
+}
+
+/** @param {string} line @param {Container[]} containers @param {number} paragraphDepth */
+function openContainers(line, containers, paragraphDepth) {
+  let content = line;
+  for (;;) {
+    const quote = quotePrefix.exec(content)?.[0];
+    if (quote !== undefined) {
+      containers.push("quote");
+      content = content.slice(quote.length);
+      continue;
+    }
+    const item = listMarker.exec(content);
+    if (item === null || thematicBreak.test(content)) {
+      return content;
+    }
+    const [marker, start] = item;
+    const rest = content.slice(marker.length);
+    if (
+      containers.length === paragraphDepth &&
+      (rest.trim() === "" || (start !== undefined && Number(start) !== 1))
+    ) {
+      return content;
+    }
+    // One to four spaces separate marker and content; more starts indented code.
+    const padding = /^ {1,4}(?=\S)/.exec(rest)?.[0].length ?? 1;
+    containers.push(marker.length + padding);
+    content = rest.slice(padding);
+  }
+}
+
+/** @param {string} line */
+function lineFence(line) {
+  const [, marker = "", tail = ""] = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
+  const opens = marker !== "" && (!marker.startsWith("`") || !tail.includes("`"));
+  return { marker, tail, opens };
+}
+
+/** @param {string} line @param {boolean} continuing */
+function isParagraphLine(line, continuing) {
+  if (
+    line.trim() === "" ||
+    atxHeading.test(line) ||
+    htmlCommentStart.test(line) ||
+    thematicBreak.test(line)
+  ) {
+    return false;
+  }
+  return continuing ? !setextUnderline.test(line) : !line.startsWith("    ");
+}
+
+/** @param {string} line @param {number} depth */
+function remainingCommentDepth(line, depth) {
+  return line.includes("-->") ? -1 : depth;
+}
+
+/** @param {string} text */
+function* outsideFences(text) {
+  /** @type {Container[]} */
+  const containers = [];
+  /** @type {{marker:string, depth:number} | null} */
+  let fence = null;
+  let commentDepth = -1;
+  let paragraphDepth = -1;
+  for (const { 0: line, index } of text.matchAll(/^[^\n]*/gm)) {
+    // Expand tabs only for matching block prefixes. Keep the original line for the changelog.
+    const { content, depth } = continueContainers(tabColumns(line), containers);
+    containers.length = depth;
+    if (commentDepth === depth) {
+      commentDepth = remainingCommentDepth(content, depth);
+      continue;
+    }
+    commentDepth = -1;
+    // Only a paragraph in the same container can block a list marker. A dedent can start a sibling.
+    const paragraph = paragraphDepth === depth ? depth : -1;
+    if (fence !== null && depth < fence.depth) {
+      // A fence ends with its container, but an unclosed fence at EOF is unsafe to append to.
+      if (content.trim() === "") {
+        continue;
+      }
+      fence = null;
+    }
+    const block = fence === null ? openContainers(content, containers, paragraph) : content;
+    const { marker, tail, opens } = lineFence(block);
+    if (fence !== null) {
+      if (marker.startsWith(fence.marker) && tail.trim() === "") {
+        fence = null;
+      }
+    } else if (opens) {
+      fence = { marker, depth: containers.length };
+      paragraphDepth = -1;
+    } else {
+      commentDepth = htmlCommentStart.test(block)
+        ? remainingCommentDepth(block, containers.length)
+        : -1;
+      paragraphDepth = isParagraphLine(block, paragraph === containers.length)
+        ? containers.length
+        : -1;
+      if (containers.length === 0) {
+        yield { line, index };
+      }
+    }
+  }
+  assert.ok(fence === null, "Unclosed fenced code block in changelog or release notes");
+  assert.ok(commentDepth !== 0, "Unclosed top-level HTML comment in changelog or release notes");
+}
 
 // Note content nests under its version heading; a level-2 heading would end the version section.
 /** @param {string} text */
 function nestHeading(text) {
-  return text.trim().replace(/^##[ \t]+/gm, "### ");
+  const normalized = text.replaceAll("\r\n", "\n");
+  if (normalized.trim() === "") {
+    return "";
+  }
+  let result = "";
+  let offset = 0;
+  for (const { line, index } of outsideFences(normalized)) {
+    if (levelTwo.test(line)) {
+      result += normalized.slice(offset, index) + line.replace(levelTwo, "### ");
+      offset = index + line.length;
+    }
+  }
+  return (result + normalized.slice(offset)).replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, "");
 }
 
-/** @param {string} generated */
-function nestNotes(generated) {
-  const notes = nestHeading(generated);
-  assert.ok(notes !== "", "Generated release notes are empty");
-  return notes;
+/** @param {string} text */
+function newNotes(text) {
+  assert.ok(!reservedMarker.test(text), "Release notes contain embedded npm-release markers");
+  return nestHeading(text);
 }
 
 /** @param {string[]} paths */
@@ -56,16 +213,26 @@ function sortPaths(paths) {
   return [...paths].sort();
 }
 
-/** @param {string} source @param {string} ref */
-export function treeFragments(source, ref) {
-  const listed = spawnSync("git", ["ls-tree", "-z", ref, "--", "changelog.d/"], {
+/** @param {string} source @param {string[]} args */
+function inspectGit(source, args) {
+  const result = spawnSync("git", args, {
     cwd: source,
     encoding: "utf8",
+    timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
   });
-  if (listed.error) {
-    throw listed.error;
+  if (result.error) {
+    throw result.error;
   }
-  assert.equal(listed.status, 0, `Could not inspect changelog.d at ${ref}`);
+  const context = `git ${args.join(" ")}: ${result.signal ?? String(result.status)}: ${result.stderr.trim()}`;
+  assert.equal(result.signal, null, context);
+  return { ...result, context };
+}
+
+/** @param {string} source @param {string} ref */
+export function treeFragments(source, ref) {
+  const listed = inspectGit(source, ["ls-tree", "-z", ref, "--", "changelog.d/"]);
+  assert.equal(listed.status, 0, listed.context);
   const paths = sortPaths(
     listed.stdout
       .split("\0")
@@ -77,35 +244,57 @@ export function treeFragments(source, ref) {
         }
         const [mode, type] = entry.slice(0, tab).split(" ");
         const path = entry.slice(tab + 1);
-        return type === "blob" && mode !== "120000" && changelogFragment(path) ? [path] : [];
+        return type === "blob" && mode?.startsWith("100") === true && changelogFragment(path)
+          ? [path]
+          : [];
       }),
   );
   const notes = paths
-    .map((path) => nestHeading(git(source, ["show", `${ref}:${path}`])))
+    .map((path) => {
+      const fragment = inspectGit(source, ["show", `${ref}:${path}`]);
+      assert.equal(fragment.status, 0, fragment.context);
+      return newNotes(fragment.stdout);
+    })
     .filter(Boolean);
   return { paths, notes };
 }
 
-/** @param {string} text @param {RegExp} heading */
-function changelogSection(text, heading) {
-  const matches = [...text.matchAll(heading)];
-  assert.ok(matches.length <= 1, "Expected at most one matching changelog section");
-  if (!matches[0]) {
+/** @param {string} text */
+function changelogHeadings(text) {
+  const headings = [];
+  let blockEnd = -1;
+  for (const { line, index } of outsideFences(text)) {
+    const marker = line.trim();
+    if (marker === pendingStart || marker === carriedStart) {
+      const end = marker === pendingStart ? pendingEnd : carriedEnd;
+      blockEnd = text.indexOf(end, index + line.length);
+    }
+    if (
+      levelTwo.test(line) &&
+      (index > blockEnd || /^ {0,3}##[ \t]+\[?(?:v?\d|unreleased\b)/i.test(line))
+    ) {
+      headings.push({ line, index });
+    }
+  }
+  return headings;
+}
+
+/** @param {string} text @param {ReturnType<typeof changelogHeadings>} headings @param {RegExp} heading */
+function changelogSection(text, headings, heading) {
+  const matches = headings.filter(({ line }) => heading.test(line));
+  assert.ok(matches.length <= 1, `Duplicate changelog heading: ${matches[0]?.line ?? ""}`);
+  const [match] = matches;
+  if (!match) {
     return null;
   }
-  const start = matches[0].index;
-  const headerEnd = start + matches[0][0].length;
-  const next = /^##[ \t]+/m.exec(text.slice(headerEnd));
-  const end = next ? headerEnd + next.index : text.length;
-  return { start, end, heading: matches[0][0], body: text.slice(headerEnd, end).trim() };
+  const headerEnd = match.index + match.line.length;
+  const end = headings[headings.indexOf(match) + 1]?.index ?? text.length;
+  return { headerEnd, end, body: text.slice(headerEnd, end) };
 }
 
 /** @param {string} version */
 function versionHeadingPattern(version) {
-  return new RegExp(
-    `^##[ \\t]+\\[?v?${version.replaceAll(".", "\\.")}\\]?(?:[ \\t].*)?\\r?$`,
-    "gm",
-  );
+  return new RegExp(`^ {0,3}##[ \\t]+\\[?v?${version.replaceAll(".", "\\.")}\\]?(?:[ \\t].*)?$`);
 }
 
 /** @param {string} release */
@@ -119,18 +308,28 @@ function noteBlock(release, startMarker = pendingStart, endMarker = pendingEnd) 
       release.indexOf(endMarker, end + endMarker.length) < 0,
     "The superseded version's note markers are missing or ambiguous",
   );
-  return { start, end, body: release.slice(start + startMarker.length, end).trim() };
+  return {
+    start,
+    end: end + endMarker.length,
+    body: release.slice(start + startMarker.length, end),
+  };
 }
 
-/** @param {string} changelog @param {string} supersededVersion */
-function carryNotes(changelog, supersededVersion) {
-  const section = changelogSection(changelog, versionHeadingPattern(supersededVersion));
+/** @param {string} changelog @param {ReturnType<typeof changelogHeadings>} headings @param {string} supersededVersion */
+function carryNotes(changelog, headings, supersededVersion) {
+  versionParts(supersededVersion);
+  const section = changelogSection(changelog, headings, versionHeadingPattern(supersededVersion));
   assert.ok(section, "The superseded version changelog section is missing");
+  const pending = noteBlock(section.body);
   const previous =
     section.body.includes(carriedStart) || section.body.includes(carriedEnd)
-      ? noteBlock(section.body, carriedStart, carriedEnd).body
-      : "";
-  return [previous, noteBlock(section.body).body].filter(Boolean).join("\n\n");
+      ? noteBlock(section.body, carriedStart, carriedEnd)
+      : null;
+  assert.ok(
+    !previous || pending.end <= previous.start,
+    "The superseded version's note markers overlap or are out of order",
+  );
+  return [previous?.body ?? "", pending.body].map(newNotes).filter(Boolean).join("\n\n");
 }
 /** @param {string} changelog @param {ReleaseNotes} release */
 function versionChangelog(
@@ -138,27 +337,56 @@ function versionChangelog(
   { version, notes: generated, date, supersededVersion, fragmentNotes },
 ) {
   versionParts(version);
-  const notes = nestNotes(generated);
-  const carried = supersededVersion === undefined ? "" : carryNotes(changelog, supersededVersion);
-  const releaseNotes = [carried !== "" ? `${carriedStart}\n${carried}\n${carriedEnd}` : "", notes]
-    .filter(Boolean)
-    .join("\n\n");
-  const unreleased = /^##[ \t]+\[?Unreleased\]?(?:[ \t].*)?\r?$/im.exec(changelog);
-  if (unreleased) {
-    const start = unreleased.index + unreleased[0].length;
-    const next = /^##[ \t]+/m.exec(changelog.slice(start));
-    const end = next ? start + next.index : changelog.length;
-    const pending = [changelog.slice(start, end).trim(), ...fragmentNotes]
+  const text = changelog.replaceAll("\r\n", "\n");
+  const headings = changelogHeadings(text);
+  assert.ok(
+    !changelogSection(text, headings, versionHeadingPattern(version)),
+    `Changelog already has a heading for ${version}`,
+  );
+  const notes = newNotes(generated);
+  assert.ok(notes !== "", "Generated release notes are empty");
+  const carried =
+    supersededVersion === undefined ? "" : carryNotes(text, headings, supersededVersion);
+  const unreleased = changelogSection(
+    text,
+    headings,
+    /^ {0,3}##[ \t]+\[?Unreleased\]?(?:[ \t].*)?$/i,
+  );
+  const position = headings[0]?.index ?? text.length;
+  assert.ok(
+    !reservedMarker.test(text.slice(0, position)),
+    "Changelog contains embedded npm-release markers before its first section",
+  );
+  const prefix = text.slice(0, unreleased?.headerEnd ?? position).trimEnd();
+  const pending = [unreleased?.body ?? "", ...fragmentNotes].map(newNotes).filter(Boolean);
+  const pendingBlock =
+    pending.length > 0
+      ? [pendingStart, pending.join("\n\n"), pendingEnd]
+      : [pendingStart, pendingEnd];
+  const carriedBlock = carried !== "" ? [carriedStart, carried, carriedEnd].join("\n") : "";
+  const suffix = text.slice(unreleased?.end ?? position).trimEnd();
+  return (
+    [prefix, `## ${version} - ${date}`, pendingBlock.join("\n"), carriedBlock, notes, suffix]
       .filter(Boolean)
-      .join("\n\n");
-    const body = `${pendingStart}\n${pending !== "" ? `${pending}\n` : ""}${pendingEnd}\n\n${releaseNotes}`;
-    return `${changelog.slice(0, start)}\n\n## ${version} - ${date}\n\n${body}\n\n${changelog.slice(end)}`;
-  }
-  const pending = fragmentNotes.filter(Boolean).join("\n\n");
-  const heading = /^##[ \t]+/m.exec(changelog);
-  const position = heading?.index ?? changelog.length;
-  const prefix = changelog.slice(0, position).trimEnd();
-  return `${prefix}\n\n## ${version} - ${date}\n\n${pendingStart}\n${pending !== "" ? `${pending}\n` : ""}${pendingEnd}\n\n${releaseNotes}\n\n${changelog.slice(position)}`;
+      .join("\n\n") + "\n"
+  );
+}
+
+/** @param {string} root @param {string} file */
+function regularFile(root, file) {
+  const path = resolve(root, file);
+  return path.startsWith(root.endsWith(sep) ? root : root + sep) &&
+    lstatSync(path, { throwIfNoEntry: false })?.isFile() === true &&
+    realpathSync.native(path) === path
+    ? path
+    : null;
+}
+
+/** @param {string} root @param {string} file */
+function requireRegularFile(root, file) {
+  const path = regularFile(root, file);
+  assert.ok(path !== null, `Expected ${file} to be a regular file inside the checkout`);
+  return path;
 }
 
 /** @param {string} source @param {string} version */
@@ -180,13 +408,9 @@ function setVersion(source, version) {
     "npm did not update the lockfile root version",
   );
   const files = [...npmFiles];
-  const rootPath = realpathSync(source);
   for (const file of pluginFiles(manifest, () => worktreePaths(source))) {
-    const path = join(rootPath, file);
-    if (
-      lstatSync(path, { throwIfNoEntry: false })?.isFile() !== true ||
-      realpathSync(path) !== path
-    ) {
+    const path = regularFile(source, file);
+    if (path === null) {
       continue;
     }
     const plugin = pluginVersion(readFileSync(path, "utf8"));
@@ -200,34 +424,62 @@ function setVersion(source, version) {
 
 /** @param {string} source @param {ReleaseNotes} release */
 export function stageVersion(source, release) {
-  const { version } = release;
-  const files = setVersion(source, version);
-  const path = join(source, "CHANGELOG.md");
-  writeFileSync(path, versionChangelog(readFileSync(path, "utf8"), release));
+  const root = realpathSync.native(source);
+  const path = requireRegularFile(root, "CHANGELOG.md");
+  const nextChangelog = versionChangelog(readFileSync(path, "utf8"), release);
+  requireRegularFile(root, "package.json");
+  requireRegularFile(root, "package-lock.json");
+  const files = setVersion(root, release.version);
+  writeFileSync(path, nextChangelog);
   return files;
+}
+
+/** @param {string} staged @param {string} [modules] */
+function reuseModules(staged, modules) {
+  const destination = join(staged, "node_modules");
+  if (
+    modules === undefined ||
+    lstatSync(modules, { throwIfNoEntry: false })?.isDirectory() !== true ||
+    lstatSync(destination, { throwIfNoEntry: false }) !== undefined
+  ) {
+    return false;
+  }
+  try {
+    renameSync(modules, destination);
+    return true;
+  } catch (error) {
+    if (isRecord(error) && error.code === "EXDEV") {
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** @param {string} source @param {string} [modules] */
 export function formatVersion(source, modules) {
-  if (!present(readRecord(readObject(join(source, "package.json")).scripts ?? {}).format)) {
+  const checkout = realpathSync.native(source);
+  const manifest = readObject(requireRegularFile(checkout, "package.json"));
+  if (!present(readRecord(manifest.scripts ?? {}).format)) {
     return;
   }
+  const destinations = npmFiles.map((file) => requireRegularFile(checkout, file));
   const root = mkdtempSync(join(tmpdir(), "npm-version-format-"));
   try {
     const env = isolatedEnvironment(root);
-    const staged = join(root, "source");
-    stageSource(source, staged);
+    const staged = join(realpathSync.native(root), "source");
+    stageSource(checkout, staged);
     // The comparison ends with a locked install. Move only that install into
     // the clean formatting checkout, never the build output or host overrides.
-    if (modules !== undefined && existsSync(modules)) {
-      renameSync(modules, join(staged, "node_modules"));
-    } else {
+    if (!reuseModules(staged, modules)) {
       run("npm", ["ci", "--ignore-scripts"], { cwd: staged, env });
     }
     run("npm", ["run", "format"], { cwd: staged, env });
     // Plugin manifests must retain every byte outside the version token.
-    for (const file of npmFiles) {
-      copyFileSync(join(staged, file), join(source, file));
+    const files = npmFiles.map((file) => requireRegularFile(staged, file));
+    for (const [index, destination] of destinations.entries()) {
+      const from = files[index];
+      assert.ok(from !== undefined);
+      copyFileSync(from, destination);
     }
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
@@ -241,25 +493,20 @@ export function git(source, args, options = {}) {
 
 /** @param {string} source @param {string} ancestor @param {string} descendant */
 export function isAncestor(source, ancestor, descendant) {
-  const result = spawnSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
-    cwd: source,
-    stdio: "ignore",
-  });
-  if (result.error) {
-    throw result.error;
-  }
-  assert.ok(result.status === 0 || result.status === 1, "Could not compare source ancestry");
+  const result = inspectGit(source, ["merge-base", "--is-ancestor", ancestor, descendant]);
+  assert.ok(result.status === 0 || result.status === 1, result.context);
   return result.status === 0;
 }
 
 /** @param {string} source @param {string} commit @param {string} file */
 function manifestAt(source, commit, file) {
-  const result = spawnSync("git", ["show", `${commit}:${file}`], {
-    cwd: source,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  return result.status === 0 ? readRecord(JSON.parse(result.stdout)) : null;
+  const result = inspectGit(source, ["show", `${commit}:${file}`]);
+  if (result.status === 0) {
+    return readRecord(JSON.parse(result.stdout));
+  }
+  const listed = inspectGit(source, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", file]);
+  assert.ok(listed.status === 0 && listed.stdout === "", result.context);
+  return null;
 }
 
 /** @param {string} source @param {string} ref @param {string[]} [paths] */
@@ -281,26 +528,52 @@ export function treeFileModes(source, ref, paths = []) {
   );
 }
 
+/** @param {string} before @param {string} after @param {string} status */
+function regularModeChange(before, after, status) {
+  switch (status) {
+    case "A":
+      return before === "000000" && regularGitMode.test(after);
+    case "D":
+      return regularGitMode.test(before) && after === "000000";
+    case "M":
+      return before === after && regularGitMode.test(before);
+    default:
+      return false;
+  }
+}
+
+/** @param {string} source @param {string} from @param {string} to */
+function versionChanges(source, from, to) {
+  const fields = git(source, ["diff", "--raw", "-z", "--no-renames", from, to, "--"]).split("\0");
+  if (fields.pop() !== "" || fields.length % 2 !== 0) {
+    return null;
+  }
+  /** @type {Map<string,string>} */
+  const changed = new Map();
+  for (let index = 0; index < fields.length; index += 2) {
+    const [, before = "", after = "", status = ""] = rawDiffHeader.exec(fields[index] ?? "") ?? [];
+    const path = fields[index + 1];
+    if (!present(path) || !regularModeChange(before, after, status)) {
+      return null;
+    }
+    changed.set(path, status);
+  }
+  return changed;
+}
+
 // A bot bump can repair a stale version. When comparing against a published
 // release, that repair must reach the installable-package comparison.
 /** @param {string} source @param {string} from @param {string} to @param {string} [publishedVersion] */
 export function versionOnly(source, from, to, publishedVersion) {
-  const changed = new Set(
-    run("git", ["diff", "--name-only", "--no-renames", "-z", from, to], {
-      cwd: source,
-      quiet: true,
-    })
-      .split("\0")
-      .filter(Boolean),
-  );
-  const target = manifestAt(source, to, "package.json") ?? {};
-  const plugins = pluginFiles(target, () => treeFileModes(source, to).keys());
-  if (
-    plugins.length > 0 &&
-    git(source, ["--literal-pathspecs", "diff", "--summary", from, to, "--", ...plugins]) !== ""
-  ) {
+  const changed = versionChanges(source, from, to);
+  if (!changed) {
     return false;
   }
+  const target = manifestAt(source, to, "package.json");
+  if (typeof target?.version !== "string") {
+    return false;
+  }
+  const plugins = pluginFiles(target, () => treeFileModes(source, to).keys());
   for (const file of plugins) {
     /** @param {string} commit */
     const pluginAt = (commit) =>
@@ -309,7 +582,12 @@ export function versionOnly(source, from, to, publishedVersion) {
     if (plugin && plugin.version !== target.version) {
       return false;
     }
-    if (changed.delete(file)) {
+    const status = changed.get(file);
+    if (status !== undefined) {
+      if (status !== "M") {
+        return false;
+      }
+      changed.delete(file);
       const before = previousPluginVersion(pluginAt(from));
       if (
         !before ||
@@ -322,7 +600,7 @@ export function versionOnly(source, from, to, publishedVersion) {
       }
     }
   }
-  return [...changed].every((file) => {
+  return [...changed.keys()].every((file) => {
     if (file === "CHANGELOG.md" || changelogFragment(file)) {
       return true;
     }
@@ -332,11 +610,15 @@ export function versionOnly(source, from, to, publishedVersion) {
     /** @param {string} commit */
     const unversioned = (commit) => {
       const manifest = manifestAt(source, commit, file);
-      if (!manifest) {
+      if (!manifest || (file === "package.json" && typeof manifest.version !== "string")) {
         return null;
       }
       delete manifest.version;
-      if (isRecord(manifest.packages) && isRecord(manifest.packages[""])) {
+      if (
+        file === "package-lock.json" &&
+        isRecord(manifest.packages) &&
+        isRecord(manifest.packages[""])
+      ) {
         delete manifest.packages[""].version;
       }
       // Preserve key insertion order so semantic reorders such as package.json `exports` conditions are detected.
