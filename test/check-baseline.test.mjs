@@ -1278,6 +1278,9 @@ await test(
       ].map((line) => ({ run: `url=${x86}\n${line}\n${download}` })),
       { run: `url=${arm}\nfor _ in 1 2; do ${download}; url=${x86}; done` },
       { run: `url=${arm}\nfor _ in 1 2; do for _ in 1 2; do ${download}; url=${x86}; done; done` },
+      {
+        run: `for _ in 1 2; do url=${arm}; for _ in 1 2; do ${download}; url=${x86}; done; done`,
+      },
       { run: `url=${arm}\nuntil test -f done; do ${download}; url=${x86}; done` },
       { run: `if test "$ARCH" = aarch64; ${guard}`, env: { ARCH: "$(uname -m)" } },
       { run: `ARCH='$(uname -m)'\nif test "$ARCH" = aarch64; ${guard}` },
@@ -1353,6 +1356,14 @@ await test(
       },
     ]);
     run(0);
+
+    const openLoops = Array.from({ length: 20 }, (_, i) => `v${i}=a; for _ in 1 2; do`).join(" ");
+    const closeLoops = Array.from(
+      { length: 20 },
+      (_, i) => `v${19 - i}=b; printf '%s\\n' "$v${19 - i}"; done;`,
+    ).join(" ");
+    workflow([{ run: `${openLoops} :; ${closeLoops}` }], "budget");
+    assert.match(run(1), /shell analysis exceeded 50000 AST visits/);
   },
 );
 

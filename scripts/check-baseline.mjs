@@ -612,7 +612,8 @@ const sameValues = (a, b) => a.size === b.size && [...a].every(([k, v]) => sameV
 function checkHomeCommands(script, env, loc) {
   const stepEnv = new Map(env);
   let values = new Map(env);
-  let loopDepth = 0;
+  let visits = 0;
+  const maxVisits = 50_000;
   /** @type {Map<string, Value | undefined> | undefined} */
   let locals;
   /** @param {SyntaxNode} branch @param {boolean} [isolated] */
@@ -843,28 +844,26 @@ function checkHomeCommands(script, env, loc) {
 
   /** @param {SyntaxNode} node */
   function visitLoop(node) {
-    const outer = loopDepth === 0;
-    loopDepth += 1;
-    try {
-      forEachChild(node, (child) => {
-        if ("body" in node && child === node.body) {
-          const before = values;
-          const firstPass = branchValues(child);
-          mergeValues([before, firstPass]);
-          if (outer && !sameValues(before, values)) {
-            mergeValues([before, firstPass, branchValues(child)]);
-          }
-        } else {
-          visit(child);
+    forEachChild(node, (child) => {
+      if ("body" in node && child === node.body) {
+        const before = values;
+        const firstPass = branchValues(child);
+        mergeValues([before, firstPass]);
+        if (!sameValues(before, values)) {
+          mergeValues([before, firstPass, branchValues(child)]);
         }
-      });
-    } finally {
-      loopDepth -= 1;
-    }
+      } else {
+        visit(child);
+      }
+    });
   }
 
   /** @param {SyntaxNode} node */
   function visit(node) {
+    visits += 1;
+    if (visits > maxVisits) {
+      throw new Error(`${loc}: shell analysis exceeded ${maxVisits} AST visits`);
+    }
     if (node.type === "If") {
       visitIf(node);
     } else if (node.type === "Case") {
