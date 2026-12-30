@@ -1,21 +1,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
+import path, { posix } from "node:path";
 import { forEachChild, parse as parseShell } from "unbash";
 import { parse } from "yaml";
-import { checkQuality, inventory } from "./check-quality.mjs";
+import { checkQuality, defaultCheckTimeoutMs, inventory } from "./check-quality.mjs";
 import * as c from "./common.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
-/** @import { Case, Command, CompoundList, If, SyntaxNode, Word, WordPart } from "unbash" */
+/** @import { Case, Command, If, PipelineNode, SyntaxNode, Word, WordPart } from "unbash" */
 
-// Static configuration jobs normally complete in about one minute.
-export const DEFAULT_COMMAND_TIMEOUT_MS = 300_000;
+export const DEFAULT_COMMAND_TIMEOUT_MS = defaultCheckTimeoutMs;
 // Rust CI takes about 4–7 minutes; leave 5 minutes in the baseline job for setup and reporting.
 export const RUST_CLIPPY_TIMEOUT_MS = 1_200_000;
 const usage =
   "Usage: node scripts/check-baseline.mjs\n\nOptions:\n  -h, --help  Show this help message\n";
-const errMsg = (/** @type {unknown} */ e) => (e instanceof Error ? e.message : String(e));
 const envTool = (/** @type {string} */ k, /** @type {string} */ d, v = process.env[k]?.trim()) =>
   c.present(v) ? v : d;
 const shellcheck = envTool("SHELLCHECK", "shellcheck");
@@ -36,6 +34,13 @@ async function run(
     report.error(res.stderr);
   }
   if (res.error !== undefined) {
+    if (res.signal !== null) {
+      const detail =
+        "killed" in res.error && res.error.killed === true
+          ? `timed out after ${timeout} ms (${res.signal})`
+          : `terminated by ${res.signal}`;
+      throw new Error(`${cmd} ${detail}`, { cause: res.error });
+    }
     throw res.error;
   }
   if (res.status !== 0) {
@@ -46,13 +51,14 @@ async function run(
 
 /** @param {string} file */
 function parseYamlRecord(file) {
+  const source = fs.readFileSync(file, "utf8");
   try {
-    return c.readRecord(parse(fs.readFileSync(file, "utf8")), `${file}: expected a YAML mapping`);
+    return c.readRecord(parse(source), `${file}: expected a YAML mapping`);
   } catch (error) {
     if (error instanceof assert.AssertionError) {
       throw error;
     }
-    throw new Error(`${file}: invalid YAML: ${errMsg(error)}`, { cause: error });
+    throw new Error(`${file}: invalid YAML: ${c.errorMessage(error)}`, { cause: error });
   }
 }
 
@@ -62,9 +68,14 @@ const readRecords = (value, loc) =>
     .readArray(value, `${loc}: expected a list`)
     .map((item, i) => c.readRecord(item, `${loc} step ${i + 1}: expected a mapping`));
 
-/** @param {string} file @param {Reporter} report */
-async function checkComposite(file, report) {
-  const runs = c.readRecord(parseYamlRecord(file).runs, `${file}: missing runs`);
+/** @typedef {typeof parseYamlRecord} ReadYamlRecord */
+
+/** @param {string} raw */
+const stepShellName = (raw) => posix.basename(raw.trim().split(/\s+/)[0] ?? "");
+
+/** @param {string} file @param {Reporter} report @param {ReadYamlRecord} yaml */
+async function checkComposite(file, report, yaml) {
+  const runs = c.readRecord(yaml(file).runs, `${file}: missing runs`);
   if (runs.using !== "composite") {
     return;
   }
@@ -73,7 +84,7 @@ async function checkComposite(file, report) {
       continue;
     }
     const loc = `${file}: step ${i + 1}`;
-    const shell = c.string(step.shell, `${loc}: missing step shell`).trim().split(/\s+/)[0];
+    const shell = stepShellName(c.string(step.shell, `${loc}: missing step shell`));
     if (shell === "bash" || shell === "sh") {
       report.log(loc);
       const input = c
@@ -108,7 +119,9 @@ function parseRunnerJson(list, loc) {
   try {
     return /** @type {unknown} */ (JSON.parse(list));
   } catch (e) {
-    throw new Error(`${loc}: invalid runs-on fromJSON expression: ${errMsg(e)}`, { cause: e });
+    throw new Error(`${loc}: invalid runs-on fromJSON expression: ${c.errorMessage(e)}`, {
+      cause: e,
+    });
   }
 }
 
@@ -177,18 +190,60 @@ function guardConjuncts(text) {
   return conjuncts;
 }
 
-/** @param {string} text */
-const shellSource = (text) =>
-  text
-    .replaceAll(/\$\{\{\s*runner\.arch\s*\}\}/gi, "${RUNNER_ARCH}")
-    .replaceAll(/\$\{\{\s*env\.(\w+)\s*\}\}/gi, "$${$1}")
-    .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
+const workflowExpression = /\$\{\{(?:\s*(runner\.arch|env\.(\w+))\s*|.*?)\}\}/gis;
+
+/** @param {string} text @param {string} loc */
+function shellSource(text, loc) {
+  const quoted = new Set();
+  /** @param {SyntaxNode} node */
+  function findSingleQuotes(node) {
+    if (node.type === "SingleQuoted") {
+      for (const { index } of text.slice(node.pos, node.end).matchAll(workflowExpression)) {
+        quoted.add(node.pos + index);
+      }
+    }
+    forEachChild(node, findSingleQuotes);
+  }
+  if (
+    text.includes("'") &&
+    [...text.matchAll(workflowExpression)].some((match) => match[1] !== undefined)
+  ) {
+    // Keep offsets while letting unbash distinguish quotes from apostrophes in comments and strings.
+    findSingleQuotes(
+      parseShellChecked(
+        text.replaceAll(workflowExpression, (s) => "_".repeat(s.length)),
+        loc,
+      ),
+    );
+  }
+  return text.replaceAll(
+    workflowExpression,
+    (
+      _,
+      /** @type {string | undefined} */ context,
+      /** @type {string | undefined} */ name,
+      /** @type {number} */ offset,
+    ) => {
+      if (context === undefined) {
+        return "EXPRESSION";
+      }
+      const expansion = `\${${name ?? "RUNNER_ARCH"}}`;
+      return quoted.has(offset) ? `'"${expansion}"'` : expansion;
+    },
+  );
+}
 
 // Workflow scripts are trusted repository files; track definite single-string values directly
 // and reject variables that diverge across non-architecture branches at download/Docker sinks.
 /** @typedef {{ readonly prefix: string, readonly platform: boolean }} BranchedValue */
-/** @typedef {string | BranchedValue} Value */
+/** @typedef {{ readonly arm64: string }} ArchitectureProbe */
+/** @typedef {string | BranchedValue | ArchitectureProbe} Value */
 /** @typedef {Map<string, Value>} Values */
+
+const runnerArchitecture = { arm64: "ARM64" };
+const machineArchitecture = { arm64: "aarch64" };
+const debianArchitecture = { arm64: "arm64" };
+const architectureCommand = /^\$\(\s*(?:uname\s+-m|arch|dpkg\s+--print-architecture)\s*\)$/;
 
 /** @param {string} prefix @param {boolean} [platform] @returns {BranchedValue} */
 const branchedValue = (prefix, platform = false) => ({
@@ -216,8 +271,8 @@ function variableReference(part) {
   if (operation === undefined) {
     return { name, fallback: undefined };
   }
-  if (operation.type === "Default" && operation.operator === ":-") {
-    return { name, fallback: operation.operand };
+  if (operation.type === "Default" && (operation.operator === "-" || operation.operator === ":-")) {
+    return { name, fallback: operation.operand, emptyIsUnset: operation.operator === ":-" };
   }
   return;
 }
@@ -228,52 +283,67 @@ const unquote = (part) =>
 /** @param {WordPart} part */
 const partText = (part) => ("value" in part ? part.value : part.text);
 
-/** @param {Value} value */
+const amd64Platform = /^linux\/(?:amd64(?:\/v\d+)?|x86_64)$/i;
+/** @param {string} arg */
+const isAmd64PlatformOption = (arg) =>
+  arg.startsWith("--platform=") && amd64Platform.test(arg.slice("--platform=".length));
+
+/** @param {string | BranchedValue} value */
 const isPlatformFlag = (value) =>
-  (typeof value !== "string" && value.platform) ||
-  value === "--platform=linux/amd64" ||
-  value === "--platform";
+  typeof value === "string"
+    ? value === "--platform" || isAmd64PlatformOption(value)
+    : value.platform;
+
+/** @param {Value} value */
+const shellArgument = (value) =>
+  typeof value !== "string" && "arm64" in value ? value.arm64 : value;
 
 /** @param {WordPart} part @param {Values} values @returns {Value} */
 function expandPart(part, values) {
+  if (part.type === "CommandExpansion" && architectureCommand.test(part.text)) {
+    return part.text.includes("dpkg") ? debianArchitecture : machineArchitecture;
+  }
   const ref = variableReference(part);
   if (ref === undefined) {
     return partText(part);
   }
-  const bound = values.get(ref.name);
-  if (bound === undefined || bound === "") {
-    return ref.fallback === undefined ? (bound ?? part.text) : expandWord(ref.fallback, values);
+  const bound =
+    values.get(ref.name) ?? (ref.name === "RUNNER_ARCH" ? runnerArchitecture : undefined);
+  if (ref.fallback === undefined) {
+    return bound ?? part.text;
   }
-  if (typeof bound !== "string" && ref.fallback !== undefined) {
-    return isPlatformFlag(expandWord(ref.fallback, values))
+  if (bound === undefined || (bound === "" && ref.emptyIsUnset)) {
+    return expandWord(ref.fallback, values);
+  }
+  if (typeof bound !== "string" && "prefix" in bound) {
+    return isPlatformFlag(shellArgument(expandWord(ref.fallback, values)))
       ? branchedValue(bound.prefix, true)
       : bound;
   }
   return bound;
 }
 
+/** @param {Value} left @param {Value} right @returns {Value} */
+function appendValue(left, right) {
+  if (left === "" || right === "") {
+    return left === "" ? right : left;
+  }
+  const a = shellArgument(left);
+  const b = shellArgument(right);
+  if (typeof a !== "string") {
+    return branchedValue(a.prefix, a.platform || (typeof b !== "string" && b.platform));
+  }
+  return typeof b === "string" ? a + b : branchedValue(a + b.prefix, b.platform);
+}
+
 /** @param {Word} word @param {Values} values @returns {Value} */
 function expandWord(word, values) {
-  if (word.parts === undefined) {
-    return word.value;
+  /** @type {Value} */
+  let value = "";
+  for (const part of word.parts?.flatMap(unquote) ?? []) {
+    value = appendValue(value, expandPart(part, values));
   }
-  /** @type {string[]} */
-  const text = [];
-  /** @type {string | undefined} */
-  let prefix;
-  let platform = false;
-  for (const part of word.parts.flatMap(unquote)) {
-    const piece = expandPart(part, values);
-    if (typeof piece === "string") {
-      if (prefix === undefined) {
-        text.push(piece);
-      }
-    } else {
-      prefix ??= text.join("") + piece.prefix;
-      platform ||= piece.platform;
-    }
-  }
-  return prefix === undefined ? text.join("") : branchedValue(prefix, platform);
+  return word.parts === undefined ? word.value : value;
 }
 
 /** @param {string} text */
@@ -291,19 +361,11 @@ function caseGlobPattern(word) {
     .join("");
 }
 
-const probe =
-  /^(?:\$\(\s*(?:uname\s+-m|arch|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
-/** @param {string} selector */
-function arm64For(selector) {
-  if (selector.includes("RUNNER_ARCH")) {
-    return "ARM64";
-  }
-  return selector.includes("dpkg") ? "arm64" : "aarch64";
-}
-
 // curl -O takes no value, unlike wget -O. A short option's value may be attached.
 const longDownloadOpt =
   /^--(?:header|referer|user-agent|data(?:-[\w-]+)?|output(?:-document|-file)?|post-data|body-data|cookie|proxy|request|form|json|url-query|proxy-header|write-out|dump-header|upload-file)$/;
+const curlLongDownloadOpt =
+  /^--(?:output-dir|max-time|connect-timeout|connect-to|form-string|oauth2-bearer|cacert|key|proto|proto-redir)$/;
 const x86UrlPattern =
   /^https?:\/\/[^/\s"'?#]+[/?#][^\s"']*(?<![a-z0-9])(?:x86_64|x86-64|amd64|x64)(?![a-z0-9])/i;
 
@@ -315,7 +377,8 @@ const shortDownloadOptChars = {
 /** @param {"curl" | "wget"} cmd @param {string} opt */
 const takesDownloadOpt = (cmd, opt) =>
   opt.startsWith("--")
-    ? longDownloadOpt.test(opt)
+    ? longDownloadOpt.test(opt) ||
+      (cmd === "wget" ? opt === "--base" : curlLongDownloadOpt.test(opt))
     : opt.search(shortDownloadOptChars[cmd]) === opt.length - 1;
 
 /** @param {"curl" | "wget"} cmd @param {string} prefix */
@@ -330,7 +393,7 @@ function attachedNonUrlOpt(cmd, prefix) {
   return prefix.startsWith("-") && prefix.search(shortDownloadOptChars[cmd]) >= 1;
 }
 
-/** @param {"curl" | "wget"} cmd @param {readonly Value[]} args */
+/** @param {"curl" | "wget"} cmd @param {readonly (string | BranchedValue)[]} args */
 function hasX86DownloadTarget(cmd, args) {
   let options = true;
   let skip = false;
@@ -388,13 +451,9 @@ function commandComparison(command) {
   return { left, operator: operator.value, right, negations };
 }
 
-/** @param {CompoundList} clause */
-function testComparison(clause) {
-  const [statement] = clause.commands;
-  if (clause.commands.length !== 1 || statement === undefined || statement.background === true) {
-    return;
-  }
-  let { command } = statement;
+/** @param {PipelineNode} pipeline */
+function testComparison(pipeline) {
+  let command = pipeline;
   let negations = 0;
   if (command.type === "Pipeline") {
     const [single] = command.commands;
@@ -431,18 +490,12 @@ function archOperand(word, values) {
     return;
   }
   const value = expandWord(word, values);
-  if (
-    typeof value !== "string" ||
-    (probe.test(value) && word.parts?.every((part) => part.type === "SingleQuoted") === true)
-  ) {
-    return;
-  }
-  return value;
+  return typeof value === "string" || "arm64" in value ? value : undefined;
 }
 
-/** @param {CompoundList} clause @param {Values} values */
-function architectureTest(clause, values) {
-  const comparison = testComparison(clause);
+/** @param {PipelineNode} command @param {Values} values */
+function architectureTest(command, values) {
+  const comparison = testComparison(command);
   if (comparison === undefined || !["=", "==", "!="].includes(comparison.operator)) {
     return;
   }
@@ -452,22 +505,24 @@ function architectureTest(clause, values) {
   if (a === undefined || b === undefined) {
     return;
   }
-  const [selector, architecture] = probe.test(a) ? [a, b] : [b, a];
-  if (!probe.test(selector) || !/^[A-Za-z0-9._-]+$/.test(architecture)) {
+  const [selector, architecture] = typeof a === "string" ? [b, a] : [a, b];
+  if (
+    typeof selector === "string" ||
+    typeof architecture !== "string" ||
+    !/^[A-Za-z0-9._-]+$/.test(architecture)
+  ) {
     return;
   }
-  return (
-    (arm64For(selector) === architecture) !== ((negations + Number(operator === "!=")) % 2 === 1)
-  );
+  return (selector.arm64 === architecture) !== ((negations + Number(operator === "!=")) % 2 === 1);
 }
 
 const sudoOptWithVal =
-  /^-(?:[^-ugCDhprtTU]*[ugCDhprtTU]|-(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user))$/;
+  /^-(?:[^-ugCDhprRtTU]*[ugCDhprRtTU]|-(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user|chroot))$/;
 const envOptWithVal =
-  /^-(?:[^-uC]*[uC]|-(?:unset|chdir|block-signal|default-signal|ignore-signal|argv0))$/;
+  /^-(?:[^-auC]*[auC]|-(?:unset|chdir|block-signal|default-signal|ignore-signal|argv0))$/;
 const commandNames = new Set(["curl", "wget", "docker", "sudo", "env", "command"]);
 
-/** @param {string} wrapper @param {Value[]} args */
+/** @param {string} wrapper @param {(string | BranchedValue)[]} args */
 function stripWrapper(wrapper, args) {
   const takesValue = wrapper === "sudo" ? sudoOptWithVal : envOptWithVal;
   while (typeof args[0] === "string" && args[0].startsWith("-")) {
@@ -485,14 +540,17 @@ function stripWrapper(wrapper, args) {
     }
   }
   if (wrapper !== "command") {
-    while (typeof args[0] === "string" && /^[A-Za-z_]\w*=/.test(args[0])) {
+    while (
+      args[0] !== undefined &&
+      /^[A-Za-z_]\w*=/.test(typeof args[0] === "string" ? args[0] : args[0].prefix)
+    ) {
       args.shift();
     }
   }
   return true;
 }
 
-/** @param {string} name @param {Value[]} args */
+/** @param {string} name @param {(string | BranchedValue)[]} args */
 function unwrapExecution(name, args) {
   let command = name;
   while (command === "sudo" || command === "env" || command === "command") {
@@ -508,17 +566,15 @@ function unwrapExecution(name, args) {
   return { command, args };
 }
 
-/** @param {readonly Value[]} args */
+/** @param {readonly (string | BranchedValue)[]} args */
 function selectsAmd64Platform(args) {
   const end = args.indexOf("--");
   const flags = end < 0 ? args : args.slice(0, end);
   return flags.some((arg, i) => {
     const next = flags[i + 1];
-    return (
-      arg === "--platform=linux/amd64" ||
-      (typeof arg !== "string" && arg.platform) ||
-      (arg === "--platform" && (next === "linux/amd64" || typeof next !== "string"))
-    );
+    return arg === "--platform"
+      ? typeof next !== "string" || amd64Platform.test(next)
+      : isPlatformFlag(arg);
   });
 }
 
@@ -528,7 +584,9 @@ function parseShellChecked(source, loc) {
   try {
     parsed = parseShell(source);
   } catch (error) {
-    throw new Error(`${loc}: failed to parse shell script: ${errMsg(error)}`, { cause: error });
+    throw new Error(`${loc}: failed to parse shell script: ${c.errorMessage(error)}`, {
+      cause: error,
+    });
   }
   if (parsed.errors !== undefined && parsed.errors.length > 0) {
     throw new Error(`${loc}: shell parse error: ${parsed.errors[0]?.message ?? "invalid"}`);
@@ -539,13 +597,20 @@ function parseShellChecked(source, loc) {
 /** @param {string} script @param {Values} env @param {string} loc */
 function checkHomeCommands(script, env, loc) {
   let values = env;
-  /** @param {CompoundList} branch */
-  function branchValues(branch) {
+  /** @type {Map<string, Value | undefined> | undefined} */
+  let locals;
+  /** @param {SyntaxNode} branch @param {boolean} [isolated] */
+  function branchValues(branch, isolated = false) {
     const before = values;
+    const savedLocals = locals;
     values = new Map(before);
+    if (isolated && locals !== undefined) {
+      locals = new Map(locals);
+    }
     visit(branch);
     const after = values;
     values = before;
+    locals = savedLocals;
     return after;
   }
 
@@ -553,34 +618,73 @@ function checkHomeCommands(script, env, loc) {
   function mergeValues(branches) {
     values = new Map();
     for (const name of new Set(branches.flatMap((branch) => [...branch.keys()]))) {
-      const vals = branches.map((branch) => branch.get(name) ?? "");
+      const vals = branches.map((branch) => branch.get(name));
       const [first] = vals;
       if (first !== undefined && vals.every((val) => val === first)) {
         values.set(name, first);
       } else {
-        values.set(name, branchedValue("", vals.some(isPlatformFlag)));
+        values.set(
+          name,
+          branchedValue(
+            "",
+            vals.some((v) => v !== undefined && isPlatformFlag(shellArgument(v))),
+          ),
+        );
       }
     }
+  }
+
+  /** @param {Case["items"]} items @param {string[][]} patterns @param {string} arm64 */
+  function visitMatchingCase(items, patterns, arm64) {
+    let fallthrough = false;
+    let matched = false;
+    for (const [i, item] of items.entries()) {
+      if (!fallthrough && patterns[i]?.some((p) => path.matchesGlob(arm64, p)) !== true) {
+        continue;
+      }
+      matched = true;
+      visit(item.body);
+      fallthrough = item.terminator === ";&";
+      if (!fallthrough && item.terminator !== ";;&") {
+        break;
+      }
+    }
+    return matched;
   }
 
   /** @param {Case} node */
   function visitCase(node) {
     const selector = archOperand(node.word, values);
     const patterns = node.items.map((item) => item.pattern.map(caseGlobPattern));
-    if (selector !== undefined && probe.test(selector)) {
-      const arm = arm64For(selector);
-      const index = patterns.findIndex((group) => group.some((p) => path.matchesGlob(arm, p)));
-      const branch = node.items[index];
-      if (branch !== undefined) {
-        visit(branch.body);
-        return;
-      }
-      // Still check architecture cases that failed to provide an ARM arm.
+    if (
+      typeof selector === "object" &&
+      !patterns.flat().some((p) => /\[\[:[a-z]+:\]\]/.test(p)) &&
+      visitMatchingCase(node.items, patterns, selector.arm64)
+    ) {
+      return;
     }
-    mergeValues([
-      ...node.items.map((item) => branchValues(item.body)),
-      ...(patterns.some((group) => group.includes("*")) ? [] : [values]),
-    ]);
+    // Still check architecture cases that failed to provide an ARM arm.
+    const before = values;
+    let retest = before;
+    /** @type {Values | undefined} */
+    let fallthrough;
+    const exits = [];
+    for (const item of node.items) {
+      mergeValues(fallthrough === undefined ? [retest] : [retest, fallthrough]);
+      visit(item.body);
+      fallthrough = item.terminator === ";&" ? values : undefined;
+      if (fallthrough === undefined) {
+        exits.push(values);
+      }
+      if (item.terminator === ";;&") {
+        mergeValues([retest, values]);
+        retest = values;
+      }
+    }
+    if (fallthrough !== undefined) {
+      exits.push(fallthrough);
+    }
+    mergeValues(patterns.some((group) => group.includes("*")) ? exits : [...exits, before]);
   }
 
   /** @param {If} node */
@@ -588,10 +692,15 @@ function checkHomeCommands(script, env, loc) {
     const branches = [];
     for (const clause of [node, ...node.elif]) {
       visit(clause.clause);
+      const [statement] = clause.clause.commands;
       const target =
-        node.else === undefined && node.elif.length === 0
+        (node.else === undefined && node.elif.length === 0) ||
+        clause.clause.commands.length !== 1 ||
+        statement?.background === true ||
+        statement === undefined ||
+        statement.command.type === "AndOr"
           ? undefined
-          : architectureTest(clause.clause, values);
+          : architectureTest(statement.command, values);
       if (target !== false) {
         branches.push(branchValues(clause.then));
       }
@@ -606,6 +715,26 @@ function checkHomeCommands(script, env, loc) {
     mergeValues([...branches, values]);
   }
 
+  /** @param {import("unbash").AndOr} node */
+  function visitAndOr(node) {
+    /** @type {boolean | undefined} */
+    let status;
+    for (const [i, command] of node.commands.entries()) {
+      const required = node.operators[i - 1] === "&&";
+      if (status !== undefined && status !== required) {
+        continue;
+      }
+      const conditional = i > 0 && status === undefined;
+      if (conditional) {
+        mergeValues([values, branchValues(command)]);
+      } else {
+        visit(command);
+      }
+      const result = architectureTest(command, values);
+      status = conditional && result === required ? undefined : result;
+    }
+  }
+
   /** @param {Command} node */
   function checkCommand(node) {
     const name = path.basename(node.name?.value ?? "");
@@ -614,7 +743,9 @@ function checkHomeCommands(script, env, loc) {
     }
     const invocation = unwrapExecution(
       name,
-      node.args.map((arg) => (arg.type === "Word" ? expandWord(arg, values) : arg.text)),
+      node.args.map((arg) =>
+        arg.type === "Word" ? shellArgument(expandWord(arg, values)) : arg.text,
+      ),
     );
     if (invocation === undefined) {
       return;
@@ -629,38 +760,112 @@ function checkHomeCommands(script, env, loc) {
     }
   }
 
+  /** @param {Command} node @param {string} name */
+  function visitCommand(node, name) {
+    checkCommand(node);
+    const declarations = ["export", "readonly", "declare", "typeset", "local"].includes(name)
+      ? node.args
+      : [];
+    const local =
+      name === "local" ||
+      (["declare", "typeset"].includes(name) &&
+        !declarations.some((arg) => arg.type === "Word" && /^-[A-Za-z]*g/.test(arg.value)));
+    forEachChild(node, (child) => {
+      if (child.type === "Assignment" && !declarations.includes(child)) {
+        forEachChild(child, visit);
+        return;
+      }
+      if (
+        local &&
+        locals !== undefined &&
+        (child.type === "Assignment" || child.type === "Word") &&
+        declarations.includes(child)
+      ) {
+        const key = child.type === "Assignment" ? child.name : child.value;
+        if (variableName.test(key)) {
+          if (!locals.has(key)) {
+            locals.set(key, values.get(key));
+          }
+          if (child.type === "Word" && name === "local") {
+            values.delete(key);
+          }
+        }
+      }
+      visit(child);
+    });
+  }
+
+  /** @param {import("unbash").Function} node */
+  function visitFunction(node) {
+    const outer = locals;
+    locals = new Map();
+    visit(node.body);
+    for (const [name, value] of locals) {
+      if (value === undefined) {
+        values.delete(name);
+      } else {
+        values.set(name, value);
+      }
+    }
+    locals = outer;
+  }
+
+  /** @param {SyntaxNode} node */
+  function visitSimple(node) {
+    if (node.type === "Command" && node.name !== undefined) {
+      visitCommand(node, node.name.value);
+      return;
+    }
+    if (node.type === "Assignment" && node.index === undefined && node.value.type === "Word") {
+      const value = expandWord(node.value, values);
+      values.set(
+        node.name,
+        node.append === true ? appendValue(values.get(node.name) ?? "", value) : value,
+      );
+    }
+    forEachChild(node, visit);
+  }
+
   /** @param {SyntaxNode} node */
   function visit(node) {
     if (node.type === "If") {
       visitIf(node);
     } else if (node.type === "Case") {
       visitCase(node);
-    } else if (node.type === "Command" && node.name !== undefined) {
-      checkCommand(node);
-      const declarations = ["export", "readonly"].includes(node.name.value) ? node.args : [];
-      forEachChild(node, (child) =>
-        child.type === "Assignment" && !declarations.includes(child)
-          ? forEachChild(child, visit)
-          : visit(child),
-      );
+    } else if (node.type === "AndOr") {
+      visitAndOr(node);
+    } else if (node.type === "Function") {
+      visitFunction(node);
+    } else if (
+      node.type === "Subshell" ||
+      node.type === "CommandExpansion" ||
+      node.type === "ProcessSubstitution" ||
+      (node.type === "Pipeline" && node.commands.length > 1)
+    ) {
+      forEachChild(node, (child) => branchValues(child, true));
+    } else if (
+      node.type === "For" ||
+      node.type === "ArithmeticFor" ||
+      node.type === "While" ||
+      node.type === "Select"
+    ) {
+      forEachChild(node, (child) => {
+        if (child === node.body) {
+          mergeValues([values, branchValues(child)]);
+        } else {
+          visit(child);
+        }
+      });
     } else {
-      if (
-        node.type === "Assignment" &&
-        node.append !== true &&
-        node.index === undefined &&
-        node.value.type === "Word"
-      ) {
-        values.set(node.name, expandWord(node.value, values));
-      }
-      forEachChild(node, visit);
+      visitSimple(node);
     }
   }
 
-  visit(parseShellChecked(shellSource(script), loc));
+  visit(parseShellChecked(shellSource(script, loc), loc));
 }
 
-/** @param {string} uses @param {Map<string, unknown>} env @param {string} loc @param {Set<string>} visited */
-function checkLocalAction(uses, env, loc, visited) {
+/** @param {string} uses @param {Map<string, unknown>} env @param {string} loc @param {Set<string>} visited @param {ReadYamlRecord} yaml */
+function checkLocalAction(uses, env, loc, visited, yaml) {
   const dir = path.resolve(uses);
   const rel = path.relative("", dir);
   const outside = rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
@@ -672,27 +877,51 @@ function checkLocalAction(uses, env, loc, visited) {
   if (actionFile === undefined || visited.has(actionFile)) {
     return;
   }
-  const runs = c.readRecord(parseYamlRecord(actionFile).runs, `${actionFile}: missing runs`);
+  const runs = c.readRecord(yaml(actionFile).runs, `${actionFile}: missing runs`);
   if (runs.using === "composite") {
     const steps = readRecords(runs.steps, `${actionFile}: runs.steps`);
     checkStepsArchitecture(
       steps,
       env,
       `${loc} -> ${actionFile}`,
-      true,
+      "",
       new Set(visited).add(actionFile),
+      yaml,
     );
   }
 }
 
 /** @param {Map<string, unknown>} env */
 function envToValues(env) {
-  const pairs = [...env].filter((e) => typeof e[1] === "string");
-  return new Map(pairs.map(([k, v]) => [k, shellSource(String(v))]));
+  /** @param {string} key @param {Set<string>} active @returns {Value} */
+  function resolve(key, active) {
+    const raw = env.get(key);
+    if (typeof raw !== "string" || active.has(key)) {
+      return "";
+    }
+    active.add(key);
+    /** @type {Value} */
+    let value = "";
+    let start = 0;
+    for (const match of raw.matchAll(workflowExpression)) {
+      const [text, context, name] = match;
+      const replacement = context === undefined ? "EXPRESSION" : runnerArchitecture;
+      const expanded = name === undefined ? replacement : resolve(name, active);
+      value = appendValue(appendValue(value, raw.slice(start, match.index)), expanded);
+      start = match.index + text.length;
+    }
+    active.delete(key);
+    return appendValue(value, raw.slice(start));
+  }
+  return new Map(
+    [...env].flatMap(([key, raw]) =>
+      typeof raw === "string" ? [[key, resolve(key, new Set())]] : [],
+    ),
+  );
 }
 
-/** @param {readonly Record<string, unknown>[]} steps @param {Map<string, unknown>} baseEnv @param {string} parentLoc @param {boolean} requireBash @param {Set<string>} visited */
-function checkStepsArchitecture(steps, baseEnv, parentLoc, requireBash, visited) {
+/** @param {readonly Record<string, unknown>[]} steps @param {Map<string, unknown>} baseEnv @param {string} parentLoc @param {string} defaultShell @param {Set<string>} visited @param {ReadYamlRecord} yaml */
+function checkStepsArchitecture(steps, baseEnv, parentLoc, defaultShell, visited, yaml) {
   for (const [i, step] of steps.entries()) {
     if (typeof step.if === "string" && isX64StepGuard(step.if)) {
       continue;
@@ -700,19 +929,27 @@ function checkStepsArchitecture(steps, baseEnv, parentLoc, requireBash, visited)
     const env = new Map([...baseEnv, ...(c.isRecord(step.env) ? Object.entries(step.env) : [])]);
     const loc = `${parentLoc} step ${i + 1}`;
     if (typeof step.run === "string") {
-      const shell = typeof step.shell === "string" ? step.shell.trim().split(/\s+/)[0] : undefined;
-      if (!requireBash || shell === "bash" || shell === "sh") {
+      const shell = typeof step.shell === "string" ? stepShellName(step.shell) : defaultShell;
+      if (shell === "bash" || shell === "sh") {
         checkHomeCommands(step.run, envToValues(env), loc);
       }
     } else if (typeof step.uses === "string") {
-      checkLocalAction(step.uses, env, loc, visited);
+      checkLocalAction(step.uses, env, loc, visited, yaml);
     }
   }
 }
 
-/** @param {string} file */
-function checkRunnerArchitecture(file) {
-  const workflow = parseYamlRecord(file);
+/** @param {Record<string, unknown>} config */
+function defaultRunShell({ defaults }) {
+  const config = c.isRecord(defaults) ? defaults.run : undefined;
+  return c.isRecord(config) && typeof config.shell === "string"
+    ? stepShellName(config.shell)
+    : undefined;
+}
+
+/** @param {string} file @param {ReadYamlRecord} yaml */
+function checkRunnerArchitecture(file, yaml) {
+  const workflow = yaml(file);
   for (const [id, job] of Object.entries(c.readRecord(workflow.jobs, `${file}: missing jobs`))) {
     const jobLoc = `${file}: ${id}`;
     if (!c.isRecord(job) || !neutralHomeRunner(job["runs-on"], jobLoc)) {
@@ -720,17 +957,18 @@ function checkRunnerArchitecture(file) {
     }
     const env = new Map([workflow.env, job.env].filter(c.isRecord).flatMap(Object.entries));
     const steps = readRecords(job.steps, `${jobLoc}: steps`);
-    checkStepsArchitecture(steps, env, jobLoc, false, new Set());
+    const shell = defaultRunShell(job) ?? defaultRunShell(workflow) ?? "bash";
+    checkStepsArchitecture(steps, env, jobLoc, shell, new Set(), yaml);
   }
 }
 
 // actionlint 1.7.12 cannot validate queue: https://github.com/rhysd/actionlint/issues/657
-/** @param {string} file */
-function validatedQueue(file) {
+/** @param {string} file @param {ReadYamlRecord} yaml */
+function validatedQueue(file, yaml) {
   if (file !== ".github/workflows/npm-version.yml" && file !== ".github/workflows/pi-canary.yml") {
     return false;
   }
-  const { concurrency, jobs } = parseYamlRecord(file);
+  const { concurrency, jobs } = yaml(file);
   const ok =
     c.isRecord(concurrency) &&
     concurrency.queue === "max" &&
@@ -743,21 +981,39 @@ function validatedQueue(file) {
 
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkShell(files, report) {
+  /** @type {Map<string, ReturnType<ReadYamlRecord>>} */
+  const parsed = new Map();
+  /** @type {ReadYamlRecord} */
+  const yaml = (file) => {
+    const record = parsed.get(file) ?? parseYamlRecord(file);
+    parsed.set(file, record);
+    return record;
+  };
   const scripts = files.filter(shellScript);
   const actions = files.filter((p) => /(?:^|\/)action\.ya?ml$/.test(p));
   /** @type {((o: Reporter) => Promise<unknown>)[]} */
-  const tasks = actions.map((f) => (o) => checkComposite(f, o));
+  const tasks = actions.map((f) => (o) => checkComposite(f, o, yaml));
   if (scripts.length > 0) {
     tasks.push((o) => run(o, shellcheck, ["--", ...scripts]));
   }
   const workflows = files.filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f));
+  for (const file of workflows) {
+    tasks.push(async (o) => {
+      try {
+        checkRunnerArchitecture(file, yaml);
+        return true;
+      } catch (error) {
+        o.errorLine(c.errorMessage(error));
+        return false;
+      }
+    });
+  }
   if (workflows.length > 0) {
     tasks.push(async (o) => {
-      workflows.forEach(checkRunnerArchitecture);
       await run(o, shellcheck, ["--version"]);
       const ignoreWf = 'property "workflow_(sha|repository)" is not defined';
       const base = ["-shellcheck", shellcheck, "-ignore", ignoreWf];
-      const queued = workflows.filter(validatedQueue);
+      const queued = workflows.filter((file) => validatedQueue(file, yaml));
       const strict = workflows.filter((f) => !queued.includes(f));
       if (strict.length > 0) {
         await run(o, actionlint, [...base, ...strict]);
@@ -768,7 +1024,10 @@ async function checkShell(files, report) {
       }
     });
   }
-  await c.concurrently(report, tasks);
+  const results = await c.concurrently(report, tasks);
+  if (results.includes(false)) {
+    throw new Error("Workflow architecture checks failed");
+  }
 }
 
 /** @param {readonly string[]} files @param {Reporter} report */
@@ -797,7 +1056,7 @@ async function main(args) {
       process.stdout.write(usage);
     } else {
       const first = args[0] ?? "";
-      const isFlag = first.startsWith("-");
+      const isFlag = first.startsWith("-") && first !== "--help" && first !== "-h";
       const detail = isFlag
         ? `Unknown option: ${first}`
         : `Unexpected arguments: ${args.join(" ")}`;
@@ -831,7 +1090,7 @@ async function main(args) {
   try {
     await c.concurrently(c.consoleReporter, tasks);
   } catch (e) {
-    process.stderr.write(`${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`);
+    process.stderr.write(`${c.errorMessage(e)}\n`);
     process.exitCode = 1;
   }
   if (!quality.passed) {
