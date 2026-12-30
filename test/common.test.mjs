@@ -1107,6 +1107,18 @@ await test("stageSource stages nested repositories without their ignored worktre
   assert.equal(readFileSync(join(staged, "tracked"), "utf8"), "updated");
   assert.equal(readFileSync(join(staged, "visible"), "utf8"), "untracked content");
   assert.equal(existsSync(join(staged, "private")), false);
+
+  // Escaping symlink inside nested .git/ must fail before invoking Git on nested.
+  const externalConfig = join(dirname(source), "external-config");
+  writeFileSync(externalConfig, "[broken\n");
+  rmSync(join(nested, ".git/config"));
+  symlinkSync("../../../external-config", join(nested, ".git/config"));
+  const rejectedTarget = join(dirname(target), "rejected-nested");
+  assert.throws(
+    () => stageSource(source, rejectedTarget),
+    /Staged symlink \.git\/config escapes the staged checkout/,
+  );
+  assert.equal(existsSync(rejectedTarget), false);
 });
 
 await test("stageSource preserves valid internal symlinks and dangling links after validating chains", (t) => {

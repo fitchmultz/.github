@@ -826,6 +826,8 @@ function stageDirectory(src, dest) {
   if (gitStat === undefined) {
     return;
   }
+  // Validate nested .git metadata symlinks before copying or invoking Git on src.
+  validateStagedSymlinks(realpathSync(src), realpathSync(git));
   cpSync(git, join(dest, ".git"), { recursive: true, verbatimSymlinks: true });
   for (const nested of worktreePaths(src)) {
     if (nested !== "./") {
@@ -940,9 +942,9 @@ function resolveStagedSymlink(root, link, resolved) {
   }
 }
 
-/** @param {string} root */
-function validateStagedSymlinks(root) {
-  const directories = [root];
+/** @param {string} root @param {string} [start] */
+function validateStagedSymlinks(root, start = root) {
+  const directories = [start];
   /** @type {Map<string, string>} */
   const resolved = new Map();
   while (directories.length > 0) {
