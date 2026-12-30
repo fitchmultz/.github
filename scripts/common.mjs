@@ -17,6 +17,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -735,11 +736,16 @@ function stageEntry(source, target, file) {
     return;
   }
   stageParents(target, path, true);
+  if (srcStat.isSymbolicLink()) {
+    // Copy the link itself without resolving dangling targets or cycles before validation.
+    rmSync(dest, { recursive: true, force: true });
+    symlinkSync(readlinkSync(src), dest);
+    return;
+  }
   const destStat = lstatSync(dest, { throwIfNoEntry: false });
   if (
     destStat &&
     (destStat.isSymbolicLink() ||
-      srcStat.isSymbolicLink() ||
       destStat.isDirectory() !== srcStat.isDirectory() ||
       destStat.isFile() !== srcStat.isFile())
   ) {
