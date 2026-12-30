@@ -41,8 +41,10 @@ const levelTwo = /^ {0,3}##[ \t]+/;
 const regularGitMode = /^100(?:644|755)$/;
 const rawDiffHeader = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADM])$/;
 const quotePrefix = /^ {0,3}> ?/;
-const listMarker = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?= |$)/;
-const thematicBreak = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,})$/;
+const listMarker = /^ {0,3}(?:[-*+]|(\d{1,9})[.)])(?= |$)/;
+const thematicBreak = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$/;
+const headingOrComment = /^ {0,3}(?:#{1,6}(?: |$)|<!--.*-->)/;
+const setextUnderline = /^ {0,3}(?:=+|-+) *$/;
 /** @typedef {"quote" | number} Container */
 
 /** @param {string} line */
@@ -76,8 +78,8 @@ function continueContainers(line, containers) {
   return { content, depth };
 }
 
-/** @param {string} line @param {Container[]} containers */
-function openContainers(line, containers) {
+/** @param {string} line @param {Container[]} containers @param {number} paragraphDepth */
+function openContainers(line, containers, paragraphDepth) {
   let content = line;
   for (;;) {
     const quote = quotePrefix.exec(content)?.[0];
@@ -86,11 +88,18 @@ function openContainers(line, containers) {
       content = content.slice(quote.length);
       continue;
     }
-    const marker = listMarker.exec(content)?.[0];
-    if (marker === undefined || thematicBreak.test(content)) {
+    const item = listMarker.exec(content);
+    if (item === null || thematicBreak.test(content)) {
       return content;
     }
+    const [marker, start] = item;
     const rest = content.slice(marker.length);
+    if (
+      containers.length === paragraphDepth &&
+      (rest.trim() === "" || (start !== undefined && Number(start) !== 1))
+    ) {
+      return content;
+    }
     // One to four spaces separate marker and content; more starts indented code.
     const padding = /^ {1,4}(?=\S)/.exec(rest)?.[0].length ?? 1;
     containers.push(marker.length + padding);
@@ -101,7 +110,16 @@ function openContainers(line, containers) {
 /** @param {string} line */
 function lineFence(line) {
   const [, marker = "", tail = ""] = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
-  return { marker, tail };
+  const opens = marker !== "" && (!marker.startsWith("`") || !tail.includes("`"));
+  return { marker, tail, opens };
+}
+
+/** @param {string} line @param {boolean} continuing */
+function isParagraphLine(line, continuing) {
+  if (line.trim() === "" || headingOrComment.test(line) || thematicBreak.test(line)) {
+    return false;
+  }
+  return continuing ? !setextUnderline.test(line) : !line.startsWith("    ");
 }
 
 /** @param {string} text */
@@ -110,10 +128,13 @@ function* outsideFences(text) {
   const containers = [];
   /** @type {{marker:string, depth:number} | null} */
   let fence = null;
+  let paragraphDepth = -1;
   for (const { 0: line, index } of text.matchAll(/^[^\n]*/gm)) {
     // Expand tabs only for matching block prefixes. Keep the original line for the changelog.
     const { content, depth } = continueContainers(tabColumns(line), containers);
     containers.length = depth;
+    // Only a paragraph in the same container can block a list marker. A dedent can start a sibling.
+    const paragraph = paragraphDepth === depth ? depth : -1;
     if (fence !== null && depth < fence.depth) {
       // A fence ends with its container, but an unclosed fence at EOF is unsafe to append to.
       if (content.trim() === "") {
@@ -121,17 +142,22 @@ function* outsideFences(text) {
       }
       fence = null;
     }
-    const { marker, tail } = lineFence(
-      fence === null ? openContainers(content, containers) : content,
-    );
+    const block = fence === null ? openContainers(content, containers, paragraph) : content;
+    const { marker, tail, opens } = lineFence(block);
     if (fence !== null) {
       if (marker.startsWith(fence.marker) && tail.trim() === "") {
         fence = null;
       }
-    } else if (marker !== "" && (!marker.startsWith("`") || !tail.includes("`"))) {
+    } else if (opens) {
       fence = { marker, depth: containers.length };
-    } else if (containers.length === 0) {
-      yield { line, index };
+      paragraphDepth = -1;
+    } else {
+      paragraphDepth = isParagraphLine(block, paragraph === containers.length)
+        ? containers.length
+        : -1;
+      if (containers.length === 0) {
+        yield { line, index };
+      }
     }
   }
   assert.ok(fence === null, "Unclosed fenced code block in changelog or release notes");

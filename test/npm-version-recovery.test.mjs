@@ -972,6 +972,8 @@ await test("an unclosed committed fragment aborts reconciliation before staging 
     "~~~md\n## Example\n",
     "- ~~~md\n  ## Example\n",
     "> > ```md\n> > ## Example\n\n",
+    "Steps:\n\n2. ~~~js\n   example()",
+    "Steps:\n01) ~~~js\n    example()",
   ]) {
     writeFileSync(join(dir, "unclosed.md"), text);
     const main = f.advance("Add an unclosed fragment fence");

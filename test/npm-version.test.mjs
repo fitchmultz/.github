@@ -885,6 +885,7 @@ await test("versioned changelogs preserve notes and prior releases when headings
 await test("release notes keep fenced code intact inside Markdown lists and quotes", (t) => {
   const f = fixture(t);
   const dir = join(f.writer, "changelog.d");
+  const orderedFence = "~~~js\n   example()\n   ~~~";
   const examples = [
     "- ~~~js\n  example()\n  ~~~",
     "- ```md\n  ## fake\n  ```",
@@ -894,9 +895,21 @@ await test("release notes keep fenced code intact inside Markdown lists and quot
     "> > + Intro\n> >\n> >   ~~~~md\n> >   ## nested\n> >     ~~~~~",
     "+\t~~~md\n\t## tab-indented\n\t~~~",
     "1) Intro\n\n   ```md\n   ## continuation\n     ```",
+    "Steps:\n2. ~~~js\n   example()",
+    "Steps:\n1.\n    ~~~js\n    example()",
+    `Steps:\n\n2. ${orderedFence}`,
+    `1. first\n2. ${orderedFence}`,
+    `Steps:\n1. ${orderedFence}`,
+    `Steps:\n===\n2. ${orderedFence}`,
+    `Steps:\n___\n2. ${orderedFence}`,
+    `<!-- comment -->\n2. ${orderedFence}`,
+    "> Steps:\n> 2. ~~~js\n>    example()",
   ];
   mkdirSync(dir);
-  writeFileSync(join(dir, "containers.md"), `## Fragment notes\n\n${examples.join("\n\n")}\n`);
+  writeFileSync(join(dir, "heading.md"), "## Fragment notes\n");
+  for (const [index, example] of examples.entries()) {
+    writeFileSync(join(dir, `container-${index}.md`), `${example}\n`);
+  }
   const preamble = "# Changes\n\n> > ```md\n> > ## 4.0.1";
   writeFileSync(
     join(f.writer, "CHANGELOG.md"),
