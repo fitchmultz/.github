@@ -13,7 +13,7 @@ Dependabot opens security fixes for review. Renovate is disabled, and ordinary d
 ## What gets checked
 
 - **On pull requests**, the workflow tests the package against the latest stable official Pi and the current `main` branch of [Fitch Pi](https://github.com/fitchmultz/pi). It loads extensions and themes from a fresh Git install. For npm packages it also installs the packed release and compares the tools, commands and providers. Skills packages run their own resource checks.
-- **Every day**, the Pi release canary checks default branches and published npm versions against both Pi hosts. It opens or updates an issue in each affected repository. It doesn't publish packages or change anyone's Pi installation.
+- **Every day**, the Pi release canary checks default branches and published npm versions against both Pi hosts. It opens or updates a tracking issue in `fitchmultz/.github` (one per affected repository). It doesn't publish packages or change anyone's Pi installation.
 
 If a check fails, download the `qualification-*` artifacts from the Actions run to see the exact Pi versions, failed step and logs.
 
