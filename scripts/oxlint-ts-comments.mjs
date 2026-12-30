@@ -28,22 +28,16 @@ export function tsCommentViolations(filename, value) {
   const violations = [];
   for (const [lineOffset, line] of value.split(lineBreak).entries()) {
     if (forbidden(line, negativeTest)) {
-      const index = line.search(/@ts-/i);
-      const columnOffset = index >= 0 ? index : 0;
+      const columnOffset = line.search(/@ts-/i);
       violations.push({
         lineOffset,
         columnOffset,
-        length: Math.max(1, line.length - columnOffset),
+        length: line.length - columnOffset,
         message: violationMessage,
       });
     }
   }
   return violations;
-}
-
-/** @param {string} filename @param {string} value */
-export function tsCommentViolation(filename, value) {
-  return tsCommentViolations(filename, value)[0]?.message;
 }
 
 export default definePlugin({
