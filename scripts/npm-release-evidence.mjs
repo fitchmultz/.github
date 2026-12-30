@@ -118,12 +118,17 @@ export function deterministicTgz(rootDir, members, destination, env) {
   assert.ok(uniqueSorted.length > 0, "Archive must include at least one member");
   for (const member of uniqueSorted) {
     validateDeterministicMember(member);
+    assert.ok(
+      lstatSync(join(rootDir, member)).isFile(),
+      `Archive member must be a regular file: ${member}`,
+    );
   }
   const tarEnv = { ...env };
   delete tarEnv.TAR_OPTIONS;
   run(
     "tar",
     [
+      "--force-local",
       "--format=ustar",
       "--mtime=@0",
       "--owner=0",
@@ -133,7 +138,7 @@ export function deterministicTgz(rootDir, members, destination, env) {
       "-I",
       "gzip -n",
       "-cf",
-      destination,
+      `./${basename(destination)}`,
       "-C",
       rootDir,
       "--",

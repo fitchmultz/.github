@@ -22,14 +22,12 @@ import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
 import {
   codingAgent,
   isolatedEnvironment,
   writeJson,
   readObject,
   readRecord,
-  records,
   string,
 } from "../scripts/common.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
@@ -2364,6 +2362,18 @@ await test("deterministicTgz streams byte-identical archives across mtime change
       badMember,
     );
   }
+  symlinkSync(join(sourceDir, "receipt.json"), join(sourceDir, "link.json"));
+  assert.throws(
+    () => deterministicTgz(sourceDir, ["link.json"], join(root, "symlink.tgz"), baseEnv),
+    /must be a regular file/,
+  );
+  assert.throws(
+    () => deterministicTgz(sourceDir, ["tarballs"], join(root, "dir.tgz"), baseEnv),
+    /must be a regular file/,
+  );
+  const colonArchive = join(root, "host:archive.tgz");
+  deterministicTgz(sourceDir, ["receipt.json"], colonArchive, baseEnv);
+  assert.ok(existsSync(colonArchive));
 });
 
 await test("publish captures exact GitHub API payloads, enforces asset idempotency/tamper, annotated tag safety, and token guards", async (t) => {
@@ -2966,104 +2976,111 @@ await test("prepare validates --recovered and exact host/source options before c
   assert.deepEqual(badSourceRef.requests, []);
 });
 
+/** @param {string} source @param {string} stepHeader */
+function extractRunBlock(source, stepHeader) {
+  const start = source.indexOf(stepHeader);
+  assert.ok(start >= 0, `Missing step header: ${stepHeader}`);
+  const afterHeader = source.slice(start + stepHeader.length);
+  const runMatch = /\n([ ]+)run:\s*\|\r?\n/.exec(afterHeader);
+  assert.ok(runMatch && runMatch[1] !== undefined, `Missing run block under: ${stepHeader}`);
+  const blockIndent = `${runMatch[1]}  `;
+  const lines = afterHeader.slice(runMatch.index + runMatch[0].length).split(/\r?\n/);
+  /** @type {string[]} */
+  const scriptLines = [];
+  for (const line of lines) {
+    if (line === "") {
+      scriptLines.push("");
+    } else if (line.startsWith(blockIndent)) {
+      scriptLines.push(line.slice(blockIndent.length));
+    } else {
+      break;
+    }
+  }
+  return scriptLines.join("\n").trimEnd();
+}
+
 await test("workflow and composite action definitions enforce concurrency, artifact overwrite, DNS checkout, strict flags, and safe npm installs", () => {
   /** @param {string} relPath */
-  const loadYaml = (relPath) =>
-    readRecord(parseYaml(readFileSync(join(repoRoot, relPath), "utf8")));
+  const loadText = (relPath) => readFileSync(join(repoRoot, relPath), "utf8");
+  const exactNpmPattern = /\^npm@\(0\|\[1-9\]\[0-9\]\*\)\(\\\.\(0\|\[1-9\]\[0-9\]\*\)\)\{2\}\$/;
 
   // npm-release.yml & npm-release-qualified.yml: job-level publish concurrency without queue: max
   for (const workflowPath of [
     ".github/workflows/npm-release.yml",
     ".github/workflows/npm-release-qualified.yml",
   ]) {
-    const workflow = loadYaml(workflowPath);
-    assert.equal(
-      workflow.concurrency,
-      undefined,
-      `${workflowPath} should use job-level concurrency`,
+    const text = loadText(workflowPath);
+    assert.doesNotMatch(text, /^concurrency:/m, `${workflowPath} should use job-level concurrency`);
+    assert.doesNotMatch(text, /^\s+queue:/m, `${workflowPath} must not set concurrency.queue`);
+    const publishIndex = text.indexOf("\n  publish:\n");
+    assert.ok(publishIndex >= 0, `${workflowPath} missing publish job`);
+    const publishSection = text.slice(publishIndex);
+    assert.match(
+      publishSection,
+      /\n    concurrency:\n      group: npm-publish-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false\n/,
     );
-    const publishJob = readRecord(readRecord(workflow.jobs).publish);
-    const concurrency = readRecord(publishJob.concurrency);
-    assert.equal(concurrency.group, "npm-publish-${{ github.repository }}");
-    assert.equal(concurrency["cancel-in-progress"], false);
-    assert.equal("queue" in concurrency, false, `${workflowPath} must not set concurrency.queue`);
   }
 
   // npm-release-prepare.yml
-  const prepareWorkflow = loadYaml(".github/workflows/npm-release-prepare.yml");
-  const prepareJobs = readRecord(prepareWorkflow.jobs);
-  const selectJob = readRecord(prepareJobs.select);
-  assert.equal(selectJob["timeout-minutes"], 5);
-
-  const prepareSteps = records(readRecord(prepareJobs.prepare).steps);
-  const sparseStep = prepareSteps.find((step) => step.id === "workflow-scripts");
-  assert.ok(sparseStep);
+  const prepareText = loadText(".github/workflows/npm-release-prepare.yml");
+  const selectIndex = prepareText.indexOf("\n  select:\n");
+  const prepareIndex = prepareText.indexOf("\n  prepare:\n");
+  assert.ok(selectIndex >= 0 && prepareIndex > selectIndex);
+  const selectSection = prepareText.slice(selectIndex, prepareIndex);
+  const prepareSection = prepareText.slice(prepareIndex);
+  assert.match(selectSection, /\n    timeout-minutes: 5\n/);
   assert.match(
-    string(readRecord(sparseStep.with)["sparse-checkout"]),
-    /\/scripts\/setup-linux-dns\.sh/,
+    prepareSection,
+    /sparse-checkout: \|[\s\S]*?\n            \/scripts\/setup-linux-dns\.sh\n/,
   );
 
-  const dnsStep = prepareSteps.find((step) => step.name === "Install native offline prerequisites");
-  assert.ok(dnsStep);
-  assert.match(string(dnsStep.run), /bash "\$APT_INSTALL_ROOT\/scripts\/setup-linux-dns\.sh"/);
+  const dnsRun = extractRunBlock(prepareSection, "- name: Install native offline prerequisites");
+  assert.match(dnsRun, /bash "\$APT_INSTALL_ROOT\/scripts\/setup-linux-dns\.sh"/);
 
-  for (const stepName of [
-    "Use the reviewed automation npm",
-    "Use the package's reviewed build npm",
+  for (const stepHeader of [
+    "- name: Use the reviewed automation npm",
+    "- name: Use the package's reviewed build npm",
   ]) {
-    const step = prepareSteps.find((item) => item.name === stepName);
-    assert.ok(step, `missing step ${stepName}`);
-    const runScript = string(step.run);
-    assert.match(runScript, /\^npm@\(0\|\[1-9\]\[0-9\]\*\)\(\\\.\(0\|\[1-9\]\[0-9\]\*\)\)\{2\}\$/);
+    const runScript = extractRunBlock(prepareSection, stepHeader);
+    assert.match(runScript, exactNpmPattern);
     assert.match(runScript, /npm_config_ignore_scripts=true/);
     assert.match(runScript, /npm install --global --ignore-scripts/);
   }
 
-  const prepareStep = prepareSteps.find((step) => step.id === "prepare");
-  assert.ok(prepareStep);
-  assert.match(string(prepareStep.run), /test "\$SOURCE_REF" = "\$GITHUB_SHA"/);
-  assert.match(string(prepareStep.run), /case "\$RECOVERED" in/);
-
-  const uploads = prepareSteps.filter(
-    (step) => typeof step.uses === "string" && step.uses.startsWith("actions/upload-artifact@"),
+  const prepareRun = extractRunBlock(
+    prepareSection,
+    "- name: Verify the exact candidate on both selected hosts",
   );
-  assert.equal(uploads.length, 2);
-  for (const upload of uploads) {
-    assert.equal(readRecord(upload.with).overwrite, true);
+  assert.match(prepareRun, /test "\$SOURCE_REF" = "\$GITHUB_SHA"/);
+  assert.match(prepareRun, /case "\$RECOVERED" in/);
+
+  const uploadMatches = [
+    ...prepareSection.matchAll(
+      /- uses: actions\/upload-artifact@[a-f0-9]+[^\n]*\n\s+with:\n([\s\S]*?)(?=\n      - |\n*$)/g,
+    ),
+  ];
+  assert.equal(uploadMatches.length, 2);
+  for (const match of uploadMatches) {
+    assert.match(string(match[1]), /\n          overwrite: true\n/);
   }
 
   // .github/actions/npm-publish/action.yml
-  const publishAction = loadYaml(".github/actions/npm-publish/action.yml");
-  const actionSteps = records(readRecord(publishAction.runs).steps);
-  const setupNode = actionSteps.find(
-    (step) => typeof step.uses === "string" && step.uses.startsWith("actions/setup-node@"),
-  );
-  assert.ok(setupNode);
-  assert.equal("registry-url" in readRecord(setupNode.with), false);
+  const actionText = loadText(".github/actions/npm-publish/action.yml");
+  assert.doesNotMatch(actionText, /^\s+registry-url:/m);
+  const publishNpmRun = extractRunBlock(actionText, "- name: Use the reviewed publishing npm");
+  assert.match(publishNpmRun, exactNpmPattern);
+  assert.match(publishNpmRun, /npm_config_ignore_scripts=true/);
+  assert.match(publishNpmRun, /npm install --global --ignore-scripts/);
 
-  const npmInstallStep = actionSteps.find(
-    (step) => step.name === "Use the reviewed publishing npm",
+  const publishRun = extractRunBlock(
+    actionText,
+    "- name: Publish the verified artifact without lifecycle scripts",
   );
-  assert.ok(npmInstallStep);
-  assert.match(
-    string(npmInstallStep.run),
-    /\^npm@\(0\|\[1-9\]\[0-9\]\*\)\(\\\.\(0\|\[1-9\]\[0-9\]\*\)\)\{2\}\$/,
-  );
-  assert.match(string(npmInstallStep.run), /npm_config_ignore_scripts=true/);
-  assert.match(string(npmInstallStep.run), /npm install --global --ignore-scripts/);
-
-  const publishStep = actionSteps.find(
-    (step) => step.name === "Publish the verified artifact without lifecycle scripts",
-  );
-  assert.ok(publishStep);
-  assert.match(string(publishStep.run), /case "\$QUALIFIED" in/);
+  assert.match(publishRun, /case "\$QUALIFIED" in/);
 
   // npm-release-plan.yml
-  const planWorkflow = loadYaml(".github/workflows/npm-release-plan.yml");
-  const planSteps = records(readRecord(readRecord(planWorkflow.jobs).plan).steps);
-  const planStep = planSteps.find((step) => step.id === "plan");
-  assert.ok(planStep);
-  const planRun = string(planStep.run);
+  const planText = loadText(".github/workflows/npm-release-plan.yml");
+  const planRun = extractRunBlock(planText, "- id: plan");
   const planIndex = planRun.indexOf("node automation/scripts/npm-release.mjs plan");
   const resolveIndex = planRun.indexOf(
     'RESOLVED_AUTOMATION_REF="$(git -C automation rev-parse HEAD)"',
@@ -3073,15 +3090,11 @@ await test("workflow and composite action definitions enforce concurrency, artif
 });
 
 await test("npm-release-prepare.yml rejects an invalid explicit packageManager instead of falling back to automation/package.json", (t) => {
-  const prepareWorkflow = readRecord(
-    parseYaml(readFileSync(join(repoRoot, ".github/workflows/npm-release-prepare.yml"), "utf8")),
+  const prepareText = readFileSync(
+    join(repoRoot, ".github/workflows/npm-release-prepare.yml"),
+    "utf8",
   );
-  const prepareSteps = records(readRecord(readRecord(prepareWorkflow.jobs).prepare).steps);
-  const buildNpmStep = prepareSteps.find(
-    (step) => step.name === "Use the package's reviewed build npm",
-  );
-  assert.ok(buildNpmStep);
-  const script = string(buildNpmStep.run);
+  const script = extractRunBlock(prepareText, "- name: Use the package's reviewed build npm");
 
   const root = mkdtempSync(join(tmpdir(), "npm-prepare-pm-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -3132,8 +3145,8 @@ printf '%s|%s\\n' "\${npm_config_ignore_scripts:-}" "$*" >> "${npmLog}"
     /^true\|exec --yes --package=npm@11\.8\.0 -- npm install --global --ignore-scripts npm@11\.8\.0$/m,
   );
 
-  // Invalid explicit packageManager fails closed instead of falling back
-  for (const invalid of ["npm@11.8.x", "pnpm@9.0.0", "", 123, { version: "11.8.0" }]) {
+  // Invalid explicit packageManager (including explicit null) fails closed instead of falling back
+  for (const invalid of [null, "npm@11.8.x", "pnpm@9.0.0", "", 123, { version: "11.8.0" }]) {
     const failed = runStep({ name: "pi-oracle", version: "1.0.0", packageManager: invalid });
     assert.equal(failed.status, 1, `expected failure for ${JSON.stringify(invalid)}`);
     assert.match(failed.stderr, /Invalid packageManager:/);
