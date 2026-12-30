@@ -15,11 +15,11 @@ Dependabot opens security fixes for review. Renovate is disabled, and ordinary d
 - **On pull requests**, the workflow tests the package against the latest stable official Pi and the current `main` branch of [Fitch Pi](https://github.com/fitchmultz/pi). It loads extensions and themes from a fresh Git install. For npm packages it also installs the packed release and compares the tools, commands and providers. Skills packages run their own resource checks.
 - **Every day**, the Pi release canary checks default branches and published npm versions against both Pi hosts. It opens or updates a tracking issue in `fitchmultz/.github` (one per affected repository). It doesn't publish packages or change anyone's Pi installation.
 
-If a check fails, download the `qualification-*` artifacts from the Actions run to see the exact Pi versions, failed step and logs.
+On public and canary runs, download the `qualification-*` artifacts from the Actions run if a check fails to see the exact Pi versions, failed step and logs. Ordinary private runs keep lane evidence in job logs instead of uploading artifacts.
 
 ## Automatic npm releases
 
-For packages configured for automatic releases, scheduled and manual runs compare `main` with the latest published package. If the files users install changed, the release app commits a patch version, lockfile update and changelog entry. Merges during publication wait for the next scheduled or manual run.
+For packages configured for automatic releases, scheduled and manual runs compare `main` with the latest published package. If the files users install changed, the release app commits a patch version, lockfile update, declared `chord.plugins` manifest version updates and changelog entry. Merges during publication wait for the next scheduled or manual run.
 
 The workflow tests one candidate package against both Pi hosts before publishing to npm and GitHub. [Release coverage](docs/npm-releases.md#reuse-pr-qualification) can reuse a green pull request's matrix when the version bump preserves the tested source and inputs. Package-specific candidate checks still apply.
 
