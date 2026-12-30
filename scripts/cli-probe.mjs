@@ -62,21 +62,29 @@ function checkResourceKind(realRoot, kind, entries) {
     (p) => !p.startsWith("!") && !p.startsWith("-") && !p.startsWith("+"),
   )) {
     const resolved = resolveEntry(realRoot, pattern, kind, pattern);
-    if (existsSync(resolved)) {
+    const literalMatch = existsSync(resolved);
+    if (literalMatch) {
       assertPackagedPath(realRoot, resolved, kind, pattern);
-      continue;
     }
+    const normalizedPattern = pattern.replace(/^\.[\\/]/, "").replaceAll("\\", "/");
     const matches = fs
-      .globSync(pattern, { cwd: realRoot, exclude: bangExcludes })
-      .map((match) => resolve(realRoot, match))
-      .filter((match) => !exactExcludes.has(match));
+      .globSync(pattern, { cwd: realRoot })
+      .map((match) => match.split(sep).join("/"))
+      .filter(
+        (match) =>
+          !exactExcludes.has(resolve(realRoot, match)) &&
+          !bangExcludes.some((ex) => matchesGlob(match, ex.replace(/^\.[\\/]/, ""))),
+      )
+      .map((match) => resolve(realRoot, match));
     for (const match of matches) {
       assert.ok(existsSync(match), `Missing packaged ${kind}: ${pattern}`);
       assertPackagedPath(realRoot, match, kind, pattern);
     }
-    const normalizedPattern = pattern.replace(/^\.[\\/]/, "").replaceAll("\\", "/");
     const restored = forcedPaths.some((forced) => matchesGlob(forced, normalizedPattern));
-    assert.ok(matches.length > 0 || restored, `Missing packaged ${kind}: ${pattern}`);
+    assert.ok(
+      literalMatch || matches.length > 0 || restored,
+      `Missing packaged ${kind}: ${pattern}`,
+    );
   }
 }
 

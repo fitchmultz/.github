@@ -332,12 +332,17 @@ await test("checkResources enforces +path/-path overrides, literal and glob matc
   setPi({ themes: ["themes/b.json", "+../shared.json"] });
   assert.throws(() => checkResources(pkg), /escapes package directory/);
 
-  // Symlink escapes outside packageDir are rejected via realpath containment
+  // Symlink escapes outside packageDir are rejected via realpath containment,
+  // even when a literal glob-named file exists or a directory bang exclusion would have pruned traversal.
   symlinkSync("../../shared.json", join(pkg, "themes", "shared.json"));
+  writeFileSync(join(pkg, "themes", "*.json"), "{}\n");
+  mkdirSync(join(pkg, "themes", "sub"), { recursive: true });
+  symlinkSync("../../../shared.json", join(pkg, "themes", "sub", "shared.json"));
   for (const themes of [
     ["themes/shared.json"],
     ["themes/*.json"],
     ["themes/b.json", "+themes/shared.json"],
+    ["themes/**/*.json", "!themes/sub"],
   ]) {
     setPi({ themes });
     assert.throws(() => checkResources(pkg), /escapes package directory/);
