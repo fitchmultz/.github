@@ -4,7 +4,7 @@ import { addAbortListener } from "node:events";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
-import { pipeline, Readable } from "node:stream";
+import { addAbortSignal, PassThrough, pipeline, Readable } from "node:stream";
 import timers from "node:timers/promises";
 import { callbackify } from "node:util";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
@@ -112,13 +112,16 @@ function usesEnvProxy(url) {
 }
 
 /** @param {string} hostname */
+const stripTrailingDot = (hostname) => hostname.replace(/\.$/, "");
+
+/** @param {string} hostname */
 function isLocalAddress(hostname) {
   const family = isIP(hostname);
   if (family !== 0) {
     // BlockList also matches IPv4 rules against IPv4-mapped IPv6 addresses.
     return localAddresses.check(hostname, family === 4 ? "ipv4" : "ipv6");
   }
-  const name = hostname.replace(/\.$/, "");
+  const name = stripTrailingDot(hostname);
   return name === "localhost" || name.endsWith(".localhost");
 }
 
@@ -192,6 +195,41 @@ const redirectDecoders = new Map([
   ["x-gzip", createGunzip],
 ]);
 
+/** @param {Headers} headers */
+function deleteEncodingHeaders(headers) {
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+}
+
+/** @param {AsyncIterable<Buffer>} source @param {string[]} codings @param {AbortSignal} signal */
+async function* decodeRedirect(source, codings, signal) {
+  const iterator = source[Symbol.asyncIterator]();
+  const chunks = { [Symbol.asyncIterator]: () => iterator };
+  for await (const first of chunks) {
+    if (first.length === 0) {
+      continue;
+    }
+    // Empty HTTP bodies never reach a decoder, regardless of response framing.
+    const decoders = codings.reverse().map((coding) => {
+      const decode = redirectDecoders.get(coding);
+      assert.ok(decode);
+      return decode();
+    });
+    const decoded = decoders.at(-1);
+    assert.ok(decoded);
+    const input = Readable.from(
+      (async function* () {
+        yield first;
+        yield* chunks;
+      })(),
+      { objectMode: false },
+    );
+    pipeline([input, ...decoders], () => undefined);
+    yield* addAbortSignal(signal, decoded);
+    return;
+  }
+}
+
 /** @param {import("node:http").IncomingMessage} incoming @param {Headers} headers */
 function redirectBody(incoming, headers) {
   const codings = headers
@@ -202,18 +240,20 @@ function redirectBody(incoming, headers) {
   if (!codings || !codings.every((coding) => redirectDecoders.has(coding))) {
     return Readable.toWeb(incoming, { type: "bytes" });
   }
-  const decoders = codings.reverse().map((coding) => {
-    const decode = redirectDecoders.get(coding);
-    assert.ok(decode);
-    return decode();
+  deleteEncodingHeaders(headers);
+  const body = new PassThrough();
+  const canceled = new AbortController();
+  // Cancel the socket even when the decoder is still waiting for its first chunk.
+  body.once("close", () => {
+    canceled.abort();
+    incoming.destroy();
   });
-  const body = decoders.at(-1);
-  assert.ok(body);
-  headers.delete("content-encoding");
-  headers.delete("content-length");
-  pipeline([incoming, ...decoders], () => {
-    // The output stream carries decompression and transport failures to the consumer.
-  });
+  pipeline(
+    incoming,
+    (source) => decodeRedirect(source, codings, canceled.signal),
+    body,
+    () => undefined, // The body stream carries decompression and transport errors.
+  );
   return Readable.toWeb(body, { type: "bytes" });
 }
 
@@ -260,7 +300,7 @@ function fetchPinnedRedirect(request, url, options) {
     agent: false,
     lookup: connectionLookup(request, signal),
     // A request header must not override the URL's TLS identity.
-    servername: isIP(hostname) === 0 ? hostname : "",
+    servername: isIP(hostname) === 0 ? stripTrailingDot(hostname) : "",
   };
   return new Promise((resolve, reject) => {
     const outgoing = send(url, requestOptions, (incoming) => {
@@ -349,6 +389,9 @@ function claimBudget(request, delay) {
 
 /** @param {ReleaseRequest} request @returns {AbortSignal | undefined} */
 function attemptSignal(request) {
+  if (request.signal?.aborted === true) {
+    return request.signal;
+  }
   if (request.attemptTimeoutMs === undefined) {
     return;
   }
@@ -428,8 +471,7 @@ async function bufferResponse(response, method) {
   const body = await response.arrayBuffer();
   const headers = new Headers(response.headers);
   if (method.toUpperCase() !== "HEAD" && headers.has("content-encoding")) {
-    headers.delete("content-encoding");
-    headers.delete("content-length");
+    deleteEncodingHeaders(headers);
   }
   return new Response(body.byteLength === 0 ? null : body, {
     status: response.status,
@@ -613,8 +655,7 @@ async function preserveErrorResponse(response) {
     await reader.cancel().catch(() => undefined);
   }
   const headers = new Headers(response.headers);
-  headers.delete("content-encoding");
-  headers.delete("content-length");
+  deleteEncodingHeaders(headers);
   return new Response(bytes.subarray(0, length), {
     status: response.status,
     statusText: response.statusText,
@@ -656,7 +697,7 @@ export async function releaseFetch(service, input, options = {}) {
   } = options;
   const request = createRequest(service, input, fetchOptions, attemptTimeoutMs, fetchImpl, lookup);
   for (let attempt = 0; ; attempt++) {
-    const response = await fetchAttempt(request, fetchOptions, attempt);
+    let response = await fetchAttempt(request, fetchOptions, attempt);
     if (response === undefined) {
       continue;
     }
@@ -665,17 +706,11 @@ export async function releaseFetch(service, input, options = {}) {
     }
     const delay = responseDelay(request, response, attempt);
     if (delay === undefined && preserveErrorBody) {
-      const preserved = await preserveErrorResponse(response);
-      if (request.signal?.aborted === true) {
-        throw transportFailure(request, request.signal.reason);
-      }
-      return preserved;
+      response = await preserveErrorResponse(response);
+    } else {
+      await discardResponse(response);
     }
-    await discardResponse(response);
-    if (delay === undefined) {
-      return response;
-    }
-    if (await wait(delay, request.signal)) {
+    if (delay !== undefined && (await wait(delay, request.signal))) {
       continue;
     }
     if (request.signal?.aborted === true) {
