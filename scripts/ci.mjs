@@ -12,8 +12,10 @@ and writes fleet-required=true|false, fleet-repository=all|<repos>|"", and
 fleet-platforms=all|fleet-pr|linux to GITHUB_OUTPUT when set.
 Manual dispatch always requires the full fleet and needs no base/head.
 check requires SCOPE, HOSTS, TESTS and CONFIGURATION=success, plus an explicit
-FLEET_REQUIRED=true|false and FLEET=success (or skipped only when not required, or intentionally
-skipped on a main push with EVENT=push).
+FLEET_REQUIRED=true|false. FLEET_REPOSITORY must be set: empty for false, or
+all or a comma-separated list of fitchmultz/<repo> for true. Each <repo> must
+contain one or more ASCII letters, digits, dots, underscores, or hyphens.
+FLEET must be success, or skipped when not required or on a main push with EVENT=push.
 Both commands write their decision to GITHUB_STEP_SUMMARY when set.
 
 Examples:
@@ -27,13 +29,13 @@ Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or fail
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
 const smokeRepo = "pi-fitch-kit";
-const linuxOnlyFleetPaths = new Set([
+export const linuxOnlyFleetPaths = new Set([
   ".github/actions/setup-linux-dns/action.yml",
   "scripts/apt-install.sh",
   "scripts/install-baseline-tools.sh",
   "scripts/setup-linux-dns.sh",
 ]);
-const nonFleetExact = new Set([
+export const nonFleetExact = new Set([
   "AGENTS.md",
   "README.md",
   "renovate.json",
@@ -64,43 +66,25 @@ const nonFleetExact = new Set([
   "scripts/report-canary.mjs",
 ]);
 /** @param {string} path */
-const nonFleetPath = (path) =>
+export const nonFleetPath = (path) =>
   nonFleetExact.has(path) ||
   path.startsWith("docs/") ||
   path.startsWith(".github/readme/") ||
   path.startsWith("test/");
 /** @param {string} path */
-const ciWiringPath = (path) => path === ".github/workflows/ci.yml" || path === "scripts/ci.mjs";
+export const ciWiringPath = (path) =>
+  path === ".github/workflows/ci.yml" || path === "scripts/ci.mjs";
 /** @param {string} path */
-const fullFleetPath = (path) => !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json";
+export const fullFleetPath = (path) =>
+  !nonFleetPath(path) && !ciWiringPath(path) && path !== "fleet.json";
 /** @param {string} path */
 const darwinFleetPath = (path) => fullFleetPath(path) && !linuxOnlyFleetPaths.has(path);
 
 /** @param {Record<string,unknown>&{repo:string}} entry */
-function compatibilityEntry({
-  repo,
-  kind,
-  npmPackage,
-  npmRelease,
-  os,
-  staticOs,
-  nodes,
-  extraPlatforms,
-  darwinPaths,
-  contractTimeoutMs,
-}) {
-  return {
-    repo,
-    kind,
-    npmPackage,
-    npmRelease,
-    os,
-    staticOs,
-    nodes,
-    extraPlatforms,
-    darwinPaths,
-    contractTimeoutMs,
-  };
+function compatibilityEntry(entry) {
+  const copy = { ...entry };
+  delete copy.releaseQualification;
+  return copy;
 }
 
 /** @param {string} revision */
@@ -184,11 +168,16 @@ function scope(values) {
     .filter(Boolean);
   const fleetDiff = files.includes("fleet.json") ? diffFleet(before, head) : [];
   const darwinEntryChanged = fleetDiff !== "all" && fleetDiff.some(hasDarwinLanes);
+  const { wantsDarwin: missingSmokeFallback, ...plan } = changedScope(files, fleetDiff, head);
   const wantsDarwin =
-    darwinEntryChanged || files.length === 0 || fleetDiff === "all" || files.some(darwinFleetPath);
+    missingSmokeFallback === true ||
+    darwinEntryChanged ||
+    files.length === 0 ||
+    fleetDiff === "all" ||
+    files.some(darwinFleetPath);
   const macPlatforms = values.event === "pull_request" && !darwinEntryChanged ? "fleet-pr" : "all";
   const fleetPlatforms = wantsDarwin ? macPlatforms : "linux";
-  return { ...changedScope(files, fleetDiff, head), fleetPlatforms };
+  return { ...plan, fleetPlatforms };
 }
 /** @param {string} name @param {string|undefined} value */
 function verifiedRevision(name, value) {
@@ -246,6 +235,7 @@ function targetFleet(files, fleetDiff, head) {
       return {
         fleetRequired: true,
         fleetRepository: "all",
+        wantsDarwin: true,
         reason: `CI wiring changed (${paths}) without a readable ${smokeRepo} smoke entry in fleet.json, so the full fleet is required.`,
         files,
       };
@@ -283,15 +273,22 @@ function fleetSelection() {
   if (required !== "true" && required !== "false") {
     throw new Error("FLEET_REQUIRED must be explicitly true or false");
   }
-  const repository = process.env.FLEET_REPOSITORY ?? (required === "true" ? "all" : "");
+  const repository = process.env.FLEET_REPOSITORY;
+  if (repository === undefined) {
+    throw new Error("FLEET_REPOSITORY must be set");
+  }
   if (required === "false" && repository !== "") {
     throw new Error(
       `FLEET_REPOSITORY must be empty when FLEET_REQUIRED=false (received ${JSON.stringify(repository)})`,
     );
   }
-  if (required === "true" && repository === "") {
+  if (
+    required === "true" &&
+    repository !== "all" &&
+    !/^fitchmultz\/[A-Za-z0-9._-]+(?:,fitchmultz\/[A-Za-z0-9._-]+)*$/.test(repository)
+  ) {
     throw new Error(
-      "FLEET_REPOSITORY must name a target repository or all when FLEET_REQUIRED=true",
+      `FLEET_REPOSITORY must be all or a comma-separated list of fitchmultz/<repo> when FLEET_REQUIRED=true (received ${JSON.stringify(repository)})`,
     );
   }
   return { required, repository };
@@ -370,9 +367,11 @@ function main() {
     }
   }
 }
-try {
-  main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }
