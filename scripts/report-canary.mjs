@@ -3,129 +3,516 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { fleetLanes, present, readRecord, records, string, runnerPlatform } from "./common.mjs";
+import {
+  fleetLanes,
+  githubHeaders,
+  present,
+  readArray,
+  readMatch,
+  readRecord,
+  records,
+  runnerPlatform,
+  string,
+} from "./common.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
+
+const MAX_ERROR_LENGTH = 5000;
+const SECONDARY_ERROR_RESERVE = 1000;
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+$/;
+const SHA_PATTERN = /^[a-f0-9]{40}$/;
+const RUN_ID_PATTERN = /^[1-9]\d*$/;
+const MARKER_LINE = /^<!-- pi-compatibility:([A-Za-z0-9_.-]+) -->$/;
+const RUN_LINE =
+  /^Latest (?:qualification|run): https:\/\/github\.com\/fitchmultz\/\.github\/actions\/runs\/([1-9]\d*)$/;
+const SHELL_SAFE = /^[A-Za-z0-9_./:+@-]+$/;
+const VALID_CONCLUSIONS = new Set([
+  "success",
+  "failure",
+  "cancelled",
+  "skipped",
+  "download-failed",
+]);
 
 /** @typedef {import("./common.mjs").FleetEntry} FleetEntry */
 /** @typedef {{key:string,repo?:string,title:string,body:string,failed:boolean,complete:boolean}} Report */
 /** @typedef {{body?:string|null,state:string,number?:number,updated_at?:string,pull_request?:unknown}} Issue */
-/** @typedef {{repo:string,lane:string,source:string,result:string,flavor?:string,node?:string,platform?:string,runtimeOnly?:boolean,phase?:string,error?:string,target?:string,host?:{version?:string,provenance?:{ref?:string,version?:string}}|undefined}} Evidence */
-/** @param {unknown} value */
-function evidence(value) {
-  const item = readRecord(value);
-  const { repo, lane, source, result, host } = item;
-  const fields = ["flavor", "node", "platform", "phase", "error", "target"];
-  const details = Object.fromEntries(
-    fields.flatMap((key) => (typeof item[key] === "string" ? [[key, item[key]]] : [])),
+/** @typedef {{phase:string,error:string}} SecondaryError */
+/** @typedef {{version?:string|undefined,provenance?:{ref?:string|undefined,version?:string|undefined}|undefined}} HostEvidence */
+/**
+ * @typedef {{
+ *   repo: string,
+ *   lane: string,
+ *   source: string,
+ *   result: string,
+ *   flavor?: string | undefined,
+ *   node?: string | undefined,
+ *   platform?: string | undefined,
+ *   runtimeOnly?: boolean | undefined,
+ *   sourceDirty?: boolean | undefined,
+ *   phase?: string | undefined,
+ *   error?: string | undefined,
+ *   secondaryErrors?: SecondaryError[] | undefined,
+ *   target?: string | undefined,
+ *   host?: HostEvidence | undefined,
+ * }} Evidence
+ */
+/** @typedef {(path: string, method?: string, body?: object) => Promise<unknown>} GitHubClient */
+
+/**
+ * Deterministic code-unit comparator (locale-independent).
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function compareCodeUnits(a, b) {
+  if (a < b) {
+    return -1;
+  }
+  return a > b ? 1 : 0;
+}
+
+/**
+ * Returns a Markdown backtick fence strictly longer than any backtick run in `text` (min 3).
+ * @param {string} text
+ * @returns {string}
+ */
+function codeFence(text) {
+  let longest = 0;
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > longest) {
+      longest = match[0].length;
+    }
+  }
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
+/**
+ * Minimal POSIX shell quoting: preserves unquoted safe values and single-quotes anything else.
+ * @param {string} value
+ * @returns {string}
+ */
+function shellArg(value) {
+  if (SHELL_SAFE.test(value)) {
+    return value;
+  }
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Resolves the host identity from provenance/host metadata with fallback.
+ * @param {HostEvidence | undefined} host
+ * @param {string | undefined} fallback
+ * @returns {string}
+ */
+function resolveTarget(host, fallback) {
+  for (const candidate of [
+    host?.provenance?.ref,
+    host?.version,
+    host?.provenance?.version,
+    fallback,
+  ]) {
+    if (present(candidate)) {
+      return candidate;
+    }
+  }
+  return "unresolved";
+}
+
+/**
+ * Extracts the automation-owned marker repository from line 1 of an issue body.
+ * @param {string | null | undefined} body
+ * @returns {string | undefined}
+ */
+function markerRepo(body) {
+  if (!present(body)) {
+    return;
+  }
+  const [firstLine] = body.split(/\r?\n/, 1);
+  return firstLine === undefined ? undefined : MARKER_LINE.exec(firstLine)?.[1];
+}
+
+/**
+ * Extracts the recorded GitHub run ID from the header line immediately following the marker.
+ * @param {string | null | undefined} body
+ * @returns {bigint | undefined}
+ */
+function recordedRunId(body) {
+  if (!present(body)) {
+    return;
+  }
+  const lines = body.split(/\r?\n/);
+  for (let index = 1; index < lines.length; index++) {
+    const line = lines[index];
+    if (line === undefined || line === "") {
+      continue;
+    }
+    const match = RUN_LINE.exec(line);
+    return match?.[1] === undefined ? undefined : BigInt(match[1]);
+  }
+  return;
+}
+
+/**
+ * Returns the maximum defined BigInt run ID, or undefined when none are recorded.
+ * @param {...(bigint | undefined)} values
+ * @returns {bigint | undefined}
+ */
+function maxRunId(...values) {
+  /** @type {bigint | undefined} */
+  let highest;
+  for (const value of values) {
+    if (value !== undefined && (highest === undefined || value > highest)) {
+      highest = value;
+    }
+  }
+  return highest;
+}
+
+/** @param {unknown} value @param {string} name @returns {string} */
+function requiredSingleLine(value, name) {
+  const text = string(value, `${name} must be a string`);
+  assert.ok(text !== "" && !/[\r\n]/.test(text), `${name} must be a non-empty single-line string`);
+  return text;
+}
+
+/** @param {unknown} value @param {string} name @returns {string | undefined} */
+function optionalSingleLine(value, name) {
+  if (value === undefined) {
+    return;
+  }
+  const text = string(value, `${name} must be a string`);
+  assert.ok(!/[\r\n]/.test(text), `${name} must not contain CR or LF`);
+  return text;
+}
+
+/** @param {unknown} value @param {string} name @returns {boolean | undefined} */
+function optionalBoolean(value, name) {
+  if (value === undefined) {
+    return;
+  }
+  assert.ok(typeof value === "boolean", `${name} must be a boolean`);
+  return value;
+}
+
+/** @param {unknown} value @returns {"official" | "fork" | undefined} */
+function optionalFlavor(value) {
+  if (value === undefined) {
+    return;
+  }
+  assert.ok(
+    value === "official" || value === "fork",
+    `Invalid qualification flavor: ${JSON.stringify(value)}`,
   );
-  const identityFields = readRecord(host ?? {});
-  const provenance = readRecord(identityFields.provenance ?? {});
+  return value;
+}
+
+/** @param {unknown} value @returns {HostEvidence | undefined} */
+function optionalHost(value) {
+  if (value === undefined) {
+    return;
+  }
+  const record = readRecord(value, "host must be a JSON object");
+  const version = optionalSingleLine(record.version, "host.version");
+  /** @type {{ ref?: string | undefined, version?: string | undefined } | undefined} */
+  let provenance;
+  if (record.provenance !== undefined) {
+    const prov = readRecord(record.provenance, "host.provenance must be a JSON object");
+    const ref = optionalSingleLine(prov.ref, "host.provenance.ref");
+    const provVersion = optionalSingleLine(prov.version, "host.provenance.version");
+    provenance = {
+      ...(ref !== undefined ? { ref } : {}),
+      ...(provVersion !== undefined ? { version: provVersion } : {}),
+    };
+  }
   return {
-    repo: string(repo),
-    lane: string(lane),
-    source: string(source),
-    result: string(result),
-    ...details,
-    runtimeOnly: item.runtimeOnly === true,
-    target: string(provenance.ref ?? identityFields.version ?? item.target ?? "unresolved"),
+    ...(version !== undefined ? { version } : {}),
+    ...(provenance !== undefined ? { provenance } : {}),
   };
 }
-/** @param {string} repo */
-export const reportKey = (repo) => `<!-- pi-compatibility:${repo} -->`;
-/** @param {Evidence} result */
-const identity = (result) =>
-  result.host?.provenance?.ref ?? result.host?.version ?? result.target ?? "unresolved";
 
-// One report per repository: the latest run's lanes across both hosts. Only required lanes keep it failing,
-// and only complete required evidence may close it (a failed runner can omit an artifact).
-/** @param {Evidence[]} qualifications @param {string} runUrl @param {FleetEntry[]} [inventory] */
-export function failureReports(qualifications, runUrl, inventory = fleet) {
-  const groups = Map.groupBy(qualifications, (result) => result.repo);
-  return [...groups].map(([repo, results]) => {
-    results.sort((a, b) =>
-      `${String(a.flavor)}/${String(a.platform)}/${String(a.node)}`.localeCompare(
-        `${String(b.flavor)}/${String(b.platform)}/${String(b.node)}`,
-      ),
-    );
-    const failures = results.filter((result) => result.result !== "passed");
-    const entry = inventory.find((item) => item.repo === repo);
-    const source = results[0]?.source;
-    const complete =
-      entry !== undefined &&
-      source !== undefined &&
-      /^[a-f0-9]{40}$/.test(source) &&
-      results.every((result) => result.source === source) &&
-      (!results.some((lane) => lane.runtimeOnly === true) ||
-        results.some((lane) => lane.lane === "static")) &&
-      fleetLanes(entry).every(({ host, os, node }) =>
-        results.some(
-          (result) =>
-            result.flavor === host &&
-            result.platform === runnerPlatform(os) &&
-            result.node?.startsWith(`v${node}.`) === true,
-        ),
-      );
-    const hosts = [
-      ...new Set(
-        results
-          .filter((result) => present(result.flavor))
-          .map((result) => `${String(result.flavor)} ${identity(result)}`),
-      ),
-    ];
-    /** @param {Evidence} result */
-    const label = (result) =>
-      result.lane === "static"
-        ? "static"
-        : `${String(result.flavor)} ${identity(result)} / ${String(result.platform)} / ${String(result.node)}`;
-    const body = [
-      reportKey(repo),
-      `Latest qualification: ${runUrl}`,
-      "",
-      `Repository: fitchmultz/${repo}. Hosts: ${hosts.length > 0 ? hosts.join(", ") : "not yet available"}.`,
-      "",
-      ...results.map(
-        (result) =>
-          `- ${label(result)}: **${result.result}**${present(result.phase) ? ` (${result.phase})` : ""}; source \`${result.source}\`.`,
-      ),
-      "",
-      ...failures.flatMap((result) => [
-        `${label(result)}:`,
-        "```text",
-        (result.error ?? "See the failing job log").slice(0, 5000),
-        "```",
-        "",
-      ]),
-      "Reproduce by checking out the recorded source commit and this run's automation revision, then running:",
-      "",
-      "```sh",
-      ...new Set(
-        (failures.length > 0 ? failures : results).map((result) =>
-          result.lane === "static"
-            ? "npm ci --ignore-scripts && npm run check:static"
-            : `node scripts/qualify.mjs --repo ${repo} --source /path/to/checkout --host ${String(result.flavor)} --target ${result.flavor === "fork" ? "/path/to/downloaded/fork-host-artifact" : identity(result)} --output /tmp/pi-qualification --published${result.runtimeOnly === true ? " --runtime-only" : ""}`,
-        ),
-      ),
-      "```",
-      "",
-      "This single issue tracks the repository across official and fork hosts; each canary run updates it and closes it once every required lane passes. Supported and tested platforms are Apple Silicon macOS and Linux. The run's qualification artifacts include the selected SDK/CLI paths and hashes, host provenance, packed npm artifact, and native probe output. Repair through the repository's normal PR and compatibility checks; this canary never creates a repair PR or promotes a release.",
-    ].join("\n");
+/** @param {unknown} value @returns {SecondaryError[] | undefined} */
+function optionalSecondaryErrors(value) {
+  if (value === undefined) {
+    return;
+  }
+  return readArray(value, "secondaryErrors must be an array").map((item) => {
+    const entry = readRecord(item, "secondaryErrors entries must be JSON objects");
     return {
-      key: reportKey(repo),
-      repo,
-      failed: failures.length > 0,
-      complete,
-      title: `Pi compatibility: ${repo}`,
-      body,
+      phase: requiredSingleLine(entry.phase, "secondaryErrors[].phase"),
+      error: string(entry.error, "secondaryErrors[].error must be a string"),
     };
   });
 }
 
+/**
+ * Validates and normalizes one qualification.json artifact at the parsing boundary.
+ * @param {unknown} value
+ * @returns {Evidence}
+ */
+export function evidence(value) {
+  const item = readRecord(value, "Qualification artifact must be a JSON object");
+  const repo = readMatch(item.repo, REPO_PATTERN, "Invalid qualification repository");
+  assert.notEqual(repo, "infrastructure", "Qualification repository cannot be infrastructure");
+  const result = string(item.result, "Qualification result must be a string");
+  assert.ok(result === "passed" || result === "failed", `Invalid qualification result: ${result}`);
+  const source = readMatch(item.source, SHA_PATTERN, "Invalid qualification source commit");
+  const lane = requiredSingleLine(item.lane, "lane");
+  const flavor = optionalFlavor(item.flavor);
+  const node = optionalSingleLine(item.node, "node");
+  const platform = optionalSingleLine(item.platform, "platform");
+  const phase = optionalSingleLine(item.phase, "phase");
+  const rawTarget = optionalSingleLine(item.target, "target");
+  const error = item.error === undefined ? undefined : string(item.error, "error must be a string");
+  const runtimeOnly = optionalBoolean(item.runtimeOnly, "runtimeOnly") ?? false;
+  const sourceDirty = optionalBoolean(item.sourceDirty, "sourceDirty") ?? false;
+  const host = optionalHost(item.host);
+  const secondaryErrors = optionalSecondaryErrors(item.secondaryErrors);
+  return {
+    repo,
+    lane,
+    source,
+    result,
+    ...(flavor !== undefined ? { flavor } : {}),
+    ...(node !== undefined ? { node } : {}),
+    ...(platform !== undefined ? { platform } : {}),
+    ...(phase !== undefined ? { phase } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(secondaryErrors !== undefined ? { secondaryErrors } : {}),
+    ...(host !== undefined ? { host } : {}),
+    runtimeOnly,
+    sourceDirty,
+    target: resolveTarget(host, rawTarget),
+  };
+}
+
+/**
+ * @param {string} repo
+ * @returns {string}
+ */
+export const reportKey = (repo) => `<!-- pi-compatibility:${repo} -->`;
+
+/** @param {Evidence} result @returns {string} */
+function laneLabel(result) {
+  if (result.lane === "static") {
+    return "static";
+  }
+  return `${String(result.flavor)} ${resolveTarget(result.host, result.target)} / ${String(result.platform)} / ${String(result.node)}`;
+}
+
+/** @param {Evidence} result @returns {string} */
+function laneSortKey(result) {
+  return [
+    result.lane,
+    result.flavor ?? "",
+    result.platform ?? "",
+    result.node ?? "",
+    resolveTarget(result.host, result.target),
+    result.source,
+    result.result,
+    result.phase ?? "",
+  ].join("\0");
+}
+
+/** @param {Evidence} result @returns {string} */
+function formatErrorText(result) {
+  const primary = present(result.error) ? result.error : "See the failing job log";
+  const secondary = result.secondaryErrors;
+  if (secondary === undefined || secondary.length === 0) {
+    return primary.slice(0, MAX_ERROR_LENGTH);
+  }
+  const secondaryBlock = secondary
+    .map(
+      ({ phase, error }) =>
+        `Secondary error (${phase}):\n${error !== "" ? error : "See the failing job log"}`,
+    )
+    .join("\n\n");
+  if (primary.length + 2 + secondaryBlock.length <= MAX_ERROR_LENGTH) {
+    return `${primary}\n\n${secondaryBlock}`;
+  }
+  const secondaryBudget = Math.min(secondaryBlock.length, SECONDARY_ERROR_RESERVE);
+  const primaryPart = primary.slice(0, Math.max(MAX_ERROR_LENGTH - 2 - secondaryBudget, 0));
+  const remaining = MAX_ERROR_LENGTH - primaryPart.length - 2;
+  return `${primaryPart}\n\n${secondaryBlock.slice(0, remaining)}`;
+}
+
+/** @param {Evidence} result @returns {string[]} */
+function formatFailureSection(result) {
+  const errorText = formatErrorText(result);
+  const fence = codeFence(errorText);
+  return [`${laneLabel(result)}:`, `${fence}text`, errorText, fence, ""];
+}
+
+/** @param {string} repo @param {Evidence} result @returns {string} */
+function reproCommand(repo, result) {
+  if (result.lane === "static") {
+    return "npm ci --ignore-scripts && npm run check:static";
+  }
+  const target =
+    result.flavor === "fork"
+      ? "/path/to/downloaded/fork-host-artifact"
+      : resolveTarget(result.host, result.target);
+  return `node scripts/qualify.mjs --repo ${shellArg(repo)} --source /path/to/checkout --host ${shellArg(String(result.flavor))} --target ${shellArg(target)} --output /tmp/pi-qualification --published${result.runtimeOnly === true ? " --runtime-only" : ""}`;
+}
+
+/** @param {Evidence[]} results @returns {boolean} */
+function hasConsistentHostIdentities(results) {
+  /** @type {Map<string, string>} */
+  const byFlavor = new Map();
+  for (const result of results) {
+    if (result.lane === "static") {
+      continue;
+    }
+    if (!present(result.flavor)) {
+      return false;
+    }
+    const target = resolveTarget(result.host, result.target);
+    if (target === "unresolved") {
+      return false;
+    }
+    const recorded = byFlavor.get(result.flavor);
+    if (recorded !== undefined && recorded !== target) {
+      return false;
+    }
+    byFlavor.set(result.flavor, target);
+  }
+  return true;
+}
+
+/** @param {Evidence[]} results @param {FleetEntry | undefined} entry @returns {boolean} */
+function isReportComplete(results, entry) {
+  const source = results[0]?.source;
+  if (
+    entry === undefined ||
+    source === undefined ||
+    !SHA_PATTERN.test(source) ||
+    !results.every((result) => result.source === source && result.sourceDirty !== true) ||
+    !hasConsistentHostIdentities(results)
+  ) {
+    return false;
+  }
+  const splitReady =
+    !results.some((lane) => lane.runtimeOnly === true) ||
+    results.some((lane) => lane.lane === "static");
+  if (!splitReady) {
+    return false;
+  }
+  return fleetLanes(entry).every(({ host, os, node }) =>
+    results.some(
+      (result) =>
+        result.flavor === host &&
+        result.platform === runnerPlatform(os) &&
+        result.node?.startsWith(`v${node}.`) === true,
+    ),
+  );
+}
+
+/**
+ * @param {string} repo
+ * @param {Evidence[]} results
+ * @param {Evidence[]} failures
+ * @param {string} runUrl
+ * @returns {string}
+ */
+function buildReportBody(repo, results, failures, runUrl) {
+  const hosts = [
+    ...new Set(
+      results
+        .filter((result) => present(result.flavor))
+        .map((result) => `${String(result.flavor)} ${resolveTarget(result.host, result.target)}`),
+    ),
+  ].sort(compareCodeUnits);
+  const reproCommands = [
+    ...new Set(
+      (failures.length > 0 ? failures : results).map((result) => reproCommand(repo, result)),
+    ),
+  ];
+  const reproFence = codeFence(reproCommands.join("\n"));
+  return [
+    reportKey(repo),
+    `Latest qualification: ${runUrl}`,
+    "",
+    `Repository: fitchmultz/${repo}. Hosts: ${hosts.length > 0 ? hosts.join(", ") : "not yet available"}.`,
+    "",
+    ...results.map(
+      (result) =>
+        `- ${laneLabel(result)}: **${result.result}**${present(result.phase) ? ` (${result.phase})` : ""}; source \`${result.source}\`.`,
+    ),
+    "",
+    ...failures.flatMap(formatFailureSection),
+    "Reproduce by checking out the recorded source commit and this run's automation revision, then running:",
+    "",
+    `${reproFence}sh`,
+    ...reproCommands,
+    reproFence,
+    "",
+    "This single issue tracks the repository across official and fork hosts; each canary run updates it and closes it once every required lane passes. Supported and tested platforms are Apple Silicon macOS and Linux. The run's qualification artifacts include the selected SDK/CLI paths and hashes, host provenance, packed npm artifact, and native probe output. Repair through the repository's normal PR and compatibility checks; this canary never creates a repair PR or promotes a release.",
+  ].join("\n");
+}
+
+// One report per repository: the latest run's lanes across both hosts. Only required lanes keep it failing,
+// and only complete required evidence may close it (a failed runner can omit an artifact).
+/**
+ * @param {Evidence[]} qualifications
+ * @param {string} runUrl
+ * @param {FleetEntry[]} [inventory]
+ * @returns {Report[]}
+ */
+export function failureReports(qualifications, runUrl, inventory = fleet) {
+  const groups = Map.groupBy(qualifications, (result) => result.repo);
+  return [...groups]
+    .sort(([a], [b]) => compareCodeUnits(a, b))
+    .map(([repo, groupResults]) => {
+      const results = [...groupResults].sort((a, b) =>
+        compareCodeUnits(laneSortKey(a), laneSortKey(b)),
+      );
+      const failures = results.filter((result) => result.result !== "passed");
+      const entry = inventory.find((item) => item.repo === repo);
+      return {
+        key: reportKey(repo),
+        repo,
+        failed: failures.length > 0,
+        complete: isReportComplete(results, entry),
+        title: `Pi compatibility: ${repo}`,
+        body: buildReportBody(repo, results, failures, runUrl),
+      };
+    });
+}
+
+/** @param {string | undefined} timestamp @returns {number} */
+function parseTimestamp(timestamp) {
+  if (!present(timestamp)) {
+    return Number.NEGATIVE_INFINITY;
+  }
+  const parsed = Date.parse(timestamp);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+/** @param {Issue} a @param {Issue} b @returns {number} */
+function compareIssuesByRecency(a, b) {
+  const aTime = parseTimestamp(a.updated_at);
+  const bTime = parseTimestamp(b.updated_at);
+  if (aTime !== bTime) {
+    return aTime < bTime ? 1 : -1;
+  }
+  return (a.number ?? 0) - (b.number ?? 0);
+}
+
 // Choose the issue that carries a repository's report and every older duplicate that it supersedes.
-/** @param {Issue[]} issues @param {{key:string}} report */
+/**
+ * @param {Issue[]} issues
+ * @param {{key:string}} report
+ * @returns {{canonical: Issue | undefined, duplicates: Issue[]}}
+ */
 export function matchIssues(issues, report) {
+  const targetRepo = markerRepo(report.key);
   const related = issues
-    .filter((issue) => issue.body?.includes(report.key) === true)
-    .sort((a, b) => Date.parse(b.updated_at ?? "0") - Date.parse(a.updated_at ?? "0"));
+    .filter(
+      (issue) =>
+        issue.pull_request === undefined &&
+        targetRepo !== undefined &&
+        markerRepo(issue.body) === targetRepo,
+    )
+    .sort(compareIssuesByRecency);
   const canonical = related.find((issue) => issue.state === "open") ?? related[0];
   return {
     canonical,
@@ -135,21 +522,25 @@ export function matchIssues(issues, report) {
 
 // Removed fleet entries produce no new qualification artifacts. Retire only open, marker-owned
 // issues for those entries, separately from passing qualification (which still needs full evidence).
-/** @param {Issue[]} issues @param {FleetEntry[]} [inventory] */
+/**
+ * @param {Issue[]} issues
+ * @param {FleetEntry[]} [inventory]
+ * @returns {{repo: string, issue: Issue}[]}
+ */
 export function retiredIssues(issues, inventory = fleet) {
   const active = new Set(inventory.map((entry) => entry.repo));
   return issues.flatMap((issue) => {
     if (issue.state !== "open" || issue.pull_request !== undefined) {
       return [];
     }
-    const repo = issue.body?.match(/^<!-- pi-compatibility:([A-Za-z0-9_.-]+) -->$/m)?.[1];
+    const repo = markerRepo(issue.body);
     return repo !== undefined && repo !== "infrastructure" && !active.has(repo)
       ? [{ repo, issue }]
       : [];
   });
 }
 
-/** @param {Report} report */
+/** @param {Report} report @returns {string} */
 function statusLabel(report) {
   if (report.failed) {
     return "FAIL";
@@ -157,25 +548,43 @@ function statusLabel(report) {
   return report.complete ? "PASS" : "INCOMPLETE";
 }
 
-/** @param {string} directory @param {string} conclusion @param {string} runUrl @param {string} selection */
-function canaryReports(directory, conclusion, runUrl, selection) {
-  const names = new Set(selection.split(","));
-  const inventory =
-    selection === "all" ? fleet : fleet.filter(({ repo }) => names.has(`fitchmultz/${repo}`));
+/** @param {string} selection @returns {FleetEntry[]} */
+function selectInventory(selection) {
+  if (selection === "all") {
+    return fleet;
+  }
+  const requested = selection.split(",");
+  const names = new Set(requested);
+  const inventory = fleet.filter(({ repo }) => names.has(`fitchmultz/${repo}`));
   assert.ok(
-    selection === "all" || inventory.length === names.size,
+    requested.length === names.size && inventory.length === names.size,
     `Unknown fleet selection: ${selection}`,
   );
+  return inventory;
+}
+
+/** @param {string} directory @param {string} conclusion @param {string} runUrl @param {string} selection */
+function canaryReports(directory, conclusion, runUrl, selection) {
+  const inventory = selectInventory(selection);
+  const selectedRepos = new Set(inventory.map(({ repo }) => repo));
   const artifacts =
-    conclusion === "download-failed" ? [] : globSync("**/qualification.json", { cwd: directory });
-  const qualifications = artifacts
-    .map((file) => evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8"))))
-    .filter(({ repo }) => selection === "all" || names.has(`fitchmultz/${repo}`));
+    conclusion === "download-failed"
+      ? []
+      : globSync("**/qualification.json", { cwd: directory }).sort(compareCodeUnits);
+  const qualifications = artifacts.map((file) => {
+    const parsed = evidence(JSON.parse(readFileSync(resolve(directory, file), "utf8")));
+    assert.ok(
+      selectedRepos.has(parsed.repo),
+      `Qualification artifact ${file} references repository not in selected fleet inventory: ${parsed.repo}`,
+    );
+    return parsed;
+  });
   /** @type {Report[]} */
-  const reports = failureReports(qualifications, runUrl);
+  const reports = failureReports(qualifications, runUrl, inventory);
   const incomplete = inventory
     .filter((entry) => !reports.some((report) => report.repo === entry.repo && report.complete))
-    .map((entry) => entry.repo);
+    .map((entry) => entry.repo)
+    .sort(compareCodeUnits);
   const missing = qualifications.length === 0;
   const invalid = missing || (conclusion === "success" && incomplete.length > 0);
   const diagnostic = missing
@@ -187,124 +596,162 @@ function canaryReports(directory, conclusion, runUrl, selection) {
     return { reports, error };
   }
   // Resolver/build/runner failures can happen before any per-repository evidence exists.
+  const infraFailed =
+    invalid || (conclusion !== "success" && !reports.some((report) => report.failed));
+  const showDiagnostic = missing || incomplete.length > 0;
   reports.push({
     key: "<!-- pi-compatibility:infrastructure -->",
-    failed: invalid || (conclusion !== "success" && !reports.some((report) => report.failed)),
-    complete: conclusion === "success" && !invalid,
+    failed: infraFailed,
+    complete: !infraFailed && incomplete.length === 0,
     title: "Pi compatibility: fleet qualification infrastructure",
-    body: `<!-- pi-compatibility:infrastructure -->\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}. ${invalid ? diagnostic : ""} A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
+    body: `<!-- pi-compatibility:infrastructure -->\n\nLatest run: ${runUrl}\n\nQualification result: ${conclusion}.${showDiagnostic ? ` ${diagnostic}` : ""} A failed run without a package failure needs investigation in the resolver, fork build or runner jobs. Incomplete publication is infrastructure; it is not an extension incompatibility.`,
   });
   return { reports, error };
 }
 
-async function main() {
-  const [directory, conclusion] = process.argv.slice(2);
-  assert.ok(
-    present(directory) && present(conclusion),
-    "Usage: report-canary.mjs ARTIFACT_DIRECTORY QUALIFICATION_RESULT",
-  );
-  const repository = process.env.GITHUB_REPOSITORY ?? "";
-  assert.equal(
-    repository,
-    "fitchmultz/.github",
-    "Canary reports belong in the automation repository",
-  );
-  const runUrl = `https://github.com/${repository}/actions/runs/${string(process.env.GITHUB_RUN_ID)}`;
-  const selection = process.env.CANARY_REPOSITORY ?? "all";
-  const { reports, error } = canaryReports(directory, conclusion, runUrl, selection);
-  if (error !== undefined) {
-    console.error(error);
-    process.exitCode = 1;
-  }
-  /** @param {string} path @param {string} [method] @param {object} [body] */
-  async function github(path, method = "GET", body) {
+/** @param {string} repository @returns {GitHubClient} */
+function createGitHubClient(repository) {
+  return async function github(path, method = "GET", body) {
+    const displayPath = path === "" ? "/" : path;
+    const headers = {
+      ...githubHeaders(),
+      "X-GitHub-Api-Version": "2022-11-28",
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    };
     const response = await releaseFetch(
       "GitHub",
       `https://api.github.com/repos/${repository}${path !== "" ? `/${path}` : ""}`,
       {
         method,
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${process.env.GH_TOKEN ?? ""}`,
-          "Content-Type": "application/json",
-        },
+        headers,
         signal: AbortSignal.timeout(30_000),
-        ...(body ? { body: JSON.stringify(body) } : {}),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       },
     );
     if (!response.ok) {
-      throw new Error(`GitHub canary report ${method} ${path}: HTTP ${response.status}`);
+      const statusText = response.statusText !== "" ? ` ${response.statusText}` : "";
+      const requestId = response.headers.get("x-github-request-id");
+      const requestDetail = present(requestId) ? ` (request ${requestId})` : "";
+      throw new Error(
+        `GitHub canary report ${method} ${displayPath}: HTTP ${String(response.status)}${statusText}${requestDetail}`,
+      );
     }
-    return response.json();
-  }
-  // Resolve the current default branch independently of the trigger's webhook payload.
-  const defaultBranch = readRecord(await github("")).default_branch;
-  const issues = await listIssues();
-  async function listIssues() {
-    /** @type {Issue[]} */
-    const entries = [];
-    for (let page = 1; ; page++) {
-      const batch = await github(`issues?state=all&per_page=100&page=${page}`);
-      const items = records(batch);
-      for (const issue of items) {
-        if (issue.pull_request !== undefined) {
-          continue;
-        }
-        assert.ok(typeof issue.number === "number");
-        entries.push({
-          number: issue.number,
-          body: string(issue.body ?? ""),
-          state: string(issue.state),
-          updated_at: string(issue.updated_at ?? "0"),
-        });
-      }
-      if (items.length < 100) {
-        break;
-      }
-    }
-    return entries;
-  }
-  for (const report of reports) {
-    await update(report);
-  }
-  /** @param {Report} report */
-  async function update(report) {
-    const { canonical, duplicates } = matchIssues(issues, report);
-    await updateTracker();
-    async function updateTracker() {
-      if (report.failed || report.complete) {
-        if (canonical) {
-          await github(`issues/${String(canonical.number)}`, "PATCH", {
-            title: report.title,
-            body: report.body,
-            state: report.failed ? "open" : "closed",
-            ...(report.failed ? {} : { state_reason: "completed" }),
-          });
-        } else if (report.failed) {
-          await github("issues", "POST", { title: report.title, body: report.body });
-        }
-      }
-    }
-    const superseded = report.complete ? duplicates : [];
-    for (const duplicate of superseded) {
-      await github(`issues/${String(duplicate.number)}/comments`, "POST", {
-        body: `Superseded by ${canonical ? `#${String(canonical.number)}` : "the repository's single compatibility issue"}, which now tracks ${report.repo ?? "this report"} across all hosts. Latest run: ${runUrl}`,
-      });
-      await github(`issues/${String(duplicate.number)}`, "PATCH", {
-        state: "closed",
-        state_reason: "not_planned",
+    try {
+      return await response.json();
+    } catch (cause) {
+      throw new Error(`GitHub canary report ${method} ${displayPath}: invalid JSON response`, {
+        cause,
       });
     }
-    console.log(
-      `${statusLabel(report)} ${report.title}${canonical ? ` (#${String(canonical.number)})` : ""}${superseded.length > 0 ? `; superseded ${superseded.map((issue) => `#${String(issue.number)}`).join(", ")}` : ""}`,
-    );
+  };
+}
+
+/** @param {GitHubClient} github @returns {Promise<Issue[]>} */
+async function listIssues(github) {
+  /** @type {Issue[]} */
+  const entries = [];
+  for (let page = 1; ; page++) {
+    const batch = await github(`issues?state=all&per_page=100&page=${String(page)}`);
+    const items = records(batch);
+    for (const issue of items) {
+      if (issue.pull_request !== undefined) {
+        continue;
+      }
+      assert.ok(
+        typeof issue.number === "number" && Number.isSafeInteger(issue.number) && issue.number > 0,
+        `Invalid GitHub issue number: ${String(issue.number)}`,
+      );
+      entries.push({
+        number: issue.number,
+        body: string(issue.body ?? ""),
+        state: string(issue.state),
+        updated_at: string(issue.updated_at ?? "0"),
+      });
+    }
+    if (items.length < 100) {
+      break;
+    }
   }
-  const canRetire =
-    selection === "all" &&
-    error === undefined &&
-    present(defaultBranch) &&
-    process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
-  for (const { repo, issue } of canRetire ? retiredIssues(issues) : []) {
+  return entries;
+}
+
+/**
+ * @param {GitHubClient} github
+ * @param {Report} report
+ * @param {Issue | undefined} canonical
+ */
+async function syncTracker(github, report, canonical) {
+  if (!report.failed && !report.complete) {
+    return;
+  }
+  if (canonical) {
+    await github(`issues/${String(canonical.number)}`, "PATCH", {
+      title: report.title,
+      body: report.body,
+      state: report.failed ? "open" : "closed",
+      ...(report.failed ? {} : { state_reason: "completed" }),
+    });
+    return;
+  }
+  if (report.failed) {
+    await github("issues", "POST", { title: report.title, body: report.body });
+  }
+}
+
+/**
+ * @param {GitHubClient} github
+ * @param {Issue[]} issues
+ * @param {Report} report
+ * @param {string} runUrl
+ * @param {bigint} currentRunId
+ * @param {bigint | undefined} infraRunId
+ */
+async function updateReport(github, issues, report, runUrl, currentRunId, infraRunId) {
+  const { canonical, duplicates } = matchIssues(issues, report);
+  const recorded = maxRunId(
+    infraRunId,
+    recordedRunId(canonical?.body),
+    ...duplicates.map((issue) => recordedRunId(issue.body)),
+  );
+  if (recorded !== undefined && currentRunId < recorded) {
+    console.log(`STALE ${report.title} (run ${String(currentRunId)} < ${String(recorded)})`);
+    return;
+  }
+  await syncTracker(github, report, canonical);
+  const superseded = report.complete ? duplicates : [];
+  for (const duplicate of superseded) {
+    await github(`issues/${String(duplicate.number)}/comments`, "POST", {
+      body: `Superseded by ${canonical ? `#${String(canonical.number)}` : "the repository's single compatibility issue"}, which now tracks ${report.repo ?? "this report"} across all hosts. Latest run: ${runUrl}`,
+    });
+    await github(`issues/${String(duplicate.number)}`, "PATCH", {
+      state: "closed",
+      state_reason: "not_planned",
+    });
+  }
+  const canonicalNote = canonical ? ` (#${String(canonical.number)})` : "";
+  const supersededNote =
+    superseded.length > 0
+      ? `; superseded ${superseded.map((issue) => `#${String(issue.number)}`).join(", ")}`
+      : "";
+  console.log(`${statusLabel(report)} ${report.title}${canonicalNote}${supersededNote}`);
+}
+
+/**
+ * @param {GitHubClient} github
+ * @param {Issue[]} issues
+ * @param {string} runUrl
+ * @param {bigint} currentRunId
+ * @param {bigint | undefined} infraRunId
+ */
+async function retireRemovedIssues(github, issues, runUrl, currentRunId, infraRunId) {
+  for (const { repo, issue } of retiredIssues(issues)) {
+    const recorded = maxRunId(infraRunId, recordedRunId(issue.body));
+    if (recorded !== undefined && currentRunId < recorded) {
+      console.log(
+        `STALE RETIREMENT Pi compatibility: ${repo} (#${String(issue.number)}) (run ${String(currentRunId)} < ${String(recorded)})`,
+      );
+      continue;
+    }
     await github(`issues/${String(issue.number)}/comments`, "POST", {
       body: `fitchmultz/${repo} is no longer in this canary revision's fleet.json. Closing this automation-owned tracking issue as not planned, not as a passing compatibility check. The last qualification evidence above is retained. Latest canary: ${runUrl}`,
     });
@@ -313,6 +760,56 @@ async function main() {
       state_reason: "not_planned",
     });
     console.log(`RETIRED Pi compatibility: ${repo} (#${String(issue.number)})`);
+  }
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  assert.equal(args.length, 2, "Usage: report-canary.mjs ARTIFACT_DIRECTORY QUALIFICATION_RESULT");
+  const [directory, conclusion] = args;
+  assert.ok(
+    present(directory) && present(conclusion),
+    "Usage: report-canary.mjs ARTIFACT_DIRECTORY QUALIFICATION_RESULT",
+  );
+  assert.ok(VALID_CONCLUSIONS.has(conclusion), `Invalid qualification result: ${conclusion}`);
+  const repository = process.env.GITHUB_REPOSITORY ?? "";
+  assert.equal(
+    repository,
+    "fitchmultz/.github",
+    "Canary reports belong in the automation repository",
+  );
+  const runId = readMatch(
+    process.env.GITHUB_RUN_ID,
+    RUN_ID_PATTERN,
+    "GITHUB_RUN_ID must be a positive integer",
+  );
+  const currentRunId = BigInt(runId);
+  const runUrl = `https://github.com/${repository}/actions/runs/${runId}`;
+  const selection = process.env.CANARY_REPOSITORY ?? "all";
+  const { reports, error } = canaryReports(directory, conclusion, runUrl, selection);
+  if (error !== undefined) {
+    console.error(error);
+    process.exitCode = 1;
+  }
+  const github = createGitHubClient(repository);
+  // Resolve the current default branch independently of the trigger's webhook payload.
+  const defaultBranch = readRecord(await github("")).default_branch;
+  const issues = await listIssues(github);
+  const infraRunId = maxRunId(
+    ...issues
+      .filter((issue) => markerRepo(issue.body) === "infrastructure")
+      .map((issue) => recordedRunId(issue.body)),
+  );
+  for (const report of reports) {
+    await updateReport(github, issues, report, runUrl, currentRunId, infraRunId);
+  }
+  const canRetire =
+    selection === "all" &&
+    error === undefined &&
+    present(defaultBranch) &&
+    process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
+  if (canRetire) {
+    await retireRemovedIssues(github, issues, runUrl, currentRunId, infraRunId);
   }
 }
 
