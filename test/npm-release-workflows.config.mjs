@@ -83,6 +83,7 @@ await test("prepare isolates draft access and uses workflow-owned runner scripts
     "inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha",
   );
   const checkout = readRecord(sparse.with);
+  assert.equal(checkout.repository, "${{ job.workflow_repository }}");
   assert.equal(checkout.ref, "${{ job.workflow_sha }}");
   assert.equal(checkout.path, "workflow-source");
   assert.equal(checkout["sparse-checkout-cone-mode"], false);
@@ -212,7 +213,7 @@ await test("the release planner checks out the source and resolves a full automa
   const env = readRecord(step.env);
   assert.equal(env.LC_ALL, "C");
   const script = string(step.run);
-  assert.match(script, /\^\[a-f0-9\]\{40\}\$/);
+  assert.match(script, /if \[\[ ! "\$RESOLVED_AUTOMATION_REF" =~ \^\[a-f0-9\]\{40\}\$ \]\]; then/);
   const planIndex = script.indexOf("node automation/scripts/npm-release.mjs plan");
   const resolveIndex = script.indexOf(
     'RESOLVED_AUTOMATION_REF="$(git -C automation rev-parse HEAD)"',
@@ -395,10 +396,10 @@ fi
       { mode: 0o755 },
     );
 
-    /** @param {Record<string, unknown>} manifest @param {string} [version] */
-    const runPin = (manifest, version = "10.0.0") => {
+    /** @param {Record<string, unknown>} manifest */
+    const runPin = (manifest) => {
       writeFileSync(npmLog, "");
-      writeFileSync(versionFile, `${version}\n`);
+      writeFileSync(versionFile, "10.0.0\n");
       writeJson(
         join(root, "automation/package.json"),
         build ? { packageManager: "npm@12.2.3" } : manifest,
@@ -420,10 +421,12 @@ fi
       readFileSync(npmLog, "utf8"),
       "true|exec --yes --package=npm@11.8.0 -- npm install --global --ignore-scripts npm@11.8.0\n",
     );
+    assert.equal(readFileSync(versionFile, "utf8"), "11.8.0\n");
 
-    const pinned = runPin(pin, "11.8.0");
+    const pinned = runPin({ packageManager: "npm@10.0.0" });
     assert.equal(pinned.status, 0, pinned.stderr);
     assert.equal(readFileSync(npmLog, "utf8"), "");
+    assert.equal(readFileSync(versionFile, "utf8"), "10.0.0\n");
 
     const omitted = runPin({});
     if (build) {

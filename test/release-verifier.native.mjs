@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   appendFileSync,
   mkdirSync,
@@ -13,12 +12,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { codingAgent, writeJson } from "../scripts/common.mjs";
+import { codingAgent, sha256Hex, sha512Sri, writeJson } from "../scripts/common.mjs";
 
 const verifier = fileURLToPath(new URL("../scripts/npm-release.mjs", import.meta.url));
 const source = "a".repeat(40);
 const forkRef = "b".repeat(40);
 const officialVersion = "1.4.0";
+
+/** @param {string} directory */
+function packNativeTarball(directory) {
+  const packed = spawnSync("tar", ["-czf", "candidate.tgz", "package"], {
+    cwd: directory,
+    encoding: "utf8",
+  });
+  assert.equal(packed.status, 0, packed.stderr !== "" ? packed.stderr : packed.error?.message);
+  return join(directory, "candidate.tgz");
+}
 
 /** @param {import("node:test").TestContext} t */
 function createNativeCandidate(t) {
@@ -32,12 +41,7 @@ function createNativeCandidate(t) {
     repository: { url: "git+https://github.com/fitchmultz/pi-oracle.git" },
   };
   writeJson(join(directory, "package/package.json"), manifest);
-  const packed = spawnSync("tar", ["-czf", "candidate.tgz", "package"], {
-    cwd: directory,
-    encoding: "utf8",
-  });
-  assert.equal(packed.status, 0, packed.stderr !== "" ? packed.stderr : packed.error?.message);
-  const tarball = join(directory, "candidate.tgz");
+  const tarball = packNativeTarball(directory);
   const bytes = readFileSync(tarball);
   const cohort = { [codingAgent]: officialVersion };
   /** @param {string} flavor @param {object} provenance */
@@ -65,8 +69,8 @@ function createNativeCandidate(t) {
     name: manifest.name,
     version: manifest.version,
     filename: "candidate.tgz",
-    sha256: createHash("sha256").update(bytes).digest("hex"),
-    integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    sha256: sha256Hex(bytes),
+    integrity: sha512Sri(bytes),
     notes: "Native release verifier test.",
     hosts: {
       official: host("official", { version: officialVersion, cohort }),
@@ -75,11 +79,11 @@ function createNativeCandidate(t) {
   };
   writeJson(join(directory, "release.json"), candidate);
   writeFileSync(join(directory, "release-notes.md"), `${candidate.notes}\n`);
-  return { root, directory, tarball, candidate };
+  return { root, directory, tarball, candidate, manifest };
 }
 
-/** @param {string} root @param {string} directory @param {string} repository */
-function runVerifier(root, directory, repository) {
+/** @param {string} root @param {string} directory @param {string} repository @param {string} [official] @param {string} [fork] */
+function runVerifier(root, directory, repository, official = officialVersion, fork = forkRef) {
   return spawnSync(
     process.execPath,
     [
@@ -92,9 +96,9 @@ function runVerifier(root, directory, repository) {
       "--release-source",
       source,
       "--official-version",
-      officialVersion,
+      official,
       "--fork-ref",
-      forkRef,
+      fork,
     ],
     {
       cwd: root,
@@ -116,4 +120,30 @@ await test("the real release verifier exits nonzero with a diagnostic when an ar
   const result = runVerifier(root, directory, candidate.repository);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Release tarball checksum changed/);
+});
+
+await test("the native verifier rejects a repacked manifest version even when both digests match", (t) => {
+  const { root, directory, candidate, manifest } = createNativeCandidate(t);
+  writeJson(join(directory, "package/package.json"), { ...manifest, version: "4.0.2" });
+  const bytes = readFileSync(packNativeTarball(directory));
+  writeJson(join(directory, "release.json"), {
+    ...candidate,
+    sha256: sha256Hex(bytes),
+    integrity: sha512Sri(bytes),
+  });
+  const result = runVerifier(root, directory, candidate.repository);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Packed version 4\.0\.2 differs from the candidate 4\.0\.1/);
+});
+
+await test("the native verifier rejects either mismatched selected host", (t) => {
+  const { root, directory, candidate } = createNativeCandidate(t);
+  for (const [official, fork, reason] of /** @type {const} */ ([
+    ["1.4.1", forkRef, /Official artifact differs from this run's resolved host/],
+    [officialVersion, "c".repeat(40), /Fork artifact differs from this run's resolved host/],
+  ])) {
+    const result = runVerifier(root, directory, candidate.repository, official, fork);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+  }
 });
