@@ -39,7 +39,9 @@ jobs:
   version:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    environment: release
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
     env:
       npm_config_cache: ${{ github.workspace }}/.npm-cache
     permissions:
@@ -65,31 +67,40 @@ jobs:
           package-manager-cache: false
       - name: Identify locked dependencies across version-only commits
         id: dependencies
+        if: github.event_name != 'workflow_run'
         shell: bash
         run: |
           hash="$(jq -c 'del(.version, .packages[""].version)' extension/package-lock.json | sha256sum)"
           echo "hash=${hash%% *}" >> "$GITHUB_OUTPUT"
       # Share only npm's content-addressed data, not npm exec installations or logs.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'workflow_run'
         with:
           path: ${{ env.npm_config_cache }}/_cacache
           key: npm-version-${{ runner.os }}-${{ runner.arch }}-${{ steps.dependencies.outputs.hash }}
           restore-keys: npm-version-${{ runner.os }}-${{ runner.arch }}-
       - name: Use the reviewed automation npm
+        if: github.event_name != 'workflow_run'
         shell: bash
         env:
           npm_config_ignore_scripts: 'true'
         run: |
-          PM="$(node -p 'require("./automation/package.json").packageManager')"
-          [[ "$PM" =~ ^npm@(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]
+          PM="$(node <<'JS'
+          const { packageManager } = require("./automation/package.json");
+          if (typeof packageManager !== "string" || !/^npm@(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(packageManager)) {
+            console.error("Invalid packageManager:", packageManager);
+            process.exitCode = 1;
+          } else {
+            console.log(packageManager);
+          }
+          JS
+          )"
           [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.repository }}
           permission-contents: write
       - id: reconcile
         name: Reconcile the next main release commit

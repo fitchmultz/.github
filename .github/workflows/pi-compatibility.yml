@@ -72,6 +72,7 @@ jobs:
     runs-on: &linux-runner >-
       ${{ toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest' ||
         fromJSON('["self-hosted","Linux","home-linux-isolated"]') }}
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
       official-matrix: ${{ steps.lanes.outputs.official }}
@@ -93,7 +94,7 @@ jobs:
           package-manager-cache: false
       - run: npm ci --omit=dev --ignore-scripts --no-audit
       - id: installer-cache
-        if: inputs.official-version != '' && inputs.official-installer-sha256 != ''
+        if: ${{ !inputs.docs-only && inputs.host != 'fork' && inputs.official-version != '' && inputs.official-installer-sha256 != '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .pi-official-installer-cache/official-installer.json
@@ -116,7 +117,7 @@ jobs:
           PI_OFFICIAL_INSTALLER_SHA256: ${{ inputs.official-installer-sha256 }}
         run: node scripts/resolve-matrix.mjs
       - if: steps.targets.outputs.officialInstallerSha256 != '' && steps.installer-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .pi-official-installer-cache/official-installer.json
           key: official-installer-v1-${{ steps.targets.outputs.officialVersion }}-${{ steps.targets.outputs.officialInstallerSha256 }}
@@ -125,10 +126,12 @@ jobs:
         env:
           MATRIX: ${{ steps.targets.outputs.matrix }}
         run: |
-          for host in official fork; do
-            lanes="$(jq -c --arg host "$host" '{include: [.include[] | select(.host == $host)]}' <<< "$MATRIX")"
-            echo "$host=$lanes" >> "$GITHUB_OUTPUT"
-          done
+          node -e '
+            const { include } = JSON.parse(process.env.MATRIX);
+            for (const host of ["official", "fork"]) {
+              console.log(host + "=" + JSON.stringify({ include: include.filter(lane => lane.host === host) }));
+            }
+          ' >> "$GITHUB_OUTPUT"
 
   static:
     needs: resolve
@@ -160,6 +163,7 @@ jobs:
         startsWith(matrix.os, 'macos-') && fromJSON('["self-hosted","macOS","ARM64"]') ||
         fromJSON('["self-hosted","Linux","home-linux-isolated"]')
       ) }}
+    timeout-minutes: 25
     steps:
       - &checkout-automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,26 +172,6 @@ jobs:
           ref: ${{ inputs.automation-ref || job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - &checkout-extension
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ matrix.repository }}
-          ref: ${{ matrix.ref }}
-          path: extension
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26'
-          # Isolated Linux runners already have a host-side npm tarball cache.
-          cache: &npm-cache ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
-          package-manager-cache: false
-          cache-dependency-path: |
-            extension/package-lock.json
-            extension/package.json
-      - &linux-setup
-        name: Configure hosted Linux DNS
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        run: bash automation/scripts/setup-linux-dns.sh
       - &checkout-workflow-scripts
         name: Check out the workflow's runner scripts for pinned automation
         id: workflow-scripts
@@ -206,11 +190,34 @@ jobs:
             /scripts/common.mjs
             /scripts/install-baseline-tools.sh
             /scripts/pack-fork.mjs
+            /scripts/setup-linux-dns.sh
           sparse-checkout-cone-mode: false
+      - &linux-setup
+        name: Configure hosted Linux DNS
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        env:
+          DNS_ROOT: &workflow-scripts-root ${{ steps.workflow-scripts.outcome == 'success' && 'workflow-source' || 'automation' }}
+        run: bash "$DNS_ROOT/scripts/setup-linux-dns.sh"
+      - &checkout-extension
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: extension
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          # Isolated Linux runners already have a host-side npm tarball cache.
+          cache: &npm-cache ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: false
+          cache-dependency-path: |
+            extension/package-lock.json
+            extension/package.json
       - name: &linux-linters-name Install verified ShellCheck, actionlint, and Ruff
         if: runner.os == 'Linux'
         env: &linux-linters-env
-          INSTALL_ROOT: &workflow-scripts-root ${{ steps.workflow-scripts.outcome == 'success' && 'workflow-source' || 'automation' }}
+          INSTALL_ROOT: *workflow-scripts-root
         run: &linux-linters-run bash "$INSTALL_ROOT/scripts/install-baseline-tools.sh"
       - &macos-prerequisites
         name: Install native offline test prerequisites (macOS)
@@ -263,6 +270,7 @@ jobs:
       - &skills-install
         name: Verify and install D2 and PMD
         if: *skills-tools
+        timeout-minutes: 5
         env:
           D2_ARCH: ${{ steps.skills-assets.outputs.arch }}
           D2_SHA: ${{ steps.skills-assets.outputs.d2 }}
@@ -271,17 +279,22 @@ jobs:
           dir="$RUNNER_TEMP/skills-archives"
           mkdir -p "$dir"
           if [[ ! -f "$dir/d2.tar.gz" ]]; then
-            curl -fsSL "https://github.com/d2lang/d2/releases/download/v0.12.0/d2-v0.12.0-linux-$D2_ARCH.tar.gz" -o "$dir/d2.tar.gz"
+            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
+              -o "$dir/d2.tar.gz" -- "https://github.com/d2lang/d2/releases/download/v0.12.0/d2-v0.12.0-linux-$D2_ARCH.tar.gz"
           fi
           if [[ ! -f "$dir/pmd.zip" ]]; then
-            curl -fL --retry 1 "$(jq -er .browser_download_url "$RUNNER_TEMP/asset.json")" -o "$dir/pmd.zip"
+            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
+              -o "$dir/pmd.zip" -- "$(jq -er .browser_download_url "$RUNNER_TEMP/asset.json")"
           fi
           printf '%s  %s\n' "$D2_SHA" "$dir/d2.tar.gz" "$PMD_SHA" "$dir/pmd.zip" | sha256sum -c -
           mkdir "$RUNNER_TEMP/d2"
           tar -xzf "$dir/d2.tar.gz" -C "$RUNNER_TEMP/d2"
-          sudo install -m 755 "$(find "$RUNNER_TEMP/d2" -type f -name d2 -print -quit)" /usr/local/bin/d2
+          d2_bin="$(find "$RUNNER_TEMP/d2" -type f -name d2 -print -quit)"
+          test -n "$d2_bin"
+          sudo install -m 755 "$d2_bin" /usr/local/bin/d2
           unzip -q "$dir/pmd.zip" -d "$RUNNER_TEMP/code-smells-pmd"
           bin="$(find "$RUNNER_TEMP/code-smells-pmd" -type f -path '*/bin/pmd' -print -quit)"
+          test -n "$bin"
           dirname "$bin" >> "$GITHUB_PATH"
       - &skills-uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -324,8 +337,11 @@ jobs:
           REPO: ${{ matrix.repo }}
           SOURCE: ${{ matrix.ref }}
         run: |
-          jq -n '{repo:env.REPO, source:env.SOURCE, lane:"static", phase:"static",
-            result:(if env.RESULT == "success" then "passed" else "failed" end)}' > qualification.json
+          node -e '
+            const { REPO: repo, SOURCE: source, RESULT } = process.env;
+            console.log(JSON.stringify({ repo, source, lane: "static", phase: "static",
+              result: RESULT === "success" ? "passed" : "failed" }));
+          ' > qualification.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && inputs.check-published }}
         with:
@@ -354,6 +370,7 @@ jobs:
         if: inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: *workflow-scripts-checkout
+      - *linux-setup
       - name: Check out the pinned fork in runner temp
         env:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
@@ -391,10 +408,24 @@ jobs:
           key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/common.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
       - name: Use the reviewed npm version
         if: steps.package-cache.outputs.cache-hit != 'true'
+        shell: bash
         run: &reviewed-npm |
-          PM="$(node -p 'require("./automation/package.json").packageManager')"
+          PM="$(node <<'JS'
+          const { packageManager } = require("./automation/package.json");
+          if (typeof packageManager !== "string" || !/^npm@(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(packageManager)) {
+            console.error("packageManager must be an exact npm version (npm@X.Y.Z)");
+            process.exitCode = 1;
+          } else {
+            console.log(packageManager);
+          }
+          JS
+          )"
           # Install with the target npm itself: an older npm cannot replace itself across majors in place.
-          [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global "$PM"
+          if [[ "$(npm --version)" != "${PM#npm@}" ]]; then
+            npm_config_ignore_scripts=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
+            hash -r
+            test "$(npm --version)" = "${PM#npm@}"
+          fi
       - name: Build the exact fork once for all compatibility lanes
         if: steps.package-cache.outputs.cache-hit != 'true'
         working-directory: *fork-build-dir
@@ -452,6 +483,8 @@ jobs:
       TMUX_VERSION: 3.8a
     steps: &lane-steps
       - *checkout-automation
+      - *checkout-workflow-scripts
+      - *linux-setup
       - *checkout-extension
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -469,8 +502,6 @@ jobs:
         with:
           name: ${{ inputs.fork-artifact || format('fork-host-{0}', needs.resolve.outputs.fork-ref) }}
           path: ${{ runner.temp }}/fork-package
-      - *linux-setup
-      - *checkout-workflow-scripts
       - name: *linux-linters-name
         if: runner.os == 'Linux' && !matrix.hasStatic
         env: *linux-linters-env
@@ -512,8 +543,8 @@ jobs:
           if [[ "$TMUX_CACHE_HIT" != true || "$cached_version" != "$expected_version" ]]; then
             bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" bison pkg-config libevent-dev libncurses-dev
             mkdir -p "$bin_dir"
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" \
-              "https://github.com/tmux/tmux/releases/download/$TMUX_VERSION/tmux-$TMUX_VERSION.tar.gz"
+            curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
+              -o "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -- "https://github.com/tmux/tmux/releases/download/$TMUX_VERSION/tmux-$TMUX_VERSION.tar.gz"
             echo "fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9  $RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" | sha256sum -c -
             tar -xzf "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -C "$RUNNER_TEMP"
             (cd "$RUNNER_TEMP/tmux-$TMUX_VERSION" && ./configure --prefix=/usr/local && make -j"$(nproc)")
@@ -626,7 +657,7 @@ jobs:
     steps: *lane-steps
 
   compatibility:
-    permissions: *contents-read
+    permissions: {}
     name: >-
       ${{ (toJSON(github.event.repository.private) == 'false' || (
         github.event.repository.private == true &&
@@ -659,6 +690,7 @@ jobs:
       )) }}
     needs: [resolve, static, fork-package, qualify-official, qualify-fork]
     runs-on: *linux-runner
+    timeout-minutes: 5
     steps:
       - name: Require every intended compatibility lane
         id: gate
@@ -685,7 +717,9 @@ jobs:
           github.event_name == 'pull_request' && inputs.repository == '' &&
           toJSON(github.event.repository.private) == 'false' &&
           needs.resolve.outputs.matrix != '{"include":[]}' &&
-          inputs.fork-source-artifact == '' && inputs.fork-artifact == '' }}
+          inputs.fork-source-artifact == '' && inputs.fork-artifact == '' &&
+          needs.resolve.outputs.official-version != '' && needs.resolve.outputs.fork-ref != '' &&
+          needs.resolve.outputs.tested-tree != '' }}
         id: receipt
         env:
           MATRIX: ${{ needs.resolve.outputs.matrix }}
