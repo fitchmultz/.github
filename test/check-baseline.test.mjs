@@ -912,6 +912,15 @@ await test(
       },
       { run: 'curl "https://example.org/tool-${MISSING_ARCH:-amd64}.tar.gz"' },
       { run: "curl --expand-url=https://example.org/tool-amd64.tar.gz" },
+      {
+        run: 'if [ -f flag ]; then opt=--platform=linux/amd64; else opt=--platform=linux/arm64; fi; docker build "$opt" .',
+      },
+      {
+        run: 'if [ -f flag ]; then opt=--platform=linux/amd64; else opt=--platform=linux/arm64; fi; alias="$opt"; docker build "$alias" .',
+      },
+      {
+        run: 'if [ -f flag ]; then plat=linux/amd64; else plat=linux/arm64; fi; opt="--platform=$plat"; docker build "$opt" .',
+      },
     ];
     for (const step of failingSteps) {
       workflow([step]);

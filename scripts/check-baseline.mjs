@@ -185,7 +185,8 @@ const shellSource = (text) =>
     .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
 
 const BRANCHED = Symbol("branched");
-/** @typedef {string | typeof BRANCHED} Value */
+const BRANCHED_PLATFORM = Symbol("branched-platform");
+/** @typedef {string | typeof BRANCHED | typeof BRANCHED_PLATFORM} Value */
 /** @typedef {Map<string, Value>} Values */
 
 const variableName = /^[A-Za-z_]\w*$/;
@@ -226,6 +227,7 @@ function expandWord(word, values) {
     return word.value;
   }
   const text = [];
+  let branched = false;
   for (const part of word.parts.flatMap(unquote)) {
     const ref = variableReference(part);
     if (ref === undefined) {
@@ -233,12 +235,19 @@ function expandWord(word, values) {
       continue;
     }
     const bound = values.get(ref.name);
+    if (bound === BRANCHED_PLATFORM) {
+      return BRANCHED_PLATFORM;
+    }
     if (bound === BRANCHED) {
-      return BRANCHED;
+      if (text.join("").startsWith("--platform=")) {
+        return BRANCHED_PLATFORM;
+      }
+      branched = true;
+      continue;
     }
     text.push(bound === "" ? (ref.fallback ?? bound) : (bound ?? ref.fallback ?? part.text));
   }
-  return text.join("");
+  return branched ? BRANCHED : text.join("");
 }
 
 /** @param {string} text */
@@ -286,7 +295,7 @@ function hasX86DownloadTarget(cmd, args) {
   for (const arg of args) {
     if (skip) {
       skip = false;
-    } else if (arg === BRANCHED) {
+    } else if (typeof arg !== "string") {
       return true;
     } else if (!options || !arg.startsWith("-")) {
       if (x86UrlPattern.test(arg)) {
@@ -379,7 +388,7 @@ function archOperand(word, values) {
   }
   const value = expandWord(word, values);
   if (
-    value === BRANCHED ||
+    typeof value !== "string" ||
     (probe.test(value) && word.parts?.every((part) => part.type === "SingleQuoted") === true)
   ) {
     return;
@@ -455,17 +464,16 @@ function unwrapExecution(name, args) {
   return { command, args };
 }
 
-/** @param {readonly Value[]} args @param {Command["args"]} words */
-function selectsAmd64Platform(args, words) {
+/** @param {readonly Value[]} args */
+function selectsAmd64Platform(args) {
   const end = args.indexOf("--");
   const flags = end < 0 ? args : args.slice(0, end);
   return flags.some((arg, i) => {
     const next = flags[i + 1];
-    const raw = words[words.length - args.length + i];
     return (
       arg === "--platform=linux/amd64" ||
-      (arg === "--platform" && (next === "linux/amd64" || next === BRANCHED)) ||
-      (arg === BRANCHED && raw?.type === "Word" && raw.value.startsWith("--platform="))
+      arg === BRANCHED_PLATFORM ||
+      (arg === "--platform" && (next === "linux/amd64" || typeof next !== "string"))
     );
   });
 }
@@ -501,9 +509,21 @@ function checkHomeCommands(script, env, loc) {
   function mergeValues(branches) {
     values = new Map();
     for (const name of new Set(branches.flatMap((branch) => [...branch.keys()]))) {
-      const first = branches[0]?.get(name) ?? "";
-      const unanimous = branches.every((branch) => (branch.get(name) ?? "") === first);
-      values.set(name, unanimous ? first : BRANCHED);
+      const vals = branches.map((branch) => branch.get(name) ?? "");
+      const [first] = vals;
+      if (first !== undefined && vals.every((val) => val === first)) {
+        values.set(name, first);
+      } else {
+        values.set(
+          name,
+          vals.some(
+            (val) =>
+              val === BRANCHED_PLATFORM || val === "--platform=linux/amd64" || val === "--platform",
+          )
+            ? BRANCHED_PLATFORM
+            : BRANCHED,
+        );
+      }
     }
   }
 
@@ -566,7 +586,7 @@ function checkHomeCommands(script, env, loc) {
     const { command, args } = invocation;
     const download =
       (command === "curl" || command === "wget") && hasX86DownloadTarget(command, args);
-    if (download || (command === "docker" && selectsAmd64Platform(args, node.args))) {
+    if (download || (command === "docker" && selectsAmd64Platform(args))) {
       throw new Error(
         `${loc}: home-linux-isolated can run on ARM64. Select the ${download ? "download" : "Docker platform"} by architecture or pin X64 in runs-on.`,
       );
