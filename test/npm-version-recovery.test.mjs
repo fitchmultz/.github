@@ -1,10 +1,14 @@
 import { readRecord } from "../scripts/common.mjs";
 import { sourceMarker } from "../scripts/npm-release-core.mjs";
 import {
+  changelogHeadings,
+  changelogSection,
   formatVersion,
   isAncestor,
+  manifestAt,
   stageVersion,
   treeFragments,
+  versionHeadingPattern,
   versionOnly,
 } from "../scripts/npm-version-files.mjs";
 import { isVersionCommit, request } from "../scripts/npm-version.mjs";
@@ -1017,6 +1021,15 @@ await test("version-only changes cannot disguise type or mode changes or unrelat
     write(project, { ...read(project), version: "4.0.1" });
     write(join(writer, "roam/plugin.json"), { version: "4.0.1" });
   }
+  write(project, { ...read(project), version: "4.0.1" });
+  write(join(writer, "roam/plugin.json"), { version: "4.0.1" });
+  git(writer, "add", "package.json", "roam/plugin.json");
+  git(writer, "commit", "-m", "Leave package-lock.json unchanged at stale version");
+  assert.equal(versionOnly(writer, base, "HEAD"), false, "unchanged stale lockfile");
+  git(writer, "reset", "--hard", base);
+
+  write(project, { ...read(project), version: "4.0.1" });
+  write(join(writer, "roam/plugin.json"), { version: "4.0.1" });
   write(lock, {
     ...baseLock,
     version: "4.0.1",
@@ -1261,4 +1274,90 @@ await test("staging and formatting reject symlinks without changing release meta
   assert.equal(rename.mock.callCount(), 1);
   assert.equal(readFileSync(join(comparisonModules, "sentinel"), "utf8"), "keep\n");
   assert.equal(readFileSync(outside, "utf8"), "outside\n");
+});
+
+await test("reconciliation aborts if the project formatter reverts package-lock.json to the prior version", (t) => {
+  const f = fixture(t);
+  const originalLock = readFileSync(join(f.writer, "package-lock.json"), "utf8");
+  const manifest = read(join(f.writer, "package.json"));
+  manifest.scripts = { format: "node format.cjs" };
+  write(join(f.writer, "package.json"), manifest);
+  writeFileSync(
+    join(f.writer, "format.cjs"),
+    `require("node:fs").writeFileSync("package-lock.json", ${JSON.stringify(originalLock)});\n`,
+  );
+  const main = f.advance("Add formatter that reverts lockfile");
+  const result = f.reconcile();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Automatic version commit changed non-version files/);
+  assert.equal(f.ref("main"), main);
+  assert.equal(f.state().botCommits.length, 0);
+  assert.doesNotMatch(readFileSync(f.log, "utf8"), /PATCH/);
+});
+
+await test("manifestAt strips a leading UTF-8 BOM on historical published tags and wraps syntax errors", (t) => {
+  const f = fixture(t);
+  const manifestPath = join(f.writer, "package.json");
+  const original = readFileSync(manifestPath, "utf8");
+  writeFileSync(manifestPath, `\uFEFF${original}`);
+  git(f.writer, "add", "package.json");
+  git(f.writer, "commit", "--quiet", "-m", "Historical tag with UTF-8 BOM");
+  const bomTagCommit = git(f.writer, "rev-parse", "HEAD");
+  git(f.source, "tag", "-d", "v4.0.0");
+  git(f.writer, "tag", "-f", "v4.0.0", bomTagCommit);
+  git(f.writer, "push", "--quiet", "origin", "main");
+  git(f.writer, "push", "--quiet", "-f", "origin", "v4.0.0");
+  writeFileSync(manifestPath, original);
+  f.advance("Post-BOM change");
+
+  assert.equal(manifestAt(f.writer, "v4.0.0", "package.json")?.version, "4.0.0");
+  success(f.reconcile());
+  const bump = f.ref("main");
+  assert.equal(manifestAt(f.source, bump, "package.json")?.version, "4.0.1");
+
+  writeFileSync(manifestPath, "{");
+  git(f.writer, "add", "package.json");
+  git(f.writer, "commit", "--quiet", "-m", "Broken manifest JSON");
+  const broken = git(f.writer, "rev-parse", "HEAD");
+  assert.throws(
+    () => manifestAt(f.writer, broken, "package.json"),
+    (error) => {
+      assert.ok(error instanceof SyntaxError && error.cause instanceof SyntaxError);
+      assert.match(error.message, new RegExp(`^${broken}:package\\.json: `));
+      return true;
+    },
+  );
+});
+
+await test("changelogHeadings and changelogSection normalize CRLF and CR line endings", () => {
+  const crlf = [
+    "# Changelog",
+    "",
+    "## 1.2.3 - 2026-12-30",
+    "",
+    "- Fix bug",
+    "",
+    "```md",
+    "## 1.2.3 - fenced",
+    "```",
+    "",
+    "## 1.2.2",
+    "",
+    "Old release",
+    "",
+  ].join("\r\n");
+  const headings = changelogHeadings(crlf);
+  assert.deepEqual(
+    headings.map(({ line }) => line),
+    ["## 1.2.3 - 2026-12-30", "## 1.2.2"],
+  );
+  const section = changelogSection(crlf, headings, versionHeadingPattern("1.2.3"));
+  assert.ok(section !== null);
+  assert.equal(section.body.trim(), "- Fix bug\n\n```md\n## 1.2.3 - fenced\n```");
+
+  const cr = "# Changelog\r## 1.2.3\r- Note\r## 1.2.2\rOld\r";
+  const crHeadings = changelogHeadings(cr);
+  const crSection = changelogSection(cr, crHeadings, versionHeadingPattern("1.2.3"));
+  assert.ok(crSection !== null);
+  assert.equal(crSection.body.trim(), "- Note");
 });
