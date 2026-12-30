@@ -582,9 +582,8 @@ function hasMatchingLockVersion(lock, version) {
   );
 }
 
-/** @param {string} source @param {string} commit @param {string} file */
-function unversionedManifest(source, commit, file) {
-  const manifest = manifestAt(source, commit, file);
+/** @param {Record<string,unknown> | null} manifest @param {string} file */
+function unversionedManifest(manifest, file) {
   if (!manifest || (file === "package.json" && typeof manifest.version !== "string")) {
     return null;
   }
@@ -662,7 +661,8 @@ export function versionOnly(source, from, to, publishedVersion) {
     if (file !== "package.json" && file !== "package-lock.json") {
       return false;
     }
-    const before = unversionedManifest(source, from, file);
-    return before !== null && before === unversionedManifest(source, to, file);
+    const before = unversionedManifest(manifestAt(source, from, file), file);
+    const after = unversionedManifest(file === "package.json" ? target : targetLock, file);
+    return before !== null && before === after;
   });
 }
