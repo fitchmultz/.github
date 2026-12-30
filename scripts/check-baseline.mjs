@@ -184,6 +184,8 @@ const shellSource = (text) =>
     .replaceAll(/\$\{\{\s*env\.(\w+)\s*\}\}/gi, "$${$1}")
     .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
 
+// Workflow scripts are trusted repository files; track definite single-string values directly
+// and reject variables that diverge across non-architecture branches at download/Docker sinks.
 const BRANCHED = Symbol("branched");
 const BRANCHED_PLATFORM = Symbol("branched-platform");
 /** @typedef {string | typeof BRANCHED | typeof BRANCHED_PLATFORM} Value */
