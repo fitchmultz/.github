@@ -34,6 +34,23 @@ is_ascii_codename() {
   [[ "$1" =~ ^[a-z]+$ ]]
 }
 
+atomic_replace() {
+  local tmp="$1"
+  local dest="$2"
+  if sudo test -d "$dest" && ! sudo test -L "$dest"; then
+    printf 'Refusing to replace directory: %s\n' "$dest" >&2
+    exit 1
+  fi
+  if mv --version >/dev/null 2>&1; then
+    sudo mv -fT -- "$tmp" "$dest"
+  else
+    if sudo test -L "$dest"; then
+      sudo rm -f -- "$dest"
+    fi
+    sudo mv -f -- "$tmp" "$dest"
+  fi
+}
+
 if [ -z "$lock_root" ] && command -v dpkg-query >/dev/null 2>&1 && all_packages_installed "$@"; then
   echo "All requested APT packages are already installed: $*"
   exit 0
@@ -84,7 +101,7 @@ sources_dir="${lock_root}/etc/apt/sources.list.d"
 sources="${sources_dir}/ubuntu.sources"
 # Affected GitHub-hosted images update only the Microsoft feed when their Ubuntu source is empty.
 # https://github.com/actions/runner-images/issues/15501
-if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && ! -s "$sources" ]]; then
+if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && ( ! -f "$sources" || ! -s "$sources" ) ]]; then
   os_release=""
   if [ -f "${lock_root}/etc/os-release" ] && [ -r "${lock_root}/etc/os-release" ]; then
     os_release="${lock_root}/etc/os-release"
@@ -150,7 +167,7 @@ Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
   sudo chmod -- 0644 "$tmp_sources"
-  sudo mv -f -- "$tmp_sources" "$sources"
+  atomic_replace "$tmp_sources" "$sources"
   tmp_sources=""
   trap - EXIT INT TERM HUP
 fi

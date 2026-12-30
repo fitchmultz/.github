@@ -211,8 +211,8 @@ chmod 0755 "$member"`,
     githubPath,
     curlReadyFile,
     env,
-    run: () => spawnSync("bash", [script], { encoding: "utf8", env }),
-    spawnRun: () => spawn("bash", [script], { env, stdio: "pipe" }),
+    run: () => spawnSync("bash", [script], { encoding: "utf8", env, cwd: root }),
+    spawnRun: () => spawn("bash", [script], { env, cwd: root, stdio: "pipe" }),
     unameCalls: () =>
       existsSync(unameLog) ? readFileSync(unameLog, "utf8").trim().split("\n") : [],
     curlCalls: () => readArgvLog(curlLog),
@@ -352,6 +352,7 @@ await test("validates RUNNER_TEMP, GITHUB_ENV, and GITHUB_PATH upfront before mk
     },
     { label: "unset GITHUB_ENV", envOverrides: { GITHUB_ENV: undefined }, stderr: /GITHUB_ENV/ },
     { label: "empty GITHUB_ENV", envOverrides: { GITHUB_ENV: "" }, stderr: /GITHUB_ENV/ },
+    { label: "relative GITHUB_ENV", envOverrides: { GITHUB_ENV: "env" }, stderr: /GITHUB_ENV/ },
     {
       label: "directory GITHUB_ENV",
       envOverrides: { GITHUB_ENV: existingDir },
@@ -364,6 +365,7 @@ await test("validates RUNNER_TEMP, GITHUB_ENV, and GITHUB_PATH upfront before mk
     },
     { label: "unset GITHUB_PATH", envOverrides: { GITHUB_PATH: undefined }, stderr: /GITHUB_PATH/ },
     { label: "empty GITHUB_PATH", envOverrides: { GITHUB_PATH: "" }, stderr: /GITHUB_PATH/ },
+    { label: "relative GITHUB_PATH", envOverrides: { GITHUB_PATH: "path" }, stderr: /GITHUB_PATH/ },
     {
       label: "directory GITHUB_PATH",
       envOverrides: { GITHUB_PATH: existingDir },
@@ -407,6 +409,8 @@ await test("validates RUNNER_TEMP, GITHUB_ENV, and GITHUB_PATH upfront before mk
     assert.match(result.stderr, item.stderr, item.label);
     assert.deepEqual(h.curlCalls(), [], item.label);
     assert.deepEqual(readdirSync(h.runnerTemp), [], item.label);
+    assert.equal(existsSync(join(h.root, "env")), false, item.label);
+    assert.equal(existsSync(join(h.root, "path")), false, item.label);
   }
 });
 

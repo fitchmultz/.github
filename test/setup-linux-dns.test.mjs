@@ -72,7 +72,9 @@ function harness(
     "mv",
     "rm",
     "tee",
+    "test",
   ]);
+  const gnuMv = spawnSync(join(sysbin, "mv"), ["--version"], { stdio: "ignore" }).status === 0;
 
   /** @param {string} name @param {string} body */
   const writeTool = (name, body) => {
@@ -152,7 +154,10 @@ fi`,
       `sudo mktemp ${dropinDir}/ci-dns.conf.XXXXXX`,
       `sudo tee -- ${stagedPath}`,
       `sudo chmod -- 0644 ${stagedPath}`,
-      `sudo mv -f -- ${stagedPath} ${dropin}`,
+      `sudo test -d ${dropin}`,
+      ...(gnuMv
+        ? [`sudo mv -fT -- ${stagedPath} ${dropin}`]
+        : [`sudo test -L ${dropin}`, `sudo mv -f -- ${stagedPath} ${dropin}`]),
       "sudo systemctl restart systemd-resolved",
       "systemctl restart systemd-resolved",
       "sudo resolvectl flush-caches",
@@ -292,4 +297,37 @@ await test("enforces 0755 dir and 0644 file permissions under umask 077 and repl
   assert.equal(statSync(symlinked.dropin).mode & 0o777, 0o644);
   assert.equal(readFileSync(victim, "utf8"), "untouched\n");
   assert.deepEqual(readdirSync(symlinked.dropinDir), ["ci-dns.conf"]);
+});
+
+await test("replaces a symlink pointing to an external directory without moving files into it", (t) => {
+  const h = harness(t);
+  const externalDir = join(h.root, "external-dir");
+  mkdirSync(externalDir, { recursive: true });
+  mkdirSync(h.dropinDir, { recursive: true, mode: 0o700 });
+  symlinkSync(externalDir, h.dropin);
+
+  const result = h.runWithUmask("077");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(lstatSync(h.dropin).isSymbolicLink(), false);
+  assert.equal(lstatSync(h.dropin).isFile(), true);
+  assert.equal(statSync(h.dropin).mode & 0o777, 0o644);
+  assert.equal(readFileSync(h.dropin, "utf8"), "[Resolve]\nDNS=1.1.1.1 1.0.0.1 9.9.9.9\n");
+  assert.deepEqual(readdirSync(externalDir), []);
+  assert.deepEqual(readdirSync(h.dropinDir), ["ci-dns.conf"]);
+});
+
+await test("refuses to replace a real directory at ci-dns.conf and cleans up the staged temp file", (t) => {
+  const h = harness(t);
+  mkdirSync(h.dropin, { recursive: true });
+
+  const result = h.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Refusing to replace directory/);
+  assert.equal(lstatSync(h.dropin).isDirectory(), true);
+  assert.deepEqual(readdirSync(h.dropin), []);
+  assert.deepEqual(readdirSync(h.dropinDir), ["ci-dns.conf"]);
+  assert.equal(
+    h.calls().some((line) => line.includes("systemctl restart")),
+    false,
+  );
 });

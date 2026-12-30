@@ -34,8 +34,8 @@ validate_output_file() {
   local name="$1"
   local path="$2"
   local parent
-  if [[ -z "$path" ]]; then
-    printf '%s must be set and non-empty\n' "$name" >&2
+  if [[ -z "$path" || "$path" != /* || "$path" == *$'\n'* ]]; then
+    printf '%s must be an absolute path without newlines\n' "$name" >&2
     exit 1
   fi
   if [[ -d "$path" ]]; then

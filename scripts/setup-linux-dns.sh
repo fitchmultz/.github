@@ -47,6 +47,23 @@ if LC_ALL=C awk '
   link_catchall=1
 fi
 
+atomic_replace() {
+  local tmp="$1"
+  local dest="$2"
+  if sudo test -d "$dest" && ! sudo test -L "$dest"; then
+    printf 'Refusing to replace directory: %s\n' "$dest" >&2
+    exit 1
+  fi
+  if mv --version >/dev/null 2>&1; then
+    sudo mv -fT -- "$tmp" "$dest"
+  else
+    if sudo test -L "$dest"; then
+      sudo rm -f -- "$dest"
+    fi
+    sudo mv -f -- "$tmp" "$dest"
+  fi
+}
+
 conf_dir="/etc/systemd/resolved.conf.d"
 conf_file="${conf_dir}/ci-dns.conf"
 tmp_conf=""
@@ -70,7 +87,7 @@ tmp_conf="$(sudo mktemp "${conf_dir}/ci-dns.conf.XXXXXX")"
   fi
 } | sudo tee -- "$tmp_conf" >/dev/null
 sudo chmod -- 0644 "$tmp_conf"
-sudo mv -f -- "$tmp_conf" "$conf_file"
+atomic_replace "$tmp_conf" "$conf_file"
 tmp_conf=""
 trap - EXIT INT TERM HUP
 

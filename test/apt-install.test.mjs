@@ -383,6 +383,38 @@ await test("atomically replaces a symlinked ubuntu.sources with mode 0644 even u
   assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), ["ubuntu.sources"]);
 });
 
+await test("replaces a symlink pointing to an external directory at ubuntu.sources without touching it", (t) => {
+  const h = harness(t, { systemd: false, hosted: true });
+  const externalDir = join(h.root, "external-dir");
+  mkdirSync(externalDir, { recursive: true });
+  rmSync(dirname(h.ubuntuSource), { recursive: true, force: true });
+  mkdirSync(dirname(h.ubuntuSource), { recursive: true, mode: 0o700 });
+  symlinkSync(externalDir, h.ubuntuSource);
+
+  const result = h.runWithUmask("077", "zstd");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(lstatSync(h.ubuntuSource).isSymbolicLink(), false);
+  assert.equal(lstatSync(h.ubuntuSource).isFile(), true);
+  assert.equal(statSync(h.ubuntuSource).mode & 0o777, 0o644);
+  assert.match(readFileSync(h.ubuntuSource, "utf8"), /^Types: deb\n/);
+  assert.deepEqual(readdirSync(externalDir), []);
+  assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), ["ubuntu.sources"]);
+  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd"]);
+});
+
+await test("refuses to replace a real directory at ubuntu.sources and cleans up the staged temp file", (t) => {
+  const h = harness(t, { systemd: false, hosted: true });
+  mkdirSync(h.ubuntuSource, { recursive: true });
+
+  const result = h.run("zstd");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Refusing to replace directory/);
+  assert.equal(lstatSync(h.ubuntuSource).isDirectory(), true);
+  assert.deepEqual(readdirSync(h.ubuntuSource), []);
+  assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), ["ubuntu.sources"]);
+  assert.deepEqual(h.events(), []);
+});
+
 await test("enforces ASCII-only codename and package regex checks under LC_ALL=en_US.UTF-8", (t) => {
   const badCodename = harness(t, {
     systemd: false,
