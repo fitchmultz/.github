@@ -597,7 +597,9 @@ function canaryReports(directory, conclusion, runUrl, selection) {
   }
   // Resolver/build/runner failures can happen before any per-repository evidence exists.
   const infraFailed =
-    invalid || (conclusion !== "success" && !reports.some((report) => report.failed));
+    invalid ||
+    incomplete.length > 0 ||
+    (conclusion !== "success" && !reports.some((report) => report.failed));
   const showDiagnostic = missing || incomplete.length > 0;
   reports.push({
     key: "<!-- pi-compatibility:infrastructure -->",

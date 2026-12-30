@@ -1081,6 +1081,37 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   assert.equal(readRecord(reopenedPkg.body).state, "open");
   assert.ok(!("state_reason" in readRecord(reopenedPkg.body)));
 
+  // 3b. Reopen closed infrastructure issue when a package fails AND another repo has missing evidence.
+  const partialFailedFleet = fullFleetArtifacts("pi-fitch-kit").filter(
+    (artifact) => !artifact.path.startsWith("macuse-fork-"),
+  );
+  const failedWithIncomplete = runCanary({
+    artifacts: partialFailedFleet,
+    conclusion: "failure",
+    issuesPages: [
+      [
+        { number: 130, state: "closed", body: reportKey("infrastructure") },
+        { number: 131, state: "closed", body: reportKey("pi-fitch-kit") },
+      ],
+    ],
+  });
+  assert.equal(failedWithIncomplete.result.status, 0, failedWithIncomplete.result.stderr);
+  const reopenedInfraWithPkgFail = failedWithIncomplete.calls.find((call) =>
+    call.url.endsWith("/issues/130"),
+  );
+  assert.equal(reopenedInfraWithPkgFail?.method, "PATCH");
+  assert.equal(readRecord(reopenedInfraWithPkgFail.body).state, "open");
+  assert.ok(!("state_reason" in readRecord(reopenedInfraWithPkgFail.body)));
+  assert.match(
+    string(readRecord(reopenedInfraWithPkgFail.body).body),
+    /Incomplete or inconsistent source evidence: macuse\./,
+  );
+  const reopenedFailedPkg = failedWithIncomplete.calls.find((call) =>
+    call.url.endsWith("/issues/131"),
+  );
+  assert.equal(reopenedFailedPkg?.method, "PATCH");
+  assert.equal(readRecord(reopenedFailedPkg.body).state, "open");
+
   // 4. Create new repo tracker via POST when a package fails with no existing tracker.
   const createPkg = runCanary({
     artifacts: [
