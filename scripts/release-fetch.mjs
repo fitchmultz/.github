@@ -207,28 +207,26 @@ function fetchPinnedRedirect(request, url, options) {
   }
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
   const hostname = addressHostname(url);
+  /** @type {import("node:https").RequestOptions} */
+  const requestOptions = {
+    method,
+    headers: Object.fromEntries(headers),
+    signal,
+    // Each redirect must connect using its own checked DNS answers, even on the same origin.
+    agent: false,
+    lookup: connectionLookup(request, signal),
+    // A request header must not override the URL's TLS identity.
+    servername: isIP(hostname) === 0 ? hostname : "",
+  };
   return new Promise((resolve, reject) => {
-    const outgoing = send(
-      url,
-      {
-        method,
-        headers: Object.fromEntries(headers),
-        signal,
-        // Each redirect must connect using its own checked DNS answers, even on the same origin.
-        agent: false,
-        lookup: connectionLookup(request, signal),
-        // A request header must not override the URL's TLS identity.
-        servername: isIP(hostname) === 0 ? hostname : "",
-      },
-      (incoming) => {
-        try {
-          resolve(redirectResponse(incoming, method));
-        } catch (error) {
-          incoming.destroy();
-          reject(error);
-        }
-      },
-    );
+    const outgoing = send(url, requestOptions, (incoming) => {
+      try {
+        resolve(redirectResponse(incoming, method));
+      } catch (error) {
+        incoming.destroy();
+        reject(error);
+      }
+    });
     outgoing.on("error", reject);
     if (body === null) {
       outgoing.end();
