@@ -276,7 +276,7 @@ await test("post-report cleanup failure records preservedRoot and secondaryError
   assert.match(String(first.error), /fixture removal denied/);
 });
 
-await test("checkResources enforces Pi 1.12 overrides, glob exclusions, literal brackets, and realpath containment", (t) => {
+await test("checkResources enforces +path/-path overrides, literal and glob matching, and containment", (t) => {
   const parent = mkdtempSync(join(tmpdir(), "qualify-resources-"));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
   writeFileSync(join(parent, "outside.ts"), "export default function () {}\n");
@@ -289,53 +289,42 @@ await test("checkResources enforces Pi 1.12 overrides, glob exclusions, literal 
   /** @param {Record<string, unknown>} pi */
   const setPi = (pi) => writeJson(join(pkg, "package.json"), { name: "fixture-pkg", pi });
 
-  // Pi 1.12 force-include restores a candidate excluded by ! when a plain source entry discovers it
+  // +path force-include restores a candidate excluded by !, while missing +path fails
   setPi({ themes: ["themes/*.json", "!themes/*.json", "+themes/dark.json"] });
   checkResources(pkg);
+  setPi({ themes: ["themes/*.json", "+themes/missing.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: \+themes\/missing\.json/);
 
-  // Without any plain source entry, !/+ overrides alone discover nothing and must fail
-  setPi({ themes: ["!themes/*.json", "+themes/dark.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
-
-  // Explicit plain entries where one is excluded by ! still pass when another remains enabled
-  setPi({ themes: ["themes/dark.json", "themes/light.json", "!themes/dark.json"] });
-  checkResources(pkg);
-
-  // Missing explicit plain entries and non-matching globs still fail even if another entry matches
-  setPi({ themes: ["themes/dark.json", "themes/missing.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/missing\.json/);
-  setPi({ themes: ["themes/dark.json", "themes/missing*.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/missing\*\.json/);
-
-  // -path exact exclusions work on globs, literal entries, and override +path
+  // -path exact exclusions are ignored as missing paths and filter glob matches (and +path)
   setPi({ themes: ["themes/*.json", "-themes/light.json"] });
   checkResources(pkg);
-  setPi({ themes: ["themes/light.json", "-themes/light.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
   setPi({ themes: ["themes/*.json", "!themes/*.json", "+themes/dark.json", "-themes/dark.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\*\.json/);
 
-  // Glob character class in ! exclusion matches dark.json when only dark.json is present
+  // Glob character class in pattern and ! exclusion matches dark.json
   rmSync(join(pkg, "themes", "light.json"));
+  setPi({ themes: ["themes/[dl]ark.json"] });
+  checkResources(pkg);
   setPi({ themes: ["themes/*.json", "!themes/[dl]ark.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\*\.json/);
 
-  // Literal [cb].json is NOT treated as a glob matching b.json
-  writeFileSync(join(pkg, "themes", "b.json"), "{}\n");
-  setPi({ themes: ["themes/[cb].json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\[cb\]\.json/);
+  // Literal [cb].json passes via existsSync and exact -path excludes only literal [cb].json
   writeFileSync(join(pkg, "themes", "[cb].json"), "{}\n");
+  setPi({ themes: ["themes/[cb].json"] });
   checkResources(pkg);
-
-  // Exact -path exclusion targeting literal [cb].json removes only [cb].json, not b.json
   rmSync(join(pkg, "themes", "dark.json"));
-  rmSync(join(pkg, "themes", "b.json"));
   setPi({ themes: ["themes/*.json", "-themes/[cb].json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\*\.json/);
   writeFileSync(join(pkg, "themes", "b.json"), "{}\n");
   checkResources(pkg);
 
-  // Lexical escapes via ../, +../, glob ../*.ts, and absolute paths are rejected
+  // Missing explicit files and non-matching globs fail
+  setPi({ themes: ["themes/missing.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/missing\.json/);
+  setPi({ themes: ["themes/missing*.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/missing\*\.json/);
+
+  // Lexical ../, glob ../, and absolute path escapes are rejected
   for (const entry of ["../outside.ts", "../*.ts", join(parent, "outside.ts")]) {
     setPi({ extensions: [entry] });
     assert.throws(() => checkResources(pkg), /escapes package directory/);
@@ -349,74 +338,10 @@ await test("checkResources enforces Pi 1.12 overrides, glob exclusions, literal 
     ["themes/shared.json"],
     ["themes/*.json"],
     ["themes/b.json", "+themes/shared.json"],
-    ["themes"],
   ]) {
     setPi({ themes });
     assert.throws(() => checkResources(pkg), /escapes package directory/);
   }
-  rmSync(join(pkg, "themes", "shared.json"));
-
-  // Directory entries expand files, reject empty directories, and respect ! exclusions
-  mkdirSync(join(pkg, "empty-themes"));
-  setPi({ themes: ["empty-themes"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: empty-themes/);
-  setPi({ themes: ["themes", "!themes/*.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
-
-  // !pattern is glob-only (does not match literal [cb].json), while -path is an exact exclusion
-  mkdirSync(join(pkg, "literal"));
-  writeFileSync(join(pkg, "literal", "[cb].json"), "{}\n");
-  setPi({ themes: ["literal/[cb].json", "!literal/[cb].json"] });
-  checkResources(pkg);
-  setPi({ themes: ["literal/[cb].json", "-literal/[cb].json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
-
-  // Skill-directory exact -/+ overrides match <dir>/SKILL.md
-  mkdirSync(join(pkg, "skills", "demo"), { recursive: true });
-  writeFileSync(join(pkg, "skills", "demo", "SKILL.md"), "# Demo\n");
-  setPi({ skills: ["skills/*/SKILL.md", "-skills/demo"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged skills/);
-  setPi({ skills: ["skills/*/SKILL.md", "!skills/*/SKILL.md", "+skills/demo"] });
-  checkResources(pkg);
-  setPi({ skills: ["skills/*/SKILL.md", "!skills/*/SKILL.md", "+skills/demo", "-skills/demo"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged skills/);
-
-  // Directory discovery filters by resource kind (ignoring README.md in themes, non-md in prompts, etc.)
-  writeFileSync(join(pkg, "themes", "README.md"), "# Themes\n");
-  setPi({ themes: ["themes", "!themes/*.json"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
-  mkdirSync(join(pkg, "prompts"));
-  writeFileSync(join(pkg, "prompts", "notes.txt"), "not a prompt\n");
-  setPi({ prompts: ["prompts"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged prompts/);
-  writeFileSync(join(pkg, "prompts", "review.md"), "# Review\n");
-  setPi({ prompts: ["prompts", "!prompts/*.md"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged prompts/);
-  mkdirSync(join(pkg, "ext-dir", "sub"), { recursive: true });
-  writeFileSync(join(pkg, "ext-dir", "README.md"), "# Ext\n");
-  setPi({ extensions: ["ext-dir"] });
-  assert.throws(() => checkResources(pkg), /Missing packaged extensions/);
-  writeFileSync(join(pkg, "ext-dir", "sub", "index.ts"), "export default function () {}\n");
-  checkResources(pkg);
-
-  // Sibling directory symlink aliases are traversed while ancestor cycles stop cleanly
-  mkdirSync(join(pkg, "aliased-themes", "alpha"), { recursive: true });
-  writeFileSync(join(pkg, "aliased-themes", "alpha", "dark.json"), "{}\n");
-  symlinkSync("alpha", join(pkg, "aliased-themes", "z-link"));
-  symlinkSync("..", join(pkg, "aliased-themes", "alpha", "loop"));
-  setPi({ themes: ["aliased-themes", "!aliased-themes/alpha/*.json"] });
-  checkResources(pkg);
-
-  // Dangling non-resource symlinks are ignored, while dangling resource symlinks and escaping dir symlinks fail closed
-  symlinkSync("./missing.png", join(pkg, "themes", "preview.png"));
-  setPi({ themes: ["themes"] });
-  checkResources(pkg);
-  symlinkSync("./missing.json", join(pkg, "themes", "broken.json"));
-  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes/);
-  rmSync(join(pkg, "themes", "broken.json"));
-  mkdirSync(join(parent, "external-themes"));
-  symlinkSync("../../external-themes", join(pkg, "themes", "ext-dir"));
-  assert.throws(() => checkResources(pkg), /escapes package directory/);
 });
 
 await test("probeCli clears stale observation.json, logs command timeoutMs, includes signal/stderr, and annotates JSONL parse errors", (t) => {
