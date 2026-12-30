@@ -19,7 +19,7 @@
     "qualify": "node scripts/qualify.mjs"
   },
   "dependencies": {
-    "minimatch": "11.0.10"
+    "minimatch": "11.0.25"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.12.0",
