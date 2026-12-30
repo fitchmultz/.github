@@ -968,14 +968,20 @@ await test("an unclosed committed fragment aborts reconciliation before staging 
   const f = fixture(t);
   const dir = join(f.writer, "changelog.d");
   mkdirSync(dir);
-  writeFileSync(join(dir, "unclosed.md"), "~~~md\n## A literal example\n");
-  const main = f.advance("Add an unclosed fragment fence");
-  const result = f.reconcile();
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Unclosed fenced code block/);
-  assert.equal(f.ref(), main);
-  assert.match(readFileSync(join(f.source, "package.json"), "utf8"), /"version": "4\.0\.0"/);
-  assert.equal(readFileSync(f.output, "utf8"), "");
+  for (const text of [
+    "~~~md\n## Example\n",
+    "- ~~~md\n  ## Example\n",
+    "> > ```md\n> > ## Example\n\n",
+  ]) {
+    writeFileSync(join(dir, "unclosed.md"), text);
+    const main = f.advance("Add an unclosed fragment fence");
+    const result = f.reconcile();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Unclosed fenced code block/);
+    assert.equal(f.ref(), main);
+    assert.match(readFileSync(join(f.source, "package.json"), "utf8"), /"version": "4\.0\.0"/);
+    assert.equal(readFileSync(f.output, "utf8"), "");
+  }
 });
 
 await test("staging and formatting reject symlinks without changing release metadata or external targets", (t) => {

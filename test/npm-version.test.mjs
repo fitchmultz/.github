@@ -882,6 +882,37 @@ await test("versioned changelogs preserve notes and prior releases when headings
   );
 });
 
+await test("release notes keep fenced code intact inside Markdown lists and quotes", (t) => {
+  const f = fixture(t);
+  const dir = join(f.writer, "changelog.d");
+  const examples = [
+    "- ~~~js\n  example()\n  ~~~",
+    "- ```md\n  ## fake\n  ```",
+    "1. ```js\n   code()\n   ```",
+    "> ```js\n> code()\n> ```",
+    "- > ```md\n  > ## quoted list\n  > ```",
+    "> > + Intro\n> >\n> >   ~~~~md\n> >   ## nested\n> >     ~~~~~",
+    "+\t~~~md\n\t## tab-indented\n\t~~~",
+    "1) Intro\n\n   ```md\n   ## continuation\n     ```",
+  ];
+  mkdirSync(dir);
+  writeFileSync(join(dir, "containers.md"), `## Fragment notes\n\n${examples.join("\n\n")}\n`);
+  const preamble = "# Changes\n\n> > ```md\n> > ## 4.0.1";
+  writeFileSync(
+    join(f.writer, "CHANGELOG.md"),
+    `${preamble}\n\n## Unreleased\n\n## 4.0.0\n\nPrevious release.\n`,
+  );
+  f.advance("Document fenced code in Markdown containers");
+  success(f.reconcile());
+  const changelog = rawChangelog(f);
+  assert.ok(changelog.startsWith(`${preamble}\n\n## Unreleased`));
+  assert.match(changelog, /^## 4\.0\.1 - /m);
+  assert.match(changelog, /^### Fragment notes$/m);
+  for (const example of examples) {
+    assert.ok(changelog.includes(example), `Changed the example: ${example}`);
+  }
+});
+
 await test("changelog.d/*.md fragments sort deterministically, keep README.md, and nest level-2 headings", (t) => {
   const f = fixture(t, { unreleased: false });
   const manifest = read(join(f.writer, "package.json"));

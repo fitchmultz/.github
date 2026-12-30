@@ -40,25 +40,101 @@ const reservedMarker = /<!--\s*npm-release:(?:unreleased|carried):(?:start|end)\
 const levelTwo = /^ {0,3}##[ \t]+/;
 const regularGitMode = /^100(?:644|755)$/;
 const rawDiffHeader = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADM])$/;
+const quotePrefix = /^ {0,3}> ?/;
+const listMarker = /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?= |$)/;
+const thematicBreak = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,})$/;
+/** @typedef {"quote" | number} Container */
+
+/** @param {string} line */
+function tabColumns(line) {
+  let extra = 0;
+  return line.replace(/\t/g, (_tab, /** @type {number} */ index) => {
+    const width = 4 - ((index + extra) % 4);
+    extra += width - 1;
+    return " ".repeat(width);
+  });
+}
+
+/** @param {string} line @param {Container[]} containers */
+function continueContainers(line, containers) {
+  let content = line;
+  let depth = 0;
+  for (const container of containers) {
+    if (container === "quote") {
+      const prefix = quotePrefix.exec(content)?.[0];
+      if (prefix === undefined) {
+        break;
+      }
+      content = content.slice(prefix.length);
+    } else if (content.startsWith(" ".repeat(container)) || content.trim() === "") {
+      content = content.slice(container);
+    } else {
+      break;
+    }
+    depth++;
+  }
+  return { content, depth };
+}
+
+/** @param {string} line @param {Container[]} containers */
+function openContainers(line, containers) {
+  let content = line;
+  for (;;) {
+    const quote = quotePrefix.exec(content)?.[0];
+    if (quote !== undefined) {
+      containers.push("quote");
+      content = content.slice(quote.length);
+      continue;
+    }
+    const marker = listMarker.exec(content)?.[0];
+    if (marker === undefined || thematicBreak.test(content)) {
+      return content;
+    }
+    const rest = content.slice(marker.length);
+    // One to four spaces separate marker and content; more starts indented code.
+    const padding = /^ {1,4}(?=\S)/.exec(rest)?.[0].length ?? 1;
+    containers.push(marker.length + padding);
+    content = rest.slice(padding);
+  }
+}
+
+/** @param {string} line */
+function lineFence(line) {
+  const [, marker = "", tail = ""] = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
+  return { marker, tail };
+}
 
 /** @param {string} text */
 function* outsideFences(text) {
-  let fence = "";
+  /** @type {Container[]} */
+  const containers = [];
+  /** @type {{marker:string, depth:number} | null} */
+  let fence = null;
   for (const { 0: line, index } of text.matchAll(/^[^\n]*/gm)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    const fenceMarker = marker?.[1] ?? "";
-    const rest = marker?.[2] ?? "";
-    if (fence !== "") {
-      if (fenceMarker.startsWith(fence) && rest.trim() === "") {
-        fence = "";
+    // Expand tabs only for matching block prefixes. Keep the original line for the changelog.
+    const { content, depth } = continueContainers(tabColumns(line), containers);
+    containers.length = depth;
+    if (fence !== null && depth < fence.depth) {
+      // A fence ends with its container, but an unclosed fence at EOF is unsafe to append to.
+      if (content.trim() === "") {
+        continue;
       }
-    } else if (fenceMarker !== "" && (!fenceMarker.startsWith("`") || !rest.includes("`"))) {
-      fence = fenceMarker;
-    } else {
+      fence = null;
+    }
+    const { marker, tail } = lineFence(
+      fence === null ? openContainers(content, containers) : content,
+    );
+    if (fence !== null) {
+      if (marker.startsWith(fence.marker) && tail.trim() === "") {
+        fence = null;
+      }
+    } else if (marker !== "" && (!marker.startsWith("`") || !tail.includes("`"))) {
+      fence = { marker, depth: containers.length };
+    } else if (containers.length === 0) {
       yield { line, index };
     }
   }
-  assert.ok(fence === "", "Unclosed fenced code block in changelog or release notes");
+  assert.ok(fence === null, "Unclosed fenced code block in changelog or release notes");
 }
 
 // Note content nests under its version heading; a level-2 heading would end the version section.
