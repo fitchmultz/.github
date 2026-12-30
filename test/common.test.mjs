@@ -1,26 +1,69 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import {
   awaitsFirstPublication,
   concurrently,
   entryFromManifest,
   fleetLanes,
+  githubHeaders,
   isolatedEnvironment,
+  isRecord,
+  normalizeRepoUrl,
   publishedMetadata,
+  readJson,
+  readMatch,
+  readObject,
+  run,
   runnerPlatform,
+  sha256,
+  sha512Sri,
   spawnCapture,
+  stageSource,
+  worktreePaths,
+  writeJson,
 } from "../scripts/common.mjs";
+
+/** @param {import("node:test").TestContext} t @param {string} name */
+function temporaryDirectory(t, name) {
+  const root = mkdtempSync(join(tmpdir(), name));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+/** @param {import("node:test").TestContext} t @param {string[]} names */
+function restoreEnvironment(t, names) {
+  const snapshot = names.map((name) => /** @type {const} */ ([name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of snapshot) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  });
+}
 
 await test("runnerPlatform maps Linux and macOS lanes and rejects unsupported platforms", () => {
   assert.equal(runnerPlatform("ubuntu-latest"), "linux");
@@ -59,16 +102,7 @@ await test("isolatedEnvironment forwards host proxy configuration without leakin
     "NODE_USE_ENV_PROXY",
     "UNRELATED_SECRET",
   ];
-  const previous = new Map(keys.map((key) => [key, process.env[key]]));
-  t.after(() => {
-    for (const [key, value] of previous) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-  });
+  restoreEnvironment(t, keys);
   process.env.HTTP_PROXY = "http://192.168.122.1:3128";
   process.env.HTTPS_PROXY = "http://192.168.122.1:3128";
   process.env.NO_PROXY = "localhost,127.0.0.1,::1";
@@ -119,19 +153,28 @@ await test("published metadata normalizes npm records and permits only an owned 
     chmodSync(npm, 0o755);
   };
   const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
-  fake(
-    `echo '{"error":{"code":"E404","summary":"Not Found"}}'; echo 'npm error code E404' >&2; exit 1`,
-  );
+  fake(`echo '{"error":{"code":"E404","summary":"Not Found"}}'; exit 1`);
   for (const repo of ["pi-subagents", "pi-mcp-adapter", "pi-apply-edits"]) {
     assert.throws(
       () => publishedMetadata({ ...scoped, repo, npmPackage: `@fitchmultz/${repo}` }, [], { env }),
       /npm exited 1/,
     );
   }
-  assert.equal(publishedMetadata({ ...scoped, npmBootstrap: true }, [], { env }), null);
+  const pending = { ...scoped, npmBootstrap: true };
+  assert.equal(publishedMetadata(pending, [], { env }), null);
   assert.throws(() => publishedMetadata(unscoped, [], { env }), /npm exited 1/);
-  fake(`echo 'npm error code ETIMEDOUT' >&2; exit 1`);
-  assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);
+  fake(`printf 'npm ERR! code E404\\r\\n' >&2; exit 1`);
+  assert.equal(publishedMetadata(pending, [], { env }), null);
+  fake(`echo 'npm error code E404' >&2; exit 1`);
+  assert.equal(publishedMetadata(pending, [], { env }), null);
+  for (const message of [
+    "npm error code ETIMEDOUT",
+    "proxy: npm error code E404",
+    "npm error code E404 from proxy",
+  ]) {
+    fake(`echo '{"error":{"code":"E500","summary":"proxy-E404"}}'; echo '${message}' >&2; exit 1`);
+    assert.throws(() => publishedMetadata(pending, [], { env }), /npm exited 1/);
+  }
   const record = {
     name: "@fitchmultz/pi-mcp-adapter",
     version: "1.2.3",
@@ -157,12 +200,21 @@ await test("published metadata normalizes npm records and permits only an owned 
     { ...record, version: undefined },
     { ...record, repository: {} },
     { ...record, dist: {} },
+    { ...record, dist: { integrity: "sha1-not-supported" } },
   ]) {
     fake(`echo '${JSON.stringify(metadata)}'`);
     assert.throws(() => publishedMetadata(scoped, [], { env }), /Invalid published npm metadata/);
   }
   fake(`echo '{not json}'`);
   assert.throws(() => publishedMetadata(scoped, [], { env }), SyntaxError);
+  fake(
+    `echo partial-stdout; echo partial-stderr >&2; exec "${process.execPath}" -e 'setInterval(() => {}, 1000)'`,
+  );
+  const stdout = t.mock.method(process.stdout, "write", () => true);
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  assert.throws(() => publishedMetadata(pending, [], { env, timeout: 300 }), { code: "ETIMEDOUT" });
+  assert.ok(stdout.mock.calls.some((call) => call.arguments[0] === "partial-stdout\n"));
+  assert.ok(stderr.mock.calls.some((call) => call.arguments[0] === "partial-stderr\n"));
 });
 
 await test("fleetLanes resolves Node 26 host defaults, explicit nodes, and macOS extra platforms", () => {
@@ -252,5 +304,368 @@ await test("spawnCapture fails with a bounded error above the 64 MiB subprocess 
   assert.match(result.error.message, /maxBuffer/);
   assert.equal(result.status, null);
   assert.ok(result.stdout.length <= 64 * 1024 * 1024);
-  assert.ok(result.stdout.length > 0);
+  assert.ok(result.stdout.length >= 64 * 1024 * 1024 - chunkSize);
+});
+
+await test("isolatedEnvironment avoids current-directory PATH entries and resolves only nonempty shared npm caches", (t) => {
+  const directory = temporaryDirectory(t, "pi-isolation-path-");
+  restoreEnvironment(t, ["PATH", "npm_config_cache", "https_proxy"]);
+  process.env.PATH = "";
+  process.env.npm_config_cache = "";
+  process.env.https_proxy = "";
+  const local = isolatedEnvironment(directory);
+  assert.equal(local.PATH, dirname(process.execPath));
+  assert.equal(local.npm_config_cache, join(realpathSync.native(directory), "npm-cache"));
+  assert.equal(local.https_proxy, undefined);
+  delete process.env.PATH;
+  process.env.npm_config_cache = "shared-cache";
+  const shared = isolatedEnvironment(directory);
+  assert.equal(shared.PATH, dirname(process.execPath));
+  assert.equal(shared.npm_config_cache, resolve("shared-cache"));
+});
+
+await test("fleet defaults collapse duplicate lanes and reject empty nodes or an incorrect mac-only inference", () => {
+  assert.deepEqual(entryFromManifest("mixed", { os: ["linux", "darwin"] }), {
+    repo: "mixed",
+    kind: "assets",
+  });
+  assert.throws(() => fleetLanes({ repo: "empty", nodes: [] }), /empty: nodes is empty/);
+  assert.deepEqual(
+    fleetLanes(
+      {
+        repo: "duplicates",
+        nodes: ["26", "26"],
+        extraPlatforms: ["ubuntu-latest", "macos-latest", "macos-latest"],
+      },
+      "official",
+    ),
+    [
+      { os: "ubuntu-latest", node: "26", host: "official", label: "official" },
+      { os: "macos-latest", node: "26", host: "official", label: "official" },
+    ],
+  );
+});
+
+await test("concurrently preserves task order even when tasks finish out of order", async () => {
+  const { promise, resolve: finish } = Promise.withResolvers();
+  /** @type {string[]} */
+  const output = [];
+  /** @param {string} text */
+  const record = (text) => {
+    output.push(text);
+  };
+  /** @type {import("../scripts/common.mjs").Reporter} */
+  const reporter = {
+    write: record,
+    log: record,
+    error: record,
+    errorLine: record,
+  };
+  assert.deepEqual(await concurrently(reporter, []), []);
+  assert.deepEqual(
+    await concurrently(reporter, [
+      async (log) => {
+        await promise;
+        log.write("first");
+        return 1;
+      },
+      async (log) => {
+        log.write("second");
+        finish(undefined);
+        return 2;
+      },
+    ]),
+    [1, 2],
+  );
+  assert.deepEqual(output, ["first", "second"]);
+  await assert.rejects(
+    concurrently(reporter, [
+      () => {
+        AbortSignal.abort("non-Error rejection").throwIfAborted();
+        return Promise.resolve();
+      },
+    ]),
+    { message: "non-Error rejection" },
+  );
+});
+
+await test("spawnCapture distinguishes exit, signal, timeout, launch errors, and invalid options", async () => {
+  assert.deepEqual(
+    await spawnCapture(
+      process.execPath,
+      ["-e", "process.stdout.write('out'); process.stderr.write('err'); process.exitCode = 7"],
+      { timeout: 0 },
+    ),
+    {
+      status: 7,
+      signal: null,
+      stdout: "out",
+      stderr: "err",
+      error: undefined,
+    },
+  );
+  const terminated = await spawnCapture("/bin/sh", ["-c", 'kill -TERM "$$"']);
+  assert.equal(terminated.status, null);
+  assert.equal(terminated.signal, "SIGTERM");
+  assert.ok(terminated.error instanceof Error);
+  const timedOut = await spawnCapture(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    timeout: 300,
+  });
+  assert.equal(timedOut.status, null);
+  assert.equal(timedOut.signal, "SIGTERM");
+  assert.ok(
+    timedOut.error instanceof Error && "killed" in timedOut.error && timedOut.error.killed === true,
+  );
+  const missing = await spawnCapture("/nonexistent-pi-test-command", []);
+  assert.equal(missing.status, null);
+  assert.equal(missing.signal, null);
+  assert.ok(
+    missing.error instanceof Error && "code" in missing.error && missing.error.code === "ENOENT",
+  );
+  const invalid = await spawnCapture("invalid\0command", []);
+  assert.equal(invalid.status, null);
+  assert.equal(invalid.signal, null);
+  assert.equal(invalid.stdout, "");
+  assert.equal(invalid.stderr, "");
+  assert.ok(
+    invalid.error instanceof Error &&
+      "code" in invalid.error &&
+      invalid.error.code === "ERR_INVALID_ARG_VALUE",
+  );
+  for (const timeout of [-1, Number.NaN, Infinity, 1.5, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => spawnCapture(process.execPath, [], { timeout }), /timeout must be/);
+  }
+});
+
+await test("spawnCapture keeps a timeout failure when SIGTERM cleanup exits with a numeric code", async () => {
+  const result = await spawnCapture(
+    "/bin/sh",
+    ["-c", "trap 'exit 7' TERM; while :; do sleep 0.05; done"],
+    { timeout: 500 },
+  );
+  assert.equal(result.status, null);
+  assert.equal(result.signal, null);
+  assert.ok(
+    result.error instanceof Error && "killed" in result.error && result.error.killed === true,
+  );
+  assert.equal("code" in result.error && result.error.code, 7);
+});
+
+await test("run logs commands, captures piped output, and forwards quiet failures", (t) => {
+  const stdout = t.mock.method(process.stdout, "write", () => true);
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const log = t.mock.method(console, "log", () => undefined);
+  const native = childProcess.spawnSync;
+  const wrapped = t.mock.method(
+    childProcess,
+    "spawnSync",
+    (
+      /** @type {string} */ command,
+      /** @type {readonly string[]} */ args,
+      /** @type {import("node:child_process").SpawnSyncOptionsWithStringEncoding} */ options,
+    ) => native(command, args, options),
+  );
+  syncBuiltinESMExports();
+  try {
+    const options = { quiet: true, timeout: undefined, stdio: "ignore" };
+    assert.equal(
+      run(
+        process.execPath,
+        ["-e", "process.stdout.write('quiet'); process.stderr.write('hidden')"],
+        options,
+      ),
+      "quiet",
+    );
+    const first = wrapped.mock.calls.at(0);
+    assert.ok(first !== undefined);
+    assert.partialDeepStrictEqual(first.arguments[2], { timeout: 600_000, stdio: "pipe" });
+    assert.equal(log.mock.callCount(), 1);
+    assert.equal(stdout.mock.callCount(), 0);
+    assert.equal(stderr.mock.callCount(), 0);
+    assert.throws(
+      () =>
+        run(
+          process.execPath,
+          ["-e", "process.stdout.write('out'); process.stderr.write('err'); process.exitCode = 7"],
+          { quiet: true },
+        ),
+      /exited 7/,
+    );
+    assert.equal(stdout.mock.calls[0]?.arguments[0], "out");
+    assert.equal(stderr.mock.calls[0]?.arguments[0], "err");
+    assert.throws(() => run("/nonexistent-pi-test-command", [], { quiet: true }), {
+      code: "ENOENT",
+    });
+  } finally {
+    wrapped.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+await test("githubHeaders accepts a printable token and never echoes malformed header values", (t) => {
+  restoreEnvironment(t, ["GH_TOKEN"]);
+  delete process.env.GH_TOKEN;
+  assert.deepEqual(githubHeaders(), { Accept: "application/vnd.github+json" });
+  process.env.GH_TOKEN = "valid-token";
+  assert.equal(githubHeaders().Authorization, "Bearer valid-token");
+  for (const value of [
+    "",
+    " \t ",
+    "hidden-secret\r\nX-Custom: injected",
+    "hidden-secreté",
+    "hidden-secret\u007f",
+  ]) {
+    process.env.GH_TOKEN = value;
+    assert.throws(githubHeaders, { message: "Invalid GH_TOKEN" });
+  }
+});
+
+await test("isRecord accepts only plain and null-prototype objects, including ESM namespaces", async () => {
+  for (const value of [{}, Object.create(null), await import("../scripts/common.mjs")]) {
+    assert.equal(isRecord(value), true);
+  }
+  for (const value of [
+    null,
+    [],
+    new Date(),
+    /x/,
+    new Map(),
+    new Set(),
+    Buffer.alloc(0),
+    new Uint8Array(),
+    new Error(),
+  ]) {
+    assert.equal(isRecord(value), false);
+  }
+});
+
+await test("JSON helpers report the filename, preserve syntax causes, and replace files atomically", (t) => {
+  const directory = temporaryDirectory(t, "pi-json-");
+  const file = join(directory, "metadata.json");
+  writeFileSync(file, "{");
+  assert.throws(
+    () => readJson(file),
+    (error) => {
+      assert.ok(error instanceof SyntaxError && error.cause instanceof SyntaxError);
+      assert.ok(error.message.includes(file));
+      return true;
+    },
+  );
+  writeJson(file, [1]);
+  assert.throws(() => readObject(file), { message: `${file}: Expected a JSON object` });
+  const before = openSync(file, "r");
+  try {
+    writeJson(file, { value: 2 });
+    assert.equal(readFileSync(before, "utf8"), "[\n  1\n]\n");
+    assert.deepEqual(readObject(file), { value: 2 });
+  } finally {
+    closeSync(before);
+  }
+  for (const value of [undefined, Symbol("invalid"), () => 1]) {
+    assert.throws(() => writeJson(file, value), /Cannot serialize JSON.*metadata\.json/);
+  }
+  mkdirSync(join(directory, "blocked"));
+  assert.throws(() => writeJson(join(directory, "blocked"), { value: 3 }));
+  assert.deepEqual(readdirSync(directory).sort(), ["blocked", "metadata.json"]);
+  assert.deepEqual(readObject(file), { value: 2 });
+});
+
+await test("readMatch and digest helpers accept exact values and report mismatches", (t) => {
+  assert.equal(readMatch("abc-12", /^[a-z]+-\d+$/), "abc-12");
+  assert.throws(() => readMatch(12, /^\d+$/, "expected text"), { message: "expected text" });
+  assert.throws(() => readMatch("x", /^\d+$/, "expected digits"), { message: "expected digits" });
+  const file = join(temporaryDirectory(t, "pi-sha-"), "bytes");
+  assert.throws(() => sha256(file), { code: "ENOENT" });
+  const bytes = Buffer.concat([
+    Buffer.alloc(65_536, 1),
+    Buffer.alloc(65_536, 2),
+    Buffer.alloc(17, 3),
+  ]);
+  for (const input of [Buffer.alloc(0), bytes]) {
+    writeFileSync(file, input);
+    assert.equal(sha256(file), createHash("sha256").update(input).digest("hex"));
+    assert.equal(sha512Sri(input), `sha512-${createHash("sha512").update(input).digest("base64")}`);
+  }
+  for (const url of [
+    "git+https://example.com/repo.git/",
+    "https://example.com/repo.git",
+    "https://example.com/repo/",
+  ]) {
+    assert.equal(normalizeRepoUrl(url), "https://example.com/repo");
+  }
+});
+
+/** @param {string} cwd @param {string[]} args @param {string} [input] */
+function git(cwd, args, input) {
+  return run("git", args, { cwd, quiet: true, ...(input === undefined ? {} : { input }) });
+}
+
+await test("stageSource overlays modes, symlinks, kind transitions, and only Git-visible changes", (t) => {
+  const directory = temporaryDirectory(t, "pi-stage-");
+  const source = join(directory, "source");
+  mkdirSync(source);
+  git(source, ["init", "--quiet"]);
+  writeFileSync(join(source, ".gitignore"), "*.ignored\n");
+  for (const name of ["flat", "mode", "deleted", "staged-deleted"]) {
+    writeFileSync(join(source, name), "old");
+  }
+  chmodSync(join(source, "mode"), 0o755);
+  mkdirSync(join(source, "nested"));
+  writeFileSync(join(source, "nested/old"), "old");
+  symlinkSync("missing-before", join(source, "dangling"));
+  symlinkSync("nested", join(source, "ancestor-link"));
+  git(source, ["add", "."]);
+  git(source, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "--quiet",
+    "-m",
+    "Initial",
+  ]);
+
+  for (const name of ["flat", "nested", "deleted", "dangling", "ancestor-link"]) {
+    rmSync(join(source, name), { recursive: true });
+  }
+  git(source, ["rm", "--quiet", "staged-deleted"]);
+  mkdirSync(join(source, "flat/child"), { recursive: true });
+  writeFileSync(join(source, "flat/child/new"), "new");
+  writeFileSync(join(source, "flat/child/private.ignored"), "private");
+  writeFileSync(join(source, "nested"), "directory to file");
+  writeFileSync(join(source, "untracked"), "untracked");
+  writeFileSync(join(source, "root.ignored"), "private");
+  writeFileSync(join(source, "mode"), "updated");
+  chmodSync(join(source, "mode"), 0o644);
+  symlinkSync("missing-after", join(source, "dangling"));
+  mkdirSync(join(source, "ancestor-link"));
+  writeFileSync(join(source, "ancestor-link/entry"), "symlink to directory");
+
+  const target = join(directory, "target");
+  stageSource(source, target);
+  assert.equal(readlinkSync(join(target, "dangling")), "missing-after");
+  assert.equal(readFileSync(join(target, "flat/child/new"), "utf8"), "new");
+  assert.equal(readFileSync(join(target, "nested"), "utf8"), "directory to file");
+  assert.equal(readFileSync(join(target, "ancestor-link/entry"), "utf8"), "symlink to directory");
+  assert.equal(readFileSync(join(target, "mode"), "utf8"), "updated");
+  assert.equal(lstatSync(join(target, "mode")).mode & 0o777, 0o644);
+  assert.equal(readFileSync(join(target, "untracked"), "utf8"), "untracked");
+  for (const path of ["deleted", "staged-deleted", "root.ignored", "flat/child/private.ignored"]) {
+    assert.equal(existsSync(join(target, path)), false, path);
+  }
+});
+
+await test("worktreePaths emits a conflicted index path only once", (t) => {
+  const source = temporaryDirectory(t, "pi-stage-conflict-");
+  git(source, ["init", "--quiet"]);
+  const blob = git(source, ["hash-object", "-w", "--stdin"], "conflict\n").trim();
+  git(
+    source,
+    ["update-index", "--index-info"],
+    [1, 2, 3].map((stage) => `100644 ${blob} ${String(stage)}\tconflict\n`).join(""),
+  );
+  writeFileSync(join(source, "untracked"), "");
+  assert.deepEqual(worktreePaths(source, true), ["conflict"]);
+  assert.deepEqual(worktreePaths(source).sort(), ["conflict", "untracked"]);
 });

@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import timers from "node:timers/promises";
 
-const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
+const TRANSIENT_STATUSES = new Set([408, 429, 502, 503, 504]);
 const RETRY_AFTER_STATUSES = new Set([429, 503]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 20;
+const MAX_ERROR_BODY_BYTES = 4096;
 const RETRY_BASE_DELAY_MS = 500;
 const RETRY_MAX_DELAY_MS = 8_000;
 const RETRY_BUDGET_MS = 30_000;
@@ -17,18 +20,28 @@ const LONG_WEEKDAYS = [
   "Saturday",
 ];
 
-/** @typedef {NonNullable<Parameters<typeof fetch>[1]> & { attemptTimeoutMs?: number | undefined }} ReleaseFetchOptions */
+/** @typedef {NonNullable<Parameters<typeof fetch>[1]>} FetchOptions */
+/** @typedef {FetchOptions & { attemptTimeoutMs?: number | undefined, preserveErrorBody?: boolean }} ReleaseFetchOptions */
 /** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number }} ReleaseRequest */
 
-/** @param {string} service @param {string|URL} input */
-function requestUrl(service, input) {
+class InvalidReleaseRequest extends Error {}
+
+/** @param {string} service @param {string|URL} input @param {URL} [base] */
+function requestUrl(service, input, base) {
   // Native fetch echoes invalid or credential-bearing URLs in its errors.
-  assert.ok(URL.canParse(String(input)), `${service} request URL is invalid`);
-  const url = new URL(input);
-  assert.ok(
-    url.username === "" && url.password === "",
-    `${service} request URL must not contain credentials`,
-  );
+  const url = URL.parse(String(input), base?.href);
+  if (url === null) {
+    throw new InvalidReleaseRequest(`${service} request URL is invalid`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new InvalidReleaseRequest(`${service} request URL must use HTTP or HTTPS`);
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new InvalidReleaseRequest(`${service} request URL must not contain credentials`);
+  }
+  if (base?.protocol === "https:" && url.protocol === "http:") {
+    throw new InvalidReleaseRequest(`${service} redirect would downgrade HTTPS to HTTP`);
+  }
   return url;
 }
 
@@ -170,32 +183,118 @@ async function retryTransportFailure(request, attempt) {
   return await wait(claimBudget(request, exponentialDelay(attempt)), request.signal);
 }
 
-/** @param {Response} response */
-async function bufferResponse(response) {
+/** @param {Response} response @param {string} method */
+async function bufferResponse(response, method) {
   const body = await response.arrayBuffer();
+  const headers = new Headers(response.headers);
+  if (method.toUpperCase() !== "HEAD" && headers.has("content-encoding")) {
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  }
   return new Response(body.byteLength === 0 ? null : body, {
     status: response.status,
     statusText: response.statusText,
-    headers: response.headers,
+    headers,
   });
+}
+
+/** @param {FetchOptions} options @param {number} status @param {boolean} crossOrigin */
+function redirectOptions(options, status, crossOrigin) {
+  const method = (options.method ?? "GET").toUpperCase();
+  const switchToGet =
+    ((status === 301 || status === 302) && method === "POST") ||
+    (status === 303 && method !== "GET" && method !== "HEAD");
+  if (!switchToGet && options.body instanceof ReadableStream) {
+    throw new InvalidReleaseRequest("Cannot replay a streaming request body after a redirect");
+  }
+  if (!switchToGet && !crossOrigin) {
+    return options;
+  }
+  const headers = new Headers(options.headers);
+  if (crossOrigin) {
+    for (const name of ["authorization", "cookie", "proxy-authorization", "host"]) {
+      headers.delete(name);
+    }
+  }
+  if (!switchToGet) {
+    return { ...options, headers };
+  }
+  for (const name of [
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-type",
+  ]) {
+    headers.delete(name);
+  }
+  return { ...options, method: "GET", body: null, headers };
+}
+
+/** @param {ReleaseRequest} request @param {FetchOptions} options */
+async function fetchRedirects(request, options) {
+  let url = request.url;
+  if (options.redirect !== undefined && options.redirect !== "follow") {
+    return await fetch(url.href, options);
+  }
+  let init = { ...options, redirect: /** @type {const} */ ("manual") };
+  for (let hops = 0; ; hops++) {
+    const response = await fetch(url.href, init);
+    const location = response.headers.get("location");
+    if (!REDIRECT_STATUSES.has(response.status) || location === null) {
+      return response;
+    }
+    await discardResponse(response);
+    if (hops >= MAX_REDIRECTS) {
+      throw new InvalidReleaseRequest(`${request.service} exceeded the HTTP redirect limit`);
+    }
+    const target = requestUrl(request.service, location, url);
+    init = {
+      ...redirectOptions(init, response.status, target.origin !== url.origin),
+      redirect: "manual",
+    };
+    url = target;
+  }
+}
+
+/** @param {URL} url @param {FetchOptions} options */
+function checkRequestOptions(url, options) {
+  try {
+    // Distinguish native construction errors from other TypeErrors thrown by a transport.
+    return new Request(url.href, options);
+  } catch (cause) {
+    return cause;
+  }
 }
 
 /**
  * @param {ReleaseRequest} request
- * @param {string | URL} input
- * @param {NonNullable<Parameters<typeof fetch>[1]>} options
+ * @param {FetchOptions} options
  * @param {number} attempt
  * @returns {Promise<Response|undefined>}
  */
-async function fetchAttempt(request, input, options, attempt) {
+async function fetchAttempt(request, options, attempt) {
   const signal = attemptSignal(request);
   const attemptOptions = signal === undefined ? options : { ...options, signal };
   try {
-    const response = await fetch(input, attemptOptions);
+    const response = await fetchRedirects(request, attemptOptions);
     return response.ok && request.retryable && request.attemptTimeoutMs !== undefined
-      ? await bufferResponse(response)
+      ? await bufferResponse(response, request.method)
       : response;
   } catch (cause) {
+    if (cause instanceof InvalidReleaseRequest) {
+      throw cause;
+    }
+    if (
+      cause instanceof TypeError &&
+      cause.cause === undefined &&
+      signal?.aborted !== true &&
+      request.signal?.aborted !== true &&
+      checkRequestOptions(request.url, attemptOptions) instanceof TypeError
+    ) {
+      // Native request-construction errors can include the raw header value.
+      throw transportFailure(request, new TypeError("Invalid request options or headers"));
+    }
     if (await retryTransportFailure(request, attempt)) {
       return;
     }
@@ -211,17 +310,51 @@ async function discardResponse(response) {
   });
 }
 
-/** @param {string} service @param {string | URL} input @param {ReleaseFetchOptions} [options] */
-export async function releaseFetch(service, input, options = {}) {
-  const { attemptTimeoutMs, ...fetchOptions } = options;
-  if (attemptTimeoutMs !== undefined) {
-    assert.ok(
-      Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0,
-      `${service} attemptTimeoutMs must be a positive finite number`,
-    );
+/** @param {Response} response */
+async function preserveErrorResponse(response) {
+  if (response.body === null) {
+    return response;
   }
+  const bytes = new Uint8Array(MAX_ERROR_BODY_BYTES);
+  let length = 0;
+  /** @type {ReadableStreamDefaultReader<Uint8Array>} */
+  const reader = response.body.getReader();
+  try {
+    while (length < bytes.length) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        break;
+      }
+      const prefix = chunk.value.subarray(0, bytes.length - length);
+      bytes.set(prefix, length);
+      length += prefix.length;
+    }
+  } catch {
+    // The status and any available prefix remain useful after a failed body read.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return new Response(bytes.subarray(0, length), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/** @param {string} service @param {string | URL} input @param {FetchOptions} fetchOptions @param {number | undefined} attemptTimeoutMs @returns {ReleaseRequest} */
+function createRequest(service, input, fetchOptions, attemptTimeoutMs) {
+  assert.ok(
+    attemptTimeoutMs === undefined ||
+      (Number.isSafeInteger(attemptTimeoutMs) &&
+        attemptTimeoutMs > 0 &&
+        attemptTimeoutMs <= 2_147_483_647),
+    `${service} attemptTimeoutMs must be a positive integer no greater than 2147483647`,
+  );
   const method = fetchOptions.method ?? "GET";
-  const request = {
+  return {
     service,
     method,
     url: requestUrl(service, input),
@@ -230,8 +363,14 @@ export async function releaseFetch(service, input, options = {}) {
     attemptTimeoutMs,
     remainingBudgetMs: RETRY_BUDGET_MS,
   };
+}
+
+/** @param {string} service @param {string | URL} input @param {ReleaseFetchOptions} [options] */
+export async function releaseFetch(service, input, options = {}) {
+  const { attemptTimeoutMs, preserveErrorBody = false, ...fetchOptions } = options;
+  const request = createRequest(service, input, fetchOptions, attemptTimeoutMs);
   for (let attempt = 0; ; attempt++) {
-    const response = await fetchAttempt(request, input, fetchOptions, attempt);
+    const response = await fetchAttempt(request, fetchOptions, attempt);
     if (response === undefined) {
       continue;
     }
@@ -239,6 +378,13 @@ export async function releaseFetch(service, input, options = {}) {
       return response;
     }
     const delay = responseDelay(request, response, attempt);
+    if (delay === undefined && preserveErrorBody) {
+      const preserved = await preserveErrorResponse(response);
+      if (request.signal?.aborted === true) {
+        throw transportFailure(request, request.signal.reason);
+      }
+      return preserved;
+    }
     await discardResponse(response);
     if (delay === undefined) {
       return response;

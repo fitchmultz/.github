@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import timers from "node:timers/promises";
 import { inspect } from "node:util";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import test from "node:test";
 import { fixture } from "./fixtures/npm-version-harness.mjs";
 import { request } from "../scripts/npm-version.mjs";
@@ -198,6 +199,7 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
   const retryFailures = new Map([
     ["/429-seconds", { status: 429, header: "2" }],
     ["/503-date", { status: 503, header: new Date(now + 3_000).toUTCString() }],
+    ["/503-past", { status: 503, header: new Date(now - 3_000).toUTCString() }],
     ["/429-date", { status: 429, header: new Date(now + 4_000).toUTCString() }],
     ["/429-rfc850", { status: 429, header: "Thursday, 01-Jan-26 00:00:02 GMT" }],
     ["/503-asctime", { status: 503, header: "Thu Jan  1 00:00:02 2026" }],
@@ -272,6 +274,7 @@ await test("releaseFetch honors numeric and HTTP-date Retry-After on 429 and 503
   for (const [path, expectedDelay] of /** @type {const} */ ([
     ["/429-seconds", 2000],
     ["/503-date", 3000],
+    ["/503-past", 0],
     ["/429-date", 4000],
     ["/429-rfc850", 2000],
     ["/503-asctime", 2000],
@@ -427,7 +430,7 @@ await test("releaseFetch retries when a 200 response stalls after flushing heade
   });
 
   const response = await releaseFetch("GitHub", `http://127.0.0.1:${address.port}/stalled-body`, {
-    attemptTimeoutMs: 100,
+    attemptTimeoutMs: 300,
   });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true, attempts: 2 });
@@ -464,6 +467,300 @@ await test("releaseFetch rejects with the caller timeout reason when aborted dur
     },
   );
   assert.equal(requests, 1);
+});
+
+/** @param {import("node:test").TestContext} t @param {import("node:http").RequestListener} handler */
+async function localServer(t, handler) {
+  const server = createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address !== "string");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  return `http://127.0.0.1:${address.port}`;
+}
+
+await test("releaseFetch validates protocols and timer limits, and snapshots caller URL objects", async (t) => {
+  const input = new URL("https://example.invalid/original");
+  /** @type {string[]} */
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
+    calls.push(url);
+    return new Response(null, { status: calls.length === 1 ? 503 : 200 });
+  });
+  t.mock.method(timers, "setTimeout", async () => {
+    input.pathname = "/mutated";
+  });
+  for (const url of ["file:///tmp/input", "ftp://example.invalid", "data:text/plain,secret"]) {
+    await assert.rejects(releaseFetch("npm", url), /must use HTTP or HTTPS/);
+  }
+  for (const attemptTimeoutMs of [
+    0,
+    -1,
+    Infinity,
+    Number.NaN,
+    0.5,
+    2_147_483_648,
+    Number.MAX_SAFE_INTEGER,
+  ]) {
+    await assert.rejects(
+      releaseFetch("npm", input, { attemptTimeoutMs }),
+      /attemptTimeoutMs.*positive integer/,
+    );
+  }
+  assert.deepEqual(calls, []);
+  assert.equal((await releaseFetch("npm", input, { attemptTimeoutMs: 2_147_483_647 })).status, 200);
+  assert.deepEqual(calls, ["https://example.invalid/original", "https://example.invalid/original"]);
+});
+
+await test("releaseFetch redacts native invalid-header and request-construction errors without retry", async (t) => {
+  const delay = t.mock.method(timers, "setTimeout", async () => undefined);
+  const base = "https://example.invalid/resource?private=sentinel-query";
+  for (const init of [
+    { headers: { Authorization: "Bearer sentinel-token\r\nX-Test: value" } },
+    { headers: { Authorization: "Bearer sentinel-unicode🔑" } },
+    { method: "GET", body: "sentinel-body" },
+  ]) {
+    await assert.rejects(releaseFetch("GitHub", base, init), (error) => {
+      assert.ok(error instanceof Error && error.cause instanceof TypeError);
+      assert.match(error.cause.message, /Invalid request options or headers/);
+      assert.doesNotMatch(inspect(error), /sentinel-/);
+      return true;
+    });
+  }
+  assert.equal(delay.mock.callCount(), 0);
+});
+
+await test("releaseFetch HEAD retries 408 and 504, but 4xx and 500 are returned immediately", async (t) => {
+  /** @type {number[]} */
+  const waits = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    waits.push(delay);
+  });
+  /** @type {string[]} */
+  const calls = [];
+  const base = await localServer(t, (incoming, outgoing) => {
+    const path = incoming.url ?? "";
+    calls.push(`${incoming.method ?? ""} ${path}`);
+    const status =
+      path === "/head" ? ([408, 504, 200][calls.length - 1] ?? 500) : Number(path.slice(1));
+    outgoing.writeHead(status, { "Retry-After": "12" }).end();
+  });
+  const head = await releaseFetch("npm", `${base}/head`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(head.body, null);
+  for (const status of [400, 404, 422, 500]) {
+    assert.equal((await releaseFetch("npm", `${base}/${String(status)}`)).status, status);
+  }
+  assert.deepEqual(calls, [
+    "HEAD /head",
+    "HEAD /head",
+    "HEAD /head",
+    "GET /400",
+    "GET /404",
+    "GET /422",
+    "GET /500",
+  ]);
+  assert.deepEqual(waits, [500, 1000]);
+});
+
+await test("releaseFetch removes stale compression headers on buffered GET, but retains HEAD metadata", async (t) => {
+  const bytes = gzipSync("decoded response");
+  const base = await localServer(t, (_incoming, outgoing) => {
+    outgoing
+      .writeHead(200, {
+        "Content-Encoding": "gzip",
+        "Content-Length": bytes.length,
+        "X-Test": "preserved",
+      })
+      .end(bytes);
+  });
+  const response = await releaseFetch("GitHub", base, { attemptTimeoutMs: 5_000 });
+  assert.equal(await response.text(), "decoded response");
+  assert.equal(response.headers.get("content-encoding"), null);
+  assert.equal(response.headers.get("content-length"), null);
+  assert.equal(response.headers.get("x-test"), "preserved");
+  const head = await releaseFetch("GitHub", base, { method: "HEAD", attemptTimeoutMs: 5_000 });
+  assert.equal(head.body, null);
+  assert.equal(head.headers.get("content-encoding"), "gzip");
+  assert.equal(head.headers.get("content-length"), String(bytes.length));
+});
+
+/** @param {import("node:http").IncomingMessage} incoming @param {import("node:http").ServerResponse} outgoing */
+function echoRequest(incoming, outgoing) {
+  let body = "";
+  incoming.setEncoding("utf8");
+  incoming.on("data", (/** @type {string} */ chunk) => {
+    body += chunk;
+  });
+  incoming.on("end", () => {
+    outgoing.writeHead(200, {
+      "Content-Type": "application/json",
+      "X-Method": incoming.method ?? "",
+    });
+    outgoing.end(
+      JSON.stringify({
+        method: incoming.method,
+        authorization: incoming.headers.authorization ?? null,
+        cookie: incoming.headers.cookie ?? null,
+        contentType: incoming.headers["content-type"] ?? null,
+        body,
+      }),
+    );
+  });
+}
+
+await test("releaseFetch follows redirect method rules and drops credentials when crossing origins", async (t) => {
+  const other = await localServer(t, echoRequest);
+  const base = await localServer(t, (incoming, outgoing) => {
+    const path = incoming.url ?? "";
+    if (path === "/echo") {
+      echoRequest(incoming, outgoing);
+    } else {
+      const status = Number(path.slice(1));
+      outgoing
+        .writeHead(status, { Location: status === 308 ? `${other}/echo` : "./echo" })
+        .end("redirected");
+    }
+  });
+  const headers = {
+    Authorization: "Bearer test-token",
+    Cookie: "session=test",
+    "Content-Type": "application/json",
+  };
+  for (const [status, method, nextMethod] of /** @type {const} */ ([
+    [301, "POST", "GET"],
+    [302, "POST", "GET"],
+    [302, "PATCH", "PATCH"],
+    [303, "PUT", "GET"],
+    [307, "POST", "POST"],
+    [308, "POST", "POST"],
+  ])) {
+    const response = await releaseFetch("GitHub", `${base}/${String(status)}`, {
+      method,
+      headers,
+      body: "payload",
+      redirect: "follow",
+    });
+    assert.deepEqual(await response.json(), {
+      method: nextMethod,
+      authorization: status === 308 ? null : headers.Authorization,
+      cookie: status === 308 ? null : headers.Cookie,
+      contentType: nextMethod === "GET" ? null : headers["Content-Type"],
+      body: nextMethod === "GET" ? "" : "payload",
+    });
+  }
+  assert.equal(
+    (await releaseFetch("GitHub", `${base}/303`, { method: "HEAD" })).headers.get("x-method"),
+    "HEAD",
+  );
+  const manual = await releaseFetch("GitHub", `${base}/302`, { redirect: "manual" });
+  assert.equal(manual.status, 302);
+  assert.equal(manual.headers.get("location"), "./echo");
+});
+
+await test("releaseFetch stops redirect loops and rejects invalid targets without leaking credentials", async (t) => {
+  const fetch = t.mock.method(
+    globalThis,
+    "fetch",
+    async () =>
+      new Response(null, {
+        status: 301,
+        headers: { Location: "/loop" },
+      }),
+  );
+  const wait = t.mock.method(timers, "setTimeout", async () => undefined);
+  await assert.rejects(releaseFetch("GitHub", "https://example.invalid/start"), /redirect limit/);
+  assert.equal(fetch.mock.callCount(), 21);
+  for (const [location, reason] of /** @type {const} */ ([
+    ["http://example.invalid/insecure", /downgrade HTTPS/],
+    [
+      "https://sentinel-user:sentinel-password@example.invalid/private",
+      /must not contain credentials/,
+    ],
+    ["ftp://example.invalid/unsupported", /must use HTTP or HTTPS/],
+    ["https://[invalid?private=sentinel-query", /URL is invalid/],
+  ])) {
+    const before = fetch.mock.callCount();
+    fetch.mock.mockImplementation(
+      async () => new Response(null, { status: 302, headers: { Location: location } }),
+    );
+    await assert.rejects(releaseFetch("GitHub", "https://example.invalid/start"), (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, reason);
+      assert.doesNotMatch(inspect(error), /sentinel-/);
+      return true;
+    });
+    assert.equal(fetch.mock.callCount(), before + 1);
+  }
+  assert.equal(wait.mock.callCount(), 0);
+});
+
+await test("releaseFetch preserves short error text only on request and cancels after at most 4 KiB", async (t) => {
+  const base = await localServer(t, (_incoming, outgoing) => {
+    outgoing
+      .writeHead(422, { "Content-Type": "application/json" })
+      .end('{"message":"not a fast forward"}');
+  });
+  const ordinary = await releaseFetch("GitHub", base, { method: "PATCH" });
+  assert.equal(ordinary.status, 422);
+  assert.equal(ordinary.bodyUsed, true);
+  const optedIn = await releaseFetch("GitHub", base, { method: "PATCH", preserveErrorBody: true });
+  assert.deepEqual(await optedIn.json(), { message: "not a fast forward" });
+  const cancel = t.mock.fn();
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.from("é".repeat(3000)));
+          },
+          cancel,
+        }),
+        { status: 422, headers: { "Content-Length": "6000" } },
+      ),
+  );
+  const bounded = await releaseFetch("GitHub", base, { preserveErrorBody: true });
+  assert.equal(bounded.headers.get("content-length"), null);
+  assert.equal(await bounded.text(), "é".repeat(2048));
+  assert.equal(cancel.mock.callCount(), 1);
+});
+
+await test("releaseFetch preserves caller cancellation mid-flight and does not retry a stalled POST", async (t) => {
+  const wait = t.mock.method(timers, "setTimeout", async () => undefined);
+  const controller = new AbortController();
+  const reason = new Error("caller canceled in flight");
+  /** @type {string[]} */
+  const requests = [];
+  const base = await localServer(t, (incoming) => {
+    requests.push(incoming.method ?? "");
+    if (incoming.method === "GET") {
+      controller.abort(reason);
+    }
+  });
+  await assert.rejects(
+    releaseFetch("GitHub", base, { signal: controller.signal, attemptTimeoutMs: 5_000 }),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.cause, reason);
+      return true;
+    },
+  );
+  await assert.rejects(
+    releaseFetch("GitHub", base, { method: "POST", body: "delivered once", attemptTimeoutMs: 300 }),
+    (error) => {
+      assert.ok(error instanceof Error && error.cause instanceof DOMException);
+      assert.equal(error.cause.name, "TimeoutError");
+      return true;
+    },
+  );
+  assert.deepEqual(requests, ["GET", "POST"]);
+  assert.equal(wait.mock.callCount(), 0);
 });
 
 await test("GitHub request diagnostics do not echo invalid URLs or URL credentials rejected by native fetch", () => {
