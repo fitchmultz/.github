@@ -19,8 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: automation-${{ github.workflow }}-${{ github.ref }}-${{ inputs.fork-ref || 'main' }}
-  cancel-in-progress: true
+  group: automation-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.source-ref || 'default' }}-${{ inputs.fork-ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scope:
@@ -56,6 +56,7 @@ jobs:
     # Keep unit coverage on Node 26 even during a partial Pi release.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,10 +65,21 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
-      - run: |
-          PM="$(node -p 'require("./package.json").packageManager')"
+      - run: &reviewed-npm |
+          PM="$(node <<'JS'
+          const { packageManager } = require("./package.json");
+          if (typeof packageManager !== "string" || !/^npm@(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(packageManager)) {
+            console.error("packageManager must be an exact npm version (npm@X.Y.Z)");
+            process.exitCode = 1;
+          } else {
+            console.log(packageManager);
+          }
+          JS
+          )"
           # Install with the target npm itself: an older npm cannot replace itself across majors in place.
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          if [[ "$(npm --version)" != "${PM#npm@}" ]]; then
+            npm_config_ignore_scripts=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
+          fi
       - run: npm ci --omit=dev --ignore-scripts --no-audit
       - run: npm test
       - if: needs.hosts.result == 'success' && needs.hosts.outputs.official-installer-sha256 != ''
@@ -91,13 +103,14 @@ jobs:
           await prepareHost(join(root, 'test-host'), 'official', process.env.OFFICIAL_VERSION, isolatedEnvironment(join(root, 'profile')));
           JS
       - name: Prove correct selection and seeded startup failures through the real CLI
+        id: native
         if: needs.hosts.result == 'success'
         env:
           PI_TEST_HOST: ${{ runner.temp }}/test-host
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/native-probes
         run: npm run test:native
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && needs.hosts.result == 'success'
+        if: ${{ !cancelled() && needs.hosts.result == 'success' && steps.native.outcome != 'skipped' }}
         with:
           name: automation-native-26
           path: ${{ runner.temp }}/native-probes
@@ -106,6 +119,7 @@ jobs:
 
   configuration:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,10 +128,7 @@ jobs:
         with:
           node-version: '26'
           cache: npm
-      - run: |
-          PM="$(node -p 'require("./package.json").packageManager')"
-          # Install with the target npm itself: an older npm cannot replace itself across majors in place.
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+      - run: *reviewed-npm
       - run: npm ci --ignore-scripts
       - run: npm rebuild re2
       - run: npm run check:renovate
@@ -146,9 +157,10 @@ jobs:
       source-ref: ${{ inputs.source-ref || vars.PI_COMPATIBILITY_SOURCE_REF || 'main' }}
 
   automation:
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [scope, hosts, tests, configuration, fleet]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
