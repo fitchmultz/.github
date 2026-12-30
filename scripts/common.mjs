@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  appendFileSync,
   chmodSync,
   closeSync,
   constants,
   cpSync,
-  existsSync,
   fchmodSync,
   fstatSync,
   lstatSync,
@@ -49,6 +49,18 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "no
 /** @typedef {Omit<SpawnSyncOptions, "encoding" | "stdio"> & { quiet?: boolean }} RunOptions */
 
 export const codingAgent = "@earendil-works/pi-coding-agent";
+export const FULL_SHA_PATTERN = /^[a-f0-9]{40}$/;
+export const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+export const RUN_ID_PATTERN = /^[1-9]\d*$/;
+export const REPO_SLUG_PATTERN = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+export const NPM_REGISTRY = "https://registry.npmjs.org/";
+export const GITHUB_API_VERSION = "2022-11-28";
+export const FORK_INSTALL_FILES = /** @type {const} */ ([
+  "package.json",
+  "package-lock.json",
+  "install-lock/package.json",
+  "install-lock/package-lock.json",
+]);
 const defaultNode = "26";
 /**
  * @param {string} os
@@ -141,7 +153,7 @@ function readBoundedText(file) {
     const sizeError = `${file}: Text exceeds ${String(MAX_TEXT_BYTES)} bytes`;
     assert.ok(stat.size <= MAX_TEXT_BYTES, sizeError);
     const buffer = Buffer.allocUnsafe(64 * 1024);
-    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     const chunks = [];
     let remaining = MAX_TEXT_BYTES;
     while (remaining > 0) {
@@ -192,7 +204,12 @@ export function readJson(file) {
  * @param {unknown} value
  */
 export function writeJson(file, value) {
-  const json = JSON.stringify(value, null, 2);
+  let json;
+  try {
+    json = JSON.stringify(value, null, 2);
+  } catch (error) {
+    throw new TypeError(`Cannot serialize JSON for ${file}`, { cause: error });
+  }
   assert.ok(typeof json === "string", `Cannot serialize JSON for ${file}`);
   const temporary = join(dirname(file), `.json-${randomUUID()}.tmp`);
   const stat = lstatSync(file, { throwIfNoEntry: false });
@@ -229,6 +246,8 @@ export function sha256(file) {
   }
   return hash.digest("hex");
 }
+/** @param {NodeJS.ArrayBufferView} bytes */
+export const sha256Hex = (bytes) => createHash("sha256").update(bytes).digest("hex");
 /** @param {string} url */
 export const normalizeRepoUrl = (url) =>
   url
@@ -237,6 +256,21 @@ export const normalizeRepoUrl = (url) =>
     .replace(/\/$/, "");
 /** @param {NodeJS.ArrayBufferView} bytes */
 export const sha512Sri = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+/** @param {string} a @param {string} b */
+export function compareCodeUnits(a, b) {
+  if (a < b) {
+    return -1;
+  }
+  return a > b ? 1 : 0;
+}
+/** @param {unknown} value @returns {value is number} */
+export const isPositiveSafeInteger = (value) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+/** @param {string} base @param {string} target */
+export function isOutsideDirectory(base, target) {
+  const path = relative(base, target);
+  return path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path);
+}
 /**
  * Parsed JSON objects keep unknown field values until each field is checked.
  * @param {unknown} value
@@ -300,17 +334,57 @@ export function readMatch(value, pattern, message) {
 
 /**
  * GitHub REST headers, authenticated when GH_TOKEN is set.
+ * @param {string} [token]
  * @returns {Record<string, string>}
  */
-export function githubHeaders() {
+export function githubHeaders(token = process.env.GH_TOKEN) {
   /** @type {Record<string, string>} */
   const headers = { Accept: "application/vnd.github+json" };
-  const token = process.env.GH_TOKEN;
   if (token !== undefined) {
     assert.ok(token.trim() !== "" && !/[^\x20-\x7E]/.test(token), "Invalid GH_TOKEN");
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+
+/** @param {Record<string, string | number | boolean>} fields @param {NodeJS.ProcessEnv} [env] */
+export function appendGitHubOutput(fields, env = process.env) {
+  const output = env.GITHUB_OUTPUT;
+  if (present(output)) {
+    const lines = Object.entries(fields).map(([key, value]) => {
+      const text = String(value);
+      assert.ok(!/[\r\n=]/.test(key), "Invalid GitHub output key");
+      assert.ok(!/[\r\n]/.test(text), "Invalid GitHub output value");
+      return `${key}=${text}\n`;
+    });
+    appendFileSync(output, lines.join(""));
+  }
+}
+
+/** @param {string} markdown @param {NodeJS.ProcessEnv} [env] */
+export function appendStepSummary(markdown, env = process.env) {
+  if (present(env.GITHUB_STEP_SUMMARY)) {
+    appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
+  }
+}
+
+/** @param {string} service @param {string} method @param {URL} url @param {number} status @param {string} text @returns {unknown} */
+export function parseJsonResponse(service, method, url, status, text) {
+  try {
+    return JSON.parse(text);
+  } catch (cause) {
+    // V8 may include response bytes in both the message and stack.
+    if (cause instanceof SyntaxError) {
+      cause.message = "Response is not valid JSON";
+      delete cause.stack;
+    }
+    throw new Error(
+      `${service} ${method} ${url.origin}${url.pathname}: invalid JSON (HTTP ${String(status)})`,
+      {
+        cause,
+      },
+    );
+  }
 }
 
 /**
@@ -340,7 +414,7 @@ export function run(command, args, { quiet = false, timeout = 600_000, ...option
     stdio: "pipe",
     timeout,
   });
-  if (!quiet || result.status !== 0) {
+  if (!quiet || result.error !== undefined || result.status !== 0) {
     forwardOutput(result.stdout, process.stdout);
     forwardOutput(result.stderr, process.stderr);
   }
@@ -566,7 +640,7 @@ function parsePublishedMetadata(stdout, name) {
   const metadata = Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : parsed;
   assert.ok(
     isPublishedMetadata(metadata) && metadata.name === name,
-    "Invalid published npm metadata: expected one package record with exact version, source and integrity",
+    `Invalid published npm metadata for ${name}: expected one package record with exact version, source and integrity`,
   );
   return metadata;
 }
@@ -606,7 +680,18 @@ export function publishedMetadata(entry, args, { env, timeout } = {}) {
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error === undefined && result.status === 0) {
-    return parsePublishedMetadata(result.stdout, entry.npmPackage);
+    try {
+      return parsePublishedMetadata(result.stdout, entry.npmPackage);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        forwardOutput(result.stdout, process.stdout);
+        forwardOutput(result.stderr, process.stderr);
+        throw new SyntaxError(`Invalid JSON from npm view ${entry.npmPackage}@latest`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
   forwardOutput(result.stdout, process.stdout);
   forwardOutput(result.stderr, process.stderr);
@@ -633,11 +718,13 @@ export function isolatedEnvironment(directory) {
   const globalConfig = join(root, "global.npmrc");
   mkdirSync(join(home, ".pi", "agent"), { recursive: true });
   mkdirSync(tmp, { recursive: true });
-  const hostPath = process.env.PATH;
+  const hostPaths = (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter((entry) => entry !== "" && isAbsolute(entry));
   const cache = process.env.npm_config_cache;
   /** @type {NodeJS.ProcessEnv} */
   const env = {
-    PATH: [dirname(process.execPath), ...(present(hostPath) ? [hostPath] : [])].join(delimiter),
+    PATH: [dirname(process.execPath), ...hostPaths].join(delimiter),
     HOME: home,
     USERPROFILE: home,
     APPDATA: home,
@@ -656,7 +743,7 @@ export function isolatedEnvironment(directory) {
     TERM: "xterm-256color",
     CI: "true",
     GIT_TERMINAL_PROMPT: "0",
-    npm_config_registry: "https://registry.npmjs.org",
+    npm_config_registry: NPM_REGISTRY.slice(0, -1),
     npm_config_cache: present(cache) ? resolve(cache) : join(root, "npm-cache"),
     npm_config_audit: "false",
     npm_config_fund: "false",
@@ -725,6 +812,30 @@ function stageParents(root, file, create) {
   return true;
 }
 
+/** @param {string} src @param {string} dest */
+function stageDirectory(src, dest) {
+  // A tracked file can become a directory; Git enumerates its non-ignored children separately.
+  mkdirSync(dest, { recursive: true });
+  const git = join(src, ".git");
+  const gitStat = lstatSync(git, { throwIfNoEntry: false });
+  if (gitStat === undefined) {
+    return;
+  }
+  const stagedGit = join(dest, ".git");
+  if (gitStat.isSymbolicLink()) {
+    rmSync(stagedGit, { recursive: true, force: true });
+    symlinkSync(readlinkSync(git), stagedGit);
+  } else {
+    cpSync(git, stagedGit, { recursive: true, verbatimSymlinks: true });
+  }
+  for (const nested of worktreePaths(src)) {
+    // Git may report the enclosing repo's gitlink as "./" if the nested .git is dangling.
+    if (nested !== "./") {
+      stageEntry(src, dest, nested);
+    }
+  }
+}
+
 /** @param {string} source @param {string} target @param {string} file */
 function stageEntry(source, target, file) {
   const path = file.replace(/\/$/, "");
@@ -755,9 +866,8 @@ function stageEntry(source, target, file) {
   ) {
     rmSync(dest, { recursive: true, force: true });
   }
-  if (srcStat.isDirectory() && path === file && !existsSync(join(src, ".git"))) {
-    // A tracked file can become a directory; Git enumerates its non-ignored children separately.
-    mkdirSync(dest, { recursive: true });
+  if (srcStat.isDirectory()) {
+    stageDirectory(src, dest);
     return;
   }
   cpSync(src, dest, { recursive: true, verbatimSymlinks: true });
@@ -861,15 +971,23 @@ function validateStagedSymlinks(root) {
 export function stageSource(source, target) {
   const unmerged = run("git", ["ls-files", "--unmerged", "-z"], { cwd: source, quiet: true });
   assert.ok(unmerged === "", `Cannot stage ${source}: Git index has unmerged entries`);
+  const existed = lstatSync(target, { throwIfNoEntry: false }) !== undefined;
   run("git", ["clone", "--no-hardlinks", "--quiet", source, target]);
-  const paths = new Set(worktreePaths(source));
-  for (const file of worktreePaths(target, true)) {
-    if (!paths.has(file)) {
-      rmSync(join(target, file), { recursive: true, force: true });
+  try {
+    const paths = new Set(worktreePaths(source));
+    for (const file of worktreePaths(target, true)) {
+      if (!paths.has(file)) {
+        rmSync(join(target, file), { recursive: true, force: true });
+      }
     }
+    for (const file of paths) {
+      stageEntry(source, target, file);
+    }
+    validateStagedSymlinks(realpathSync(target));
+  } catch (error) {
+    if (!existed) {
+      rmSync(target, { recursive: true, force: true });
+    }
+    throw error;
   }
-  for (const file of paths) {
-    stageEntry(source, target, file);
-  }
-  validateStagedSymlinks(realpathSync(target));
 }

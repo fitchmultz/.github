@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   githubRelease,
   identity,
+  isStableVersion,
   markedSource,
   newer,
   parseReleaseMarker,
@@ -77,6 +78,21 @@ await test("identity() rejects invalid channel, name, private, version, and repo
       /repository identity/,
     ],
     [entry, validManifest({ repository: {} }), /repository identity/],
+    [
+      entry,
+      validManifest({ repository: `http://github.com/${repository}` }),
+      /repository identity/,
+    ],
+    [
+      entry,
+      validManifest({ repository: `git+ssh://github.com/${repository}` }),
+      /repository identity/,
+    ],
+    [
+      entry,
+      validManifest({ repository: `https://github.com/${repository}?ref=main` }),
+      /repository identity/,
+    ],
   ];
   for (const [channel, manifest, pattern] of cases) {
     assert.throws(() => identity(channel, repository, manifest), pattern);
@@ -122,6 +138,8 @@ await test("identity() rejects credential-shaped, non-public registry, and forbi
     "noproxy",
     "ca",
     "cafile",
+    "cert",
+    "key",
     "userconfig",
     "globalconfig",
     "replace-registry-host",
@@ -166,6 +184,12 @@ await test("identity() rejects credential-shaped, non-public registry, and forbi
   for (const [publishConfig, pattern] of configCases) {
     assert.throws(() => identity(entry, repository, validManifest({ publishConfig })), pattern);
   }
+  for (const publishConfig of [[], "public", false, 42]) {
+    assert.throws(
+      () => identity(entry, repository, validManifest({ publishConfig })),
+      /Expected a JSON object/,
+    );
+  }
 });
 
 await test("registryData() ignores prototype keys and missing versions in dist-tags.latest", () => {
@@ -178,6 +202,10 @@ await test("registryData() ignores prototype keys and missing versions in dist-t
     registryData({ ...base, "dist-tags": { latest: "4.0.0" } }, "pi-oracle").latest,
     "4.0.0",
   );
+  assert.deepEqual(registryData({ name: base.name, maintainers: base.maintainers }, base.name), {
+    versions: {},
+    latest: undefined,
+  });
   for (const tag of ["__proto__", "constructor", "toString", "valueOf", "9.9.9", 400, null]) {
     const result = registryData({ ...base, "dist-tags": { latest: tag } }, "pi-oracle");
     assert.equal(result.latest, undefined, `expected undefined for tag ${String(tag)}`);
@@ -187,6 +215,16 @@ await test("registryData() ignores prototype keys and missing versions in dist-t
     () => registryData({ ...base, maintainers: [{ name: "other" }] }, "pi-oracle"),
     /not maintained by fitchmultz/,
   );
+  assert.throws(() => registryData({ ...base, maintainers: [] }, base.name), /not maintained/);
+  assert.throws(() => registryData({ ...base, maintainers: {} }, base.name), /Expected an array/);
+  for (const value of [
+    null,
+    { ...base, maintainers: ["fitchmultz"] },
+    { ...base, versions: [] },
+    { ...base, "dist-tags": "latest" },
+  ]) {
+    assert.throws(() => registryData(value, base.name), /Expected a JSON object/);
+  }
 });
 
 await test("githubRelease() defaults omitted booleans to false and rejects non-booleans", () => {
@@ -217,6 +255,21 @@ await test("githubRelease() defaults omitted booleans to false and rejects non-b
       /prerelease must be a boolean/,
     );
   }
+  const assets = [{ name: "package.tgz", id: 1 }];
+  assert.deepEqual(githubRelease({ tag_name: "v4.0.1", body: null, assets }), {
+    tag_name: "v4.0.1",
+    draft: false,
+    prerelease: false,
+    body: "",
+    assets,
+  });
+  assert.throws(() => githubRelease({ tag_name: "v4.0.1", assets: {} }), /Expected an array/);
+  assert.throws(
+    () => githubRelease({ tag_name: "v4.0.1", assets: [null] }),
+    /Expected a JSON object/,
+  );
+  assert.throws(() => githubRelease({ body: "missing tag" }), /Expected a string/);
+  assert.throws(() => githubRelease({ tag_name: "v4.0.1", body: 1 }), /Expected a string/);
 });
 
 await test("publishedIntegrity() returns only string dist.integrity values", () => {
@@ -247,6 +300,7 @@ await test("sourceMarker/markedSource and releaseMarker/parseReleaseMarker enfor
   assert.equal(markedSource(`prefix ${sourceMarker(shaA)}`), undefined);
   assert.equal(markedSource(`${sourceMarker(shaA)} suffix`), undefined);
   assert.equal(markedSource(`${sourceMarker(shaA)}\n${sourceMarker(shaB)}`), undefined);
+  assert.equal(markedSource(`${sourceMarker(shaA)}\n${sourceMarker(shaA)}`), undefined);
   assert.equal(markedSource(null), undefined);
 
   assert.deepEqual(parseReleaseMarker(releaseMarker(shaA, sriA)), {
@@ -268,8 +322,34 @@ await test("sourceMarker/markedSource and releaseMarker/parseReleaseMarker enfor
     undefined,
   );
   assert.equal(parseReleaseMarker(undefined), undefined);
+  for (const sha of [shaA.slice(1), `${shaA}a`, shaA.toUpperCase()]) {
+    assert.equal(markedSource(sourceMarker(sha)), undefined);
+    assert.equal(parseReleaseMarker(releaseMarker(sha, sriA)), undefined);
+  }
+  assert.equal(parseReleaseMarker(releaseMarker(shaA, "sha256-AAAA==")), undefined);
+});
 
+await test("stable versions require canonical safe integers and compare major, minor, then patch", () => {
   assert.deepEqual(versionParts("1.2.3"), [1, 2, 3]);
-  assert.equal(newer("1.2.4", "1.2.3"), true);
+  assert.deepEqual(versionParts("0.9007199254740991.0"), [0, Number.MAX_SAFE_INTEGER, 0]);
+  for (const value of ["0.0.0", "1.2.3", "0.9007199254740991.0"]) {
+    assert.ok(isStableVersion(value));
+  }
+  for (const value of [null, 123, "01.2.3", "1.02.3", "1.2.03", "1.2.3-rc.1", "1.2.3+build"]) {
+    assert.equal(isStableVersion(value), false);
+    assert.throws(() => versionParts(value), /stable x\.y\.z/);
+  }
+  for (const value of ["9007199254740992.0.0", "0.9007199254740992.0", "0.0.9007199254740992"]) {
+    assert.equal(isStableVersion(value), false);
+    assert.throws(() => versionParts(value), /safe integer range/);
+  }
+  for (const [candidate, latest] of /** @type {const} */ ([
+    ["2.0.0", "1.99.99"],
+    ["1.10.0", "1.9.99"],
+    ["1.2.4", "1.2.3"],
+  ])) {
+    assert.equal(newer(candidate, latest), true);
+    assert.equal(newer(latest, candidate), false);
+  }
   assert.equal(newer("1.2.3", "1.2.3"), false);
 });

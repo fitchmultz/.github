@@ -139,16 +139,33 @@ export function buildPackage(source, development, official, env) {
 }
 
 /** Packs the built `development` directory into `destination` and returns npm's record of the one tarball. */
-/** @param {string} development @param {string} destination @param {NodeJS.ProcessEnv} env */
-export function packPackage(development, destination, env) {
+/**
+ * @param {string} development
+ * @param {string} destination
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ ignoreScripts?: boolean }} [options]
+ * @returns {{ name: unknown, version: unknown, files: readonly unknown[], filename: string, integrity: string }}
+ */
+export function packPackage(development, destination, env, { ignoreScripts = true } = {}) {
+  const args = ["pack", "--json", ...(ignoreScripts ? ["--ignore-scripts"] : [])];
+  const stdout = run("npm", [...args, "--pack-destination", destination], {
+    cwd: development,
+    env,
+    quiet: true,
+  });
   /** @type {unknown} */
-  const packedJson = JSON.parse(
-    run("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", destination], {
-      cwd: development,
-      env,
-      quiet: true,
-    }),
-  );
+  let packedJson;
+  try {
+    packedJson = JSON.parse(stdout);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      if (stdout !== "") {
+        process.stdout.write(stdout);
+      }
+      throw new SyntaxError(`${development}: Invalid JSON from npm pack`, { cause: error });
+    }
+    throw error;
+  }
   try {
     return packResult(packedJson);
   } catch (error) {
@@ -180,10 +197,10 @@ function isTarballBasename(value) {
   );
 }
 
-/** @param {unknown} value @returns {{name: unknown, version: unknown, files: unknown, filename: string, integrity: string}} */
+/** @param {unknown} value @returns {{ name: string, version: string, files: readonly unknown[], filename: string, integrity: string }} */
 export function packResult(value) {
   const results = packEntries(value);
-  assert.equal(results.length, 1);
+  assert.equal(results.length, 1, "npm pack must report exactly one tarball");
   const result = readRecord(results[0]);
   const { filename } = result;
   assert.ok(isTarballBasename(filename), "Expected a tarball basename");
@@ -216,8 +233,7 @@ export async function publishedTarball(published, directory) {
   assert.ok(
     typeof tarball === "string" &&
       typeof integrity === "string" &&
-      /^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity) &&
-      integrity.length === 95,
+      /^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity),
     "Published version has no tarball URL with a sha512 integrity",
   );
   const url = URL.parse(tarball);
@@ -269,35 +285,41 @@ function packedFiles(tarball, directory, env) {
   const archive = resolve(tarball);
   const target = resolve(directory);
   const root = join(target, "package");
-  mkdirSync(target, { recursive: true });
-  rmSync(root, { recursive: true, force: true });
   const archiveName = `./${basename(archive)}`;
   const options = {
     cwd: dirname(archive),
     env: { ...env, LC_ALL: "C", TAR_OPTIONS: undefined, QUOTING_STYLE: "escape" },
     quiet: true,
   };
-  validateTarInventory(run("tar", ["--numeric-owner", "-tvzf", archiveName], options));
-  run(
-    "tar",
-    ["--no-same-owner", "--no-same-permissions", "-xzf", archiveName, "-C", target],
-    options,
-  );
-  assert.ok(
-    lstatSync(root, { throwIfNoEntry: false })?.isDirectory() === true,
-    "Tarball has no package directory",
-  );
-  return new Map(
-    readdirSync(root, { recursive: true, withFileTypes: true })
-      .filter(
-        (entry) =>
-          !entry.isDirectory() || (entry.parentPath === root && entry.name === "package.json"),
-      )
-      .map((entry) => {
-        const file = join(entry.parentPath, entry.name);
-        return [relative(root, file).split(sep).join("/"), file];
-      }),
-  );
+  try {
+    mkdirSync(target, { recursive: true });
+    rmSync(root, { recursive: true, force: true });
+    validateTarInventory(run("tar", ["--numeric-owner", "-tvzf", archiveName], options));
+    run(
+      "tar",
+      ["--no-same-owner", "--same-permissions", "-xzf", archiveName, "-C", target],
+      options,
+    );
+    assert.ok(
+      lstatSync(root, { throwIfNoEntry: false })?.isDirectory() === true,
+      "Tarball has no package directory",
+    );
+    return new Map(
+      readdirSync(root, { recursive: true, withFileTypes: true })
+        .filter(
+          (entry) =>
+            !entry.isDirectory() || (entry.parentPath === root && entry.name === "package.json"),
+        )
+        .map((entry) => {
+          const file = join(entry.parentPath, entry.name);
+          return [relative(root, file).split(sep).join("/"), file];
+        }),
+    );
+  } catch (cause) {
+    throw new Error(`${tarball}: ${cause instanceof Error ? cause.message : String(cause)}`, {
+      cause,
+    });
+  }
 }
 
 /** @param {unknown} value @returns {unknown} */
@@ -356,9 +378,11 @@ function sameFileMode(candidate, published) {
 
 /** @param {string} candidate @param {string} published @param {{candidate:unknown,published:unknown}|undefined} versions */
 function sameFile(candidate, published, versions) {
+  const candidateBytes = readFileSync(candidate);
+  const publishedBytes = readFileSync(published);
   if (versions) {
-    const now = pluginVersion(readFileSync(candidate, "utf8"));
-    const before = previousPluginVersion(readFileSync(published, "utf8"));
+    const now = pluginVersion(candidateBytes.toString("utf8"));
+    const before = previousPluginVersion(publishedBytes.toString("utf8"));
     if (before === undefined) {
       return false;
     }
@@ -372,7 +396,7 @@ function sameFile(candidate, published, versions) {
       }
     }
   }
-  return readFileSync(candidate).equals(readFileSync(published));
+  return candidateBytes.equals(publishedBytes);
 }
 
 /** @param {string | undefined} file */
