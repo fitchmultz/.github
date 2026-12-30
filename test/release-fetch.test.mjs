@@ -8,7 +8,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { spawnCapture } from "../scripts/common.mjs";
+import { spawnCapture } from "../scripts/process.mjs";
 
 const origin = "origin.proxy-fixture.invalid";
 const target = "target.proxy-fixture.invalid";
@@ -125,7 +125,7 @@ await test("releaseFetch respects the native fetch proxy on each HTTPS redirect 
   });
   const proxyUrl = `http://127.0.0.1:${await listen(proxy)}`;
   const baseEnv = {
-    PATH: process.env.PATH,
+    PATH: process.env["PATH"],
     NODE_EXTRA_CA_CERTS: cert,
     NODE_USE_ENV_PROXY: "1",
     http_proxy: proxyUrl,

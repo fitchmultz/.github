@@ -47,6 +47,16 @@ jobs:
       official-installer-sha256: ${{ steps.hosts.outputs.official-installer-sha256 }}
       fork-ref: ${{ steps.hosts.outputs.fork-ref }}
     steps:
+      - name: Validate automation ref
+        env:
+          LC_ALL: C
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+        shell: bash
+        run: |
+          if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
+            printf 'AUTOMATION_REF must be a full lowercase commit SHA\n' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -55,6 +65,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - id: installer-cache
         if: inputs.host != 'fork' && inputs.official-version != '' && inputs.official-installer-sha256 != ''

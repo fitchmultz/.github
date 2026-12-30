@@ -41,36 +41,68 @@ link_catchall="$(LC_ALL=C awk '
 atomic_replace() {
   local tmp="$1"
   local dest="$2"
-  if sudo test -d "$dest" && ! sudo test -L "$dest"; then
+  if run_child sudo test -d "$dest" && ! run_child sudo test -L "$dest"; then
     printf 'Refusing to replace directory: %s\n' "$dest" >&2
     exit 1
   fi
-  sudo mv -fT -- "$tmp" "$dest"
+  run_child sudo mv -fT -- "$tmp" "$dest"
 }
 
 conf_dir="/etc/systemd/resolved.conf.d"
 conf_file="${conf_dir}/ci-dns.conf"
 tmp_conf=""
+child_pid=""
+defer_signal=0
+pending_signal=0
 cleanup() {
-  if [ -n "$tmp_conf" ]; then
+  trap - EXIT INT TERM HUP
+  if [[ -n "$child_pid" ]]; then
+    kill "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$tmp_conf" ]]; then
     sudo rm -f -- "$tmp_conf" || true
   fi
 }
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-sudo install -d -m 0755 "$conf_dir"
-tmp_conf="$(sudo mktemp "${conf_dir}/ci-dns.conf.XXXXXX")"
-{
-  # Query serve-stale public resolvers (Cloudflare and Quad9) in parallel with the runner's link DNS.
-  printf '[Resolve]\nDNS=1.1.1.1 1.0.0.1 9.9.9.9\n'
-  if [ "$link_catchall" -eq 1 ]; then
-    printf 'Domains=~.\n'
+on_signal() {
+  if (( defer_signal )); then
+    pending_signal="$1"
+  else
+    exit "$1"
   fi
-} | sudo tee -- "$tmp_conf" >/dev/null
-sudo chmod -- 0644 "$tmp_conf"
+}
+trap cleanup EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+run_child() {
+  local status=0
+  defer_signal=1
+  "$@" <&0 &
+  child_pid=$!
+  defer_signal=0
+  if (( pending_signal )); then exit "$pending_signal"; fi
+  wait "$child_pid" || status=$?
+  child_pid=""
+  return "$status"
+}
+
+run_child sudo install -d -m 0755 "$conf_dir"
+# Record the filename before servicing a signal, so cleanup can remove it.
+temp_status=0
+defer_signal=1
+tmp_conf="$(sudo mktemp "${conf_dir}/ci-dns.conf.XXXXXX")" || temp_status=$?
+defer_signal=0
+if (( pending_signal )); then exit "$pending_signal"; fi
+if (( temp_status )); then exit "$temp_status"; fi
+# Query serve-stale public resolvers (Cloudflare and Quad9) in parallel with the runner's link DNS.
+config=$'[Resolve]\nDNS=1.1.1.1 1.0.0.1 9.9.9.9'
+if [ "$link_catchall" -eq 1 ]; then
+  config+=$'\nDomains=~.'
+fi
+run_child sudo tee -- "$tmp_conf" >/dev/null <<< "$config"
+run_child sudo chmod -- 0644 "$tmp_conf"
 atomic_replace "$tmp_conf" "$conf_file"
 tmp_conf=""
 trap - EXIT INT TERM HUP

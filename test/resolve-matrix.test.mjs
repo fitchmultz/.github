@@ -6,11 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
-import { codingAgent, readRecord, records, sha256, string } from "../scripts/common.mjs";
+import { sha256 } from "../scripts/json-io.mjs";
+import { codingAgent } from "../scripts/npm-registry.mjs";
+import { readRecord, records, string } from "../scripts/validation.mjs";
 import { resolveMatrix } from "../scripts/resolve-matrix.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
 
-/** @import { FleetEntry } from "../scripts/common.mjs" */
+/** @import { FleetEntry } from "../scripts/fleet.mjs" */
 /**
  * @typedef {{official?:boolean, fault?:string, main?:object, mainStatus?:number,
  *   manifests?:Record<string,object>, inventory?:readonly FleetEntry[], sourceCommit?:object, manifestFile?:object,
@@ -88,9 +90,9 @@ async function resolveFixture(
   /** @type {string[]} */
   const requests = [];
   const version =
-    env.OFFICIAL_VERSION === "latest" || env.OFFICIAL_VERSION === ""
+    env["OFFICIAL_VERSION"] === "latest" || env["OFFICIAL_VERSION"] === ""
       ? undefined
-      : env.OFFICIAL_VERSION;
+      : env["OFFICIAL_VERSION"];
   const publication = official ? officialHost(version, fault) : undefined;
   const fetch = t.mock.method(globalThis, "fetch", async (/** @type {string | URL} */ url) => {
     requests.push(String(url));
@@ -160,7 +162,9 @@ async function resolveFixture(
       warnings,
       outputs,
       lanes:
-        outputs.matrix !== undefined ? records(readRecord(JSON.parse(outputs.matrix)).include) : [],
+        outputs["matrix"] !== undefined
+          ? records(readRecord(JSON.parse(outputs["matrix"]))["include"])
+          : [],
     };
   } finally {
     fetch.mock.restore();
@@ -175,14 +179,14 @@ async function resolveFixture(
 function passed(result) {
   assert.ifError(result.error);
   assert.ok(result.lanes.length > 0);
-  assert.ok(result.lanes.every((lane) => lane.ref === sourceSha));
+  assert.ok(result.lanes.every((lane) => lane["ref"] === sourceSha));
 }
 
 /** @param {Record<string,unknown>[]} lanes @param {string} repo */
 const platformLabels = (lanes, repo) =>
   lanes
-    .filter((lane) => lane.repo === repo)
-    .map((lane) => `${string(lane.os)}/${string(lane.node)}`);
+    .filter((lane) => lane["repo"] === repo)
+    .map((lane) => `${string(lane["os"])}/${string(lane["node"])}`);
 
 await test("npm latest without a published GitHub release emits no matrix or fork build outputs", async (t) => {
   const result = await resolveFixture(t, { OFFICIAL_VERSION: "" }, { fault: "missing release" });
@@ -199,30 +203,30 @@ await test("default and explicit both preserve all fleet repositories and requir
   for (const run of [result, explicit]) {
     assert.equal(run.requests.filter((url) => url === mainUrl).length, 1);
   }
-  assert.equal(result.outputs.forkRef, mainSha);
-  assert.equal(result.outputs.officialVersion, "9.8.7");
-  assert.equal(result.outputs.officialInstallerSha256, "");
-  assert.equal(result.outputs.testedTree, "");
+  assert.equal(result.outputs["forkRef"], mainSha);
+  assert.equal(result.outputs["officialVersion"], "9.8.7");
+  assert.equal(result.outputs["officialInstallerSha256"], "");
+  assert.equal(result.outputs["testedTree"], "");
   assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"]))), {
     include: [],
   });
-  assert.ok(result.lanes.every((lane) => lane.hasStatic === false));
+  assert.ok(result.lanes.every((lane) => lane["hasStatic"] === false));
   assert.equal(result.lanes.length, 28);
   assert.deepEqual(
-    [...new Set(result.lanes.map((lane) => lane.repo))],
+    [...new Set(result.lanes.map((lane) => lane["repo"]))],
     fleet.map((entry) => entry.repo),
   );
   for (const entry of fleet) {
-    const lanes = result.lanes.filter((lane) => lane.repo === entry.repo);
-    assert.deepEqual([...new Set(lanes.map((lane) => lane.host))], ["official", "fork"]);
+    const lanes = result.lanes.filter((lane) => lane["repo"] === entry.repo);
+    assert.deepEqual([...new Set(lanes.map((lane) => lane["host"]))], ["official", "fork"]);
   }
   assert.ok(
     result.lanes
-      .filter((lane) => lane.host === "official")
-      .every((lane) => lane.version === "9.8.7" && lane.label === "official"),
+      .filter((lane) => lane["host"] === "official")
+      .every((lane) => lane["version"] === "9.8.7" && lane["label"] === "official"),
   );
-  const official = result.lanes.filter((lane) => lane.host === "official");
-  const fork = result.lanes.filter((lane) => lane.host === "fork");
+  const official = result.lanes.filter((lane) => lane["host"] === "official");
+  const fork = result.lanes.filter((lane) => lane["host"] === "fork");
   assert.deepEqual(platformLabels(official, "pi-fitch-kit"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-fitch-kit"), ["ubuntu-latest/26"]);
   assert.deepEqual(platformLabels(fork, "pi-mcp-adapter"), ["ubuntu-latest/26"]);
@@ -264,16 +268,16 @@ await test("fork reverse dependencies preserve all required fork lanes without a
   passed(fork);
   assert.deepEqual(
     fork.lanes,
-    both.lanes.filter((lane) => lane.host === "fork"),
+    both.lanes.filter((lane) => lane["host"] === "fork"),
   );
-  assert.equal(fork.outputs.forkRef, forkSha);
+  assert.equal(fork.outputs["forkRef"], forkSha);
   assert.equal(fork.lanes.length, 14);
-  assert.equal(new Set(fork.lanes.map((lane) => lane.repo)).size, 12);
-  assert.ok(fork.lanes.some((lane) => lane.repo === "pi-posthorse"));
-  assert.ok(fork.lanes.some((lane) => lane.repo === "pi-agent-skills"));
+  assert.equal(new Set(fork.lanes.map((lane) => lane["repo"])).size, 12);
+  assert.ok(fork.lanes.some((lane) => lane["repo"] === "pi-posthorse"));
+  assert.ok(fork.lanes.some((lane) => lane["repo"] === "pi-agent-skills"));
   assert.ok(
     fork.lanes.every(
-      (lane) => lane.host === "fork" && lane.label === "fork" && lane.version === "",
+      (lane) => lane["host"] === "fork" && lane["label"] === "fork" && lane["version"] === "",
     ),
   );
   assert.equal(
@@ -299,7 +303,7 @@ await test("an individual PR qualifies latest rather than selecting its stale lo
       { host: "fork", label: "fork", version: "", node: "26" },
     ],
   );
-  assert.equal(result.outputs.testedTree, "d".repeat(40));
+  assert.equal(result.outputs["testedTree"], "d".repeat(40));
   assert.ok(
     result.requests.includes(
       `https://api.github.com/repos/fitchmultz/pi-fitch-kit/commits/${sourceSha}`,
@@ -320,15 +324,15 @@ await test("resolved identities stay frozen across later jobs instead of resolvi
   });
   passed(result);
   assert.equal(result.lanes.length, 28);
-  assert.equal(new Set(result.lanes.map((lane) => lane.repo)).size, 12);
+  assert.equal(new Set(result.lanes.map((lane) => lane["repo"])).size, 12);
   assert.ok(
     result.lanes
-      .filter((lane) => lane.host === "official")
-      .every((lane) => lane.version === "9.8.6"),
+      .filter((lane) => lane["host"] === "official")
+      .every((lane) => lane["version"] === "9.8.6"),
   );
-  assert.equal(result.outputs.forkRef, forkSha);
-  assert.equal(result.outputs.officialVersion, "9.8.6");
-  assert.equal(result.outputs.officialInstallerSha256, sha256(cache));
+  assert.equal(result.outputs["forkRef"], forkSha);
+  assert.equal(result.outputs["officialVersion"], "9.8.6");
+  assert.equal(result.outputs["officialInstallerSha256"], sha256(cache));
   assert.equal(
     result.requests.filter((url) => url.endsWith("/latest") || url === mainUrl).length,
     0,
@@ -342,9 +346,9 @@ await test("an individual fork selection resolves maintained main without offici
     { official: false },
   );
   passed(result);
-  assert.equal(result.outputs.forkRef, mainSha);
+  assert.equal(result.outputs["forkRef"], mainSha);
   assert.equal(result.lanes.length, 1);
-  assert.ok(result.lanes.every((lane) => lane.host === "fork"));
+  assert.ok(result.lanes.every((lane) => lane["host"] === "fork"));
   assert.deepEqual(result.requests, [
     mainUrl,
     "https://api.github.com/repos/fitchmultz/pi-fitch-kit/commits/main",
@@ -369,7 +373,7 @@ await test("static gates run once per frozen source only for complete split cont
     },
   );
   passed(result);
-  assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"]))).include, [
+  assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"])))["include"], [
     {
       repo: "pi-subagents",
       repository: "fitchmultz/pi-subagents",
@@ -379,8 +383,8 @@ await test("static gates run once per frozen source only for complete split cont
     { repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "ubuntu-latest" },
   ]);
   assert.deepEqual(platformLabels(result.lanes, "macuse"), ["macos-latest/26", "macos-latest/26"]);
-  assert.equal(result.lanes.filter((lane) => lane.hasStatic === true).length, 6);
-  assert.ok(result.lanes.every((lane) => lane.hasStatic === (lane.repo !== "pi-fitch-kit")));
+  assert.equal(result.lanes.filter((lane) => lane["hasStatic"] === true).length, 6);
+  assert.ok(result.lanes.every((lane) => lane["hasStatic"] === (lane["repo"] !== "pi-fitch-kit")));
 });
 
 await test("docs-only resolves just the static job at the selected commit without fetching either host", async (t) => {
@@ -392,8 +396,8 @@ await test("docs-only resolves just the static job at the selected commit withou
     `https://api.github.com/repos/fitchmultz/macuse/commits/${sourceSha}`,
     `https://api.github.com/repos/fitchmultz/macuse/contents/package.json?ref=${sourceSha}`,
   ]);
-  assert.deepEqual(result.outputs.matrix, '{"include":[]}');
-  assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"]))).include, [
+  assert.deepEqual(result.outputs["matrix"], '{"include":[]}');
+  assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"])))["include"], [
     { repo: "macuse", repository: env.REPOSITORY, ref: sourceSha, os: "ubuntu-latest" },
   ]);
 
@@ -409,10 +413,10 @@ await test("official-only selection preserves every official lane without resolv
   passed(official);
   assert.deepEqual(
     official.lanes,
-    both.lanes.filter((lane) => lane.host === "official"),
+    both.lanes.filter((lane) => lane["host"] === "official"),
   );
   assert.equal(official.lanes.length, 14);
-  assert.equal(official.outputs.forkRef, "");
+  assert.equal(official.outputs["forkRef"], "");
   assert.equal(official.requests.includes(mainUrl), false);
 });
 
@@ -478,7 +482,7 @@ await test("platform overrides filter runtime lanes only, without fetching PR fi
   assert.equal(linuxFleet.lanes.length, 22);
   assert.deepEqual(platformLabels(linuxFleet.lanes, "macuse"), []);
   assert.deepEqual(
-    records(readRecord(JSON.parse(string(linuxFleet.outputs["static-matrix"]))).include),
+    records(readRecord(JSON.parse(string(linuxFleet.outputs["static-matrix"])))["include"]),
     [{ repo: "macuse", repository: "fitchmultz/macuse", ref: sourceSha, os: "ubuntu-latest" }],
   );
 });
@@ -538,7 +542,7 @@ await test("an unsplit macOS-only package cannot qualify with an empty runtime m
     assert.ifError(split.error);
     assert.deepEqual(split.lanes, []);
     assert.deepEqual(
-      records(readRecord(JSON.parse(string(split.outputs["static-matrix"]))).include),
+      records(readRecord(JSON.parse(string(split.outputs["static-matrix"])))["include"]),
       [
         {
           repository: "fitchmultz/pi-fitch-kit",
@@ -767,11 +771,11 @@ await test("comma-separated repository selection resolves only the listed reposi
   });
   passed(result);
   assert.deepEqual(
-    [...new Set(result.lanes.map((lane) => lane.repo))],
+    [...new Set(result.lanes.map((lane) => lane["repo"]))],
     ["pi-fitch-kit", "pi-zai-mcp"],
   );
   assert.equal(result.lanes.length, 4);
-  assert.equal(result.outputs.testedTree, "");
+  assert.equal(result.outputs["testedTree"], "");
 });
 
 await test("unlisted caller repositories derive lanes from their own package.json when ALLOW_UNLISTED=true", async (t) => {
@@ -813,7 +817,7 @@ await test("unlisted caller repositories derive lanes from their own package.jso
     },
   );
   passed(mac);
-  assert.deepEqual(readRecord(JSON.parse(string(mac.outputs["static-matrix"]))).include, [
+  assert.deepEqual(readRecord(JSON.parse(string(mac.outputs["static-matrix"])))["include"], [
     {
       repo: "pi-mac-only",
       repository: "fitchmultz/pi-mac-only",
@@ -996,7 +1000,7 @@ await test("resolve-matrix CLI freezes a source and emits the pinned fork lane o
   assert.equal(result.status, 0, result.stderr);
   const outputs = readOutputs(output);
   assert.deepEqual(readRecord(JSON.parse(result.stdout)), { targets: outputs, lanes: 1 });
-  assert.deepEqual(readRecord(JSON.parse(string(outputs.matrix))).include, [
+  assert.deepEqual(readRecord(JSON.parse(string(outputs["matrix"])))["include"], [
     {
       repository,
       repo: "pi-fitch-kit",
@@ -1009,8 +1013,8 @@ await test("resolve-matrix CLI freezes a source and emits the pinned fork lane o
       version: "",
     },
   ]);
-  assert.equal(outputs.forkRef, forkSha);
-  assert.equal(outputs.testedTree, sourceCommitResponse.commit.tree.sha);
-  assert.equal(outputs.officialVersion, "");
-  assert.equal(outputs.officialInstallerSha256, "");
+  assert.equal(outputs["forkRef"], forkSha);
+  assert.equal(outputs["testedTree"], sourceCommitResponse.commit.tree.sha);
+  assert.equal(outputs["officialVersion"], "");
+  assert.equal(outputs["officialInstallerSha256"], "");
 });

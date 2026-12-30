@@ -5,7 +5,7 @@ import {
   nonFleetExact,
   nonFleetPath,
 } from "../scripts/ci.mjs";
-import { readArray, readRecord, string } from "../scripts/common.mjs";
+import { readArray, readRecord, string } from "../scripts/validation.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -88,11 +88,31 @@ await test("static selects only a different, exact npm pin before installing and
 });
 
 await test("fork-package cache keys hash every pack-fork script input instead of the workflow revision", () => {
-  const source = readFileSync(new URL("../scripts/pack-fork.mjs", import.meta.url), "utf8");
-  const imports = [...source.matchAll(/from "(\.[^"]+)"/g)].flatMap((match) =>
-    match[1] === undefined ? [] : [match[1]],
-  );
-  assert.ok(imports.includes("./common.mjs"));
+  const queue = ["./pack-fork.mjs"];
+  /** @type {Set<string>} */
+  const seen = new Set(queue);
+  for (const specifier of queue) {
+    const source = readFileSync(
+      new URL(`../scripts/${specifier.slice(2)}`, import.meta.url),
+      "utf8",
+    );
+    for (const match of source.matchAll(/from "(\.[^"]+)"/g)) {
+      const target = match[1];
+      if (target !== undefined && !seen.has(target)) {
+        seen.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  const imports = [...seen].filter((path) => path !== "./pack-fork.mjs").sort();
+  assert.deepEqual(imports, [
+    "./fleet.mjs",
+    "./json-io.mjs",
+    "./npm-registry.mjs",
+    "./process.mjs",
+    "./validation.mjs",
+    "./workspace.mjs",
+  ]);
   const scripts = [
     "checkout-fork-temp.sh",
     "pack-fork.mjs",
@@ -319,7 +339,7 @@ await test("ordinary private compatibility runs cannot upload to GitHub artifact
   assert.ok(pack.includes(`if: ${publicOnly}\n        with:\n          name: fork-host-`));
   assert.ok(
     compatibilityJob("qualify-official").includes(
-      `if: always() && (inputs.check-published || ${publicOnly})\n        with:\n          name: qualification-`,
+      `if: \${{ !cancelled() && (inputs.check-published || ${publicOnly}) }}\n        with:\n          name: qualification-`,
     ),
   );
   assert.match(
@@ -553,10 +573,10 @@ function fixture(t) {
 function planned(result, required, repository = required ? "all" : "", platforms = "linux") {
   assert.equal(result.status, 0, result.stderr);
   const plan = readRecord(JSON.parse(result.stdout));
-  const reason = string(plan.reason);
-  assert.equal(plan.fleetRequired, required);
-  assert.equal(plan.fleetRepository, repository);
-  assert.equal(plan.fleetPlatforms, platforms);
+  const reason = string(plan["reason"]);
+  assert.equal(plan["fleetRequired"], required);
+  assert.equal(plan["fleetRepository"], repository);
+  assert.equal(plan["fleetPlatforms"], platforms);
   assert.equal(
     result.output,
     `fleet-required=${required}\nfleet-repository=${repository}\nfleet-platforms=${platforms}\n`,
@@ -574,7 +594,7 @@ function planned(result, required, repository = required ? "all" : "", platforms
     result.summary.includes(reason),
     "The job summary must carry the rule that decided the scope",
   );
-  return { reason, files: readArray(plan.files).map((file) => string(file)) };
+  return { reason, files: readArray(plan["files"]).map((file) => string(file)) };
 }
 
 await test("Automation CI installs only a different exact npm pin, with package scripts disabled", (t) => {
@@ -652,18 +672,28 @@ await test("non-compatibility changes intentionally skip the fleet through the r
     ".github/readme/qualification.svg",
     "renovate.json",
     "pi-extensions.json",
+    ".fitchhub/standards-record.json",
+    ".gitattributes",
+    ".ignore",
     ".oxlintrc.json",
     ".github/workflows/baseline.yml",
     "scripts/check-baseline.mjs",
     "scripts/check-quality.mjs",
     "scripts/oxlint-ts-comments.mjs",
+    "scripts/quality-compiler-sandbox.mjs",
+    "scripts/resolve-node-version.mjs",
+    "scripts/workflow-architecture.mjs",
+    "scripts/workflow-pins.mjs",
     "scripts/npm-version.mjs",
     "scripts/npm-release.mjs",
+    "scripts/npm-registry-visibility.mjs",
     ".github/workflows/npm-release-bump.yml",
     ".github/workflows/npm-release-coverage.yml",
     "scripts/release-coverage.mjs",
     ".github/workflows/npm-release.yml",
     ".github/workflows/pi-canary.yml",
+    "tools/check-size.sh",
+    "tools/check-waivers.mjs",
     "test/hosts.test.mjs",
     "test/ci.test.mjs",
   ];
@@ -681,6 +711,7 @@ await test("non-compatibility changes intentionally skip the fleet through the r
 await test("shared and unknown changes run primary macOS lanes unless the paths are Linux-only", async (t) => {
   const linuxPaths = [
     "scripts/apt-install.sh",
+    "scripts/apt_wait_locks.py",
     "scripts/setup-linux-dns.sh",
     "scripts/install-baseline-tools.sh",
     ".github/actions/setup-linux-dns/action.yml",
@@ -700,11 +731,18 @@ await test("shared and unknown changes run primary macOS lanes unless the paths 
     "scripts/npm-package.mjs",
     "scripts/release-fetch.mjs",
     "scripts/hosts.mjs",
+    "scripts/official-installer.mjs",
     "scripts/pack-fork.mjs",
     "scripts/resolve-hosts.mjs",
     "scripts/resolve-matrix.mjs",
     "scripts/select-development-host.mjs",
-    "scripts/common.mjs",
+    "scripts/fleet.mjs",
+    "scripts/github-actions.mjs",
+    "scripts/json-io.mjs",
+    "scripts/npm-registry.mjs",
+    "scripts/process.mjs",
+    "scripts/validation.mjs",
+    "scripts/workspace.mjs",
     ".github/workflows/pi-compatibility.yml",
     ".github/workflows/resolve-hosts.yml",
   ];
@@ -811,7 +849,7 @@ await test("fleet.json changes target only entries whose compatibility configura
 });
 
 await test("npm bootstrap and unrecognized fleet fields each require targeted qualification", (t) => {
-  for (const change of [{ npmBootstrap: true }, { futureField: { setting: "new" } }]) {
+  for (const change of [{ customFlag: true }, { futureField: { setting: "new" } }]) {
     const f = fixture(t);
     f.write("fleet.json", [f.baseFleet[0], { ...f.baseFleet[1], ...change }]);
     planned(f.scope(f.commit()), true, "fitchmultz/pi-zai-mcp");

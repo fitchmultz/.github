@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   lstatSync,
@@ -14,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { installDarwinMvShim, writeTool } from "./shell-test-helpers.mjs";
@@ -73,6 +75,7 @@ function harness(
     "mktemp",
     "mv",
     "rm",
+    "sleep",
     "tee",
     "test",
   ]);
@@ -392,35 +395,83 @@ esac`,
   assert.match(queryResult.stderr, /archive\.ubuntu\.com: resolve call failed/);
 });
 
-for (const [signal, expectedCode] of /** @type {const} */ ([
-  ["HUP", 129],
-  ["INT", 130],
-  ["TERM", 143],
-])) {
-  await test(`cleans up staged ci-dns.conf temp file and exits ${expectedCode} on SIG${signal}`, (t) => {
-    const h = harness(t);
-    const stagedFile = join(h.root, "staged-path");
-    writeTool(
-      h.bin,
-      "chmod",
-      `[ -f "$3" ]
-printf '%s\\n' "$3" > "${stagedFile}"
-kill -s ${signal} "$PPID"
-exit 0`,
-    );
+const signals = /** @type {const} */ ([
+  ["SIGHUP", 129],
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+]);
 
-    const result = h.run();
-    assert.equal(result.signal, null, result.stderr);
-    assert.equal(result.status, expectedCode, result.stderr);
-    const stagedPath = readFileSync(stagedFile, "utf8").trim();
-    assert.notEqual(stagedPath, "");
-    assert.equal(existsSync(stagedPath), false);
-    assert.deepEqual(readdirSync(h.dropinDir), []);
-    assert.equal(
-      h.calls().some((line) => line.includes("systemctl restart")),
-      false,
-    );
+/**
+ * @param {import("node:test").TestContext} t
+ * @param {import("node:child_process").ChildProcessWithoutNullStreams} child
+ * @param {NodeJS.Signals} signal
+ * @param {number} expectedCode
+ */
+async function interruptLiveChild(t, child, signal, expectedCode) {
+  const lines = createInterface({ input: child.stderr });
+  /** @type {number | undefined} */
+  let toolPid;
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    if (toolPid !== undefined) {
+      try {
+        process.kill(toolPid, "SIGKILL");
+      } catch (error) {
+        assert.ok(error instanceof Error && "code" in error);
+        assert.equal(error.code, "ESRCH");
+      }
+    }
+    lines.close();
   });
+
+  for await (const line of lines) {
+    const match = /^ready ([1-9]\d*)\t(.+)$/.exec(line);
+    if (match === null) {
+      continue;
+    }
+    const pid = Number(match[1]);
+    toolPid = pid;
+    const path = match[2];
+    assert.ok(path !== undefined && existsSync(path), line);
+    assert.equal(process.kill(pid, 0), true);
+    const exited = once(child, "exit");
+    assert.equal(child.kill(signal), true);
+    assert.deepEqual(await exited, [expectedCode, null]);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    toolPid = undefined;
+    assert.equal(existsSync(path), false);
+    return path;
+  }
+  assert.fail("Child exited before reporting readiness");
+}
+
+for (const [signal, expectedCode] of signals) {
+  await test(
+    `reaps live writer, removes staged ci-dns.conf, and exits ${expectedCode} on external ${signal}`,
+    { timeout: 5_000 },
+    async (t) => {
+      const h = harness(t);
+      writeTool(
+        h.bin,
+        "chmod",
+        `[ -f "$3" ]
+printf 'ready %s\\t%s\\n' "$$" "$3" >&2
+exec sleep 60`,
+      );
+
+      const child = spawn("bash", [script], { env: h.env, stdio: "pipe" });
+      const stagedPath = await interruptLiveChild(t, child, signal, expectedCode);
+      assert.equal(dirname(stagedPath), h.dropinDir);
+      assert.match(stagedPath.slice(h.dropinDir.length + 1), /^ci-dns\.conf\./);
+      assert.deepEqual(readdirSync(h.dropinDir), []);
+      assert.equal(
+        h.calls().some((line) => line.includes("systemctl restart")),
+        false,
+      );
+    },
+  );
 }
 
 await test("setup-linux-dns composite action resolves $GITHUB_ACTION_PATH/../../../scripts/setup-linux-dns.sh to the real script", () => {
@@ -491,8 +542,24 @@ function checkoutHarness(
         cwd: effectiveCwd,
         env,
       }),
+    /** @param {...string} args */
+    spawnRun: (...args) =>
+      spawn("bash", [checkoutScript, ...args], { cwd: effectiveCwd, env, stdio: "pipe" }),
   };
 }
+
+await test("checkout-fork-temp validates both runner paths before creating the checkout", (t) => {
+  const sha = "a".repeat(40);
+  for (const name of ["RUNNER_TEMP", "GITHUB_WORKSPACE"]) {
+    for (const value of ["", "missing", "line1\nline2"]) {
+      const h = checkoutHarness(t, { extraEnv: { [name]: value } });
+      const result = h.run("checkout", sha);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, new RegExp(`${name} must be an existing .*directory`));
+      assert.equal(existsSync(h.forkDir), false);
+    }
+  }
+});
 
 await test("checkout-fork-temp rejects invalid arity, empty SHA, and non-lowercase-40-hex SHAs before mkdir", (t) => {
   const validSha = "a".repeat(40);
@@ -571,7 +638,7 @@ exit 2`,
   assert.equal(existsSync(trFailed.forkDir), false);
 });
 
-await test("checkout-fork-temp cleans up partial fork dir on fetch failure, mismatch diagnostic, and signals", async (t) => {
+await test("checkout-fork-temp cleans up its partial checkout on failure and keeps existing directories", (t) => {
   const wantSha = "a".repeat(40);
   const gotSha = "b".repeat(40);
 
@@ -615,31 +682,33 @@ exit 99`,
   const preexistingResult = preexisting.run("checkout", wantSha);
   assert.notEqual(preexistingResult.status, 0);
   assert.equal(readFileSync(join(preexisting.forkDir, "keep"), "utf8"), "ok\n");
+});
 
-  // SIGHUP / SIGINT / SIGTERM cleanup removes partial fork dir
-  for (const [signal, expectedCode] of /** @type {const} */ ([
-    ["HUP", 129],
-    ["INT", 130],
-    ["TERM", 143],
-  ])) {
-    const sigHarness = checkoutHarness(t);
-    const seenFile = join(sigHarness.root, "fetch-seen");
-    writeTool(
-      sigHarness.bin,
-      "git",
-      `if [ "\${1:-}" = "init" ]; then exit 0; fi
+await test("checkout-fork-temp cleans up when interrupted during mkdir", (t) => {
+  const h = checkoutHarness(t);
+  writeTool(h.bin, "mkdir", '/bin/mkdir "$@"\nkill -TERM "$PPID"');
+  const result = h.run("checkout", "a".repeat(40));
+  assert.equal(result.signal, null, result.stderr);
+  assert.equal(result.status, 143, result.stderr);
+  assert.equal(existsSync(h.forkDir), false);
+});
+
+for (const [signal, expectedCode] of signals) {
+  await test(
+    `checkout-fork-temp reaps live git fetch and exits ${expectedCode} on external ${signal}`,
+    { timeout: 5_000 },
+    async (t) => {
+      const h = checkoutHarness(t, {
+        gitBody: `if [ "\${1:-}" = "init" ]; then exit 0; fi
 if [ "\${1:-}" = "-C" ] && [ "\${3:-}" = "fetch" ]; then
   [ -d "$2" ]
-  printf '%s\\n' "$2" > "${seenFile}"
-  kill -s ${signal} "$PPID"
-  exit 0
+  printf 'ready %s\\t%s\\n' "$$" "$2" >&2
+  exec sleep 60
 fi
 exit 99`,
-    );
-    const result = sigHarness.run("checkout", wantSha);
-    assert.equal(result.signal, null, result.stderr);
-    assert.equal(result.status, expectedCode, result.stderr);
-    assert.equal(readFileSync(seenFile, "utf8").trim(), sigHarness.forkDir);
-    assert.equal(existsSync(sigHarness.forkDir), false);
-  }
-});
+      });
+      const child = h.spawnRun("checkout", "a".repeat(40));
+      assert.equal(await interruptLiveChild(t, child, signal, expectedCode), h.forkDir);
+    },
+  );
+}

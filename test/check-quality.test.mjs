@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -17,7 +18,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/common.mjs";
+import { readObject, writeJson } from "../scripts/json-io.mjs";
+import { spawnCapture } from "../scripts/process.mjs";
+import { readRecord } from "../scripts/validation.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const qualityScript = join(repoRoot, "scripts/check-quality.mjs");
@@ -54,12 +57,12 @@ await test(
     assert.equal(Object.hasOwn(rawConfig, "__proto__"), true);
     const proto = readRecord(rawConfig["__proto__"]);
     assert.equal(Object.getPrototypeOf(proto), null);
-    assert.equal(proto.own, true);
-    assert.deepEqual(rawConfig.extends, ["https://example.org/tsconfig.json", 'a/*b*/c"d']);
-    assert.deepEqual(rawConfig.values, [-12.5, false, null]);
+    assert.equal(proto["own"], true);
+    assert.deepEqual(rawConfig["extends"], ["https://example.org/tsconfig.json", 'a/*b*/c"d']);
+    assert.deepEqual(rawConfig["values"], [-12.5, false, null]);
     writeFileSync(file, '{"positive":1e999,"negative":-1e999}');
-    assert.equal(readRawTsconfig(file)?.positive, Infinity);
-    assert.equal(readRawTsconfig(file)?.negative, -Infinity);
+    assert.equal(readRawTsconfig(file)?.["positive"], Infinity);
+    assert.equal(readRawTsconfig(file)?.["negative"], -Infinity);
     for (const raw of [
       "",
       "[]",
@@ -101,18 +104,22 @@ const baseCompilerOptions = {
   noImplicitOverride: true,
   noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true,
+  noPropertyAccessFromIndexSignature: true,
+  allowUnusedLabels: false,
+  allowUnreachableCode: false,
   noUncheckedSideEffectImports: true,
   forceConsistentCasingInFileNames: true,
   erasableSyntaxOnly: true,
-  lib: ["es2024", "ESNext.Disposable"],
+  verbatimModuleSyntax: true,
+  lib: ["es2025", "ESNext.Disposable"],
 };
 
 /** @param {NodeJS.ProcessEnv} [overrides] @returns {NodeJS.ProcessEnv} */
 function hermeticEnv(overrides = {}) {
   const env = { ...process.env };
-  delete env.FORCE_COLOR;
-  delete env.NO_COLOR;
-  delete env.NODE_OPTIONS;
+  delete env["FORCE_COLOR"];
+  delete env["NO_COLOR"];
+  delete env["NODE_OPTIONS"];
   return { ...env, ...overrides };
 }
 
@@ -129,20 +136,27 @@ function qualityFixture(t) {
     ".oxfmtrc.json",
     "tsconfig.json",
     "package.json",
-    "fleet.json",
-    "AGENTS.md",
-    "docs",
-    "scripts",
+    "scripts/check-quality.mjs",
+    "scripts/quality-compiler-sandbox.mjs",
+    "scripts/observer",
+    "scripts/fleet.mjs",
+    "scripts/npm-registry.mjs",
+    "scripts/oxlint-ts-comments.mjs",
+    "scripts/process.mjs",
+    "scripts/validation.mjs",
+    "scripts/workspace.mjs",
   ]) {
+    mkdirSync(dirname(join(root, entry)), { recursive: true });
     cpSync(join(repoRoot, entry), join(root, entry), { recursive: true });
   }
+  mkdirSync(join(root, "docs"));
   git("add", ".");
   symlinkSync(join(repoRoot, "node_modules"), join(root, "node_modules"), "dir");
   // Local qualification receipts and copied probes are generated inputs, not maintained code.
   mkdirSync(join(root, "evidence"));
   writeFileSync(join(root, "evidence", "qualification.json"), '{"result":"passed"}\n');
   writeFileSync(join(root, "evidence", "probe.mjs"), "console.log(unknownProbe);\n");
-  const commonPath = join(root, "scripts/common.mjs");
+  const commonPath = join(root, "scripts/validation.mjs");
   const observerPath = join(root, "scripts/observer/observe.ts");
   const originalCommon = readFileSync(commonPath, "utf8");
   /** @param {string} content @param {readonly string[]} [args] */
@@ -201,9 +215,11 @@ await test(
       "a.test-d.ts",
       "a.test-d.mts",
       "a.test-d.cts",
+      "a.test-d.tsx",
       "a.spec-d.ts",
       "a.spec-d.mts",
       "a.spec-d.cts",
+      "a.spec-d.tsx",
     ]) {
       assert.equal(firstViolation(suffix, " @ts-expect-error 1234567890 "), undefined, suffix);
       assert.equal(
@@ -223,14 +239,7 @@ await test(
       assert.notEqual(firstViolation(suffix, " @ts-nocheck long description here"), undefined);
       assert.notEqual(firstViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
     }
-    for (const rejectedFile of [
-      "a.test.ts",
-      "a.spec.ts",
-      "a.test-d.tsx",
-      "a.test-d.js",
-      "a.d.ts",
-      "a.mjs",
-    ]) {
+    for (const rejectedFile of ["a.test.ts", "a.spec.ts", "a.test-d.js", "a.d.ts", "a.mjs"]) {
       assert.notEqual(
         firstViolation(rejectedFile, " @ts-expect-error valid ten plus chars"),
         undefined,
@@ -275,18 +284,23 @@ await test(
       "noImplicitOverride",
       "noUncheckedSideEffectImports",
       "forceConsistentCasingInFileNames",
+      "noPropertyAccessFromIndexSignature",
+      "verbatimModuleSyntax",
     ];
     for (const option of required) {
-      delete readRecord(primary.compilerOptions)[option];
+      delete readRecord(primary["compilerOptions"])[option];
     }
-    delete readRecord(primary.compilerOptions).exactOptionalPropertyTypes;
-    delete readRecord(primary.compilerOptions).erasableSyntaxOnly;
-    readRecord(primary.compilerOptions).lib = ["ES2024"];
+    delete readRecord(primary["compilerOptions"])["exactOptionalPropertyTypes"];
+    delete readRecord(primary["compilerOptions"])["erasableSyntaxOnly"];
+    const primaryOptions = readRecord(primary["compilerOptions"]);
+    primaryOptions["lib"] = ["ES2024"];
+    primaryOptions["allowUnusedLabels"] = true;
+    delete primaryOptions["allowUnreachableCode"];
     writeProject(config, primary);
     const observer = join(root, "scripts/observer/tsconfig.json");
     const secondary = readObject(observer);
-    secondary.compilerOptions = {
-      ...readRecord(secondary.compilerOptions),
+    secondary["compilerOptions"] = {
+      ...readRecord(secondary["compilerOptions"]),
       strict: false,
       strictNullChecks: true, // Keep type-aware lint working independently of the policy check.
       noUncheckedIndexedAccess: false,
@@ -301,6 +315,11 @@ await test(
     assert.match(
       result.stdout,
       /^\.\/tsconfig\.json: .*exactOptionalPropertyTypes.*erasableSyntaxOnly.*ESNext\.Disposable/m,
+    );
+    assert.match(result.stdout, /^\.\/tsconfig\.json: .*ES2025 or ESNext/m);
+    assert.match(
+      result.stdout,
+      /^\.\/tsconfig\.json: must disable allowUnusedLabels, allowUnreachableCode/m,
     );
     assert.match(
       result.stdout,
@@ -422,45 +441,143 @@ await test(
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
     const { root, git, originalCommon, runQuality } = qualityFixture(t);
-    writeFileSync(join(root, "docs/.gitignore"), "scratch.json\nscratch.mjs\n");
+    writeFileSync(
+      join(root, "docs/.gitignore"),
+      "scratch.json\nscratch.mjs\noxlint-suppressions.json\n",
+    );
     writeFileSync(join(root, "docs/scratch.json"), '{"unformatted":true}\n');
     writeFileSync(join(root, "docs/scratch.mjs"), "export const n = missingName;\n");
-    // Fork-pack upstream snapshots under automation must remain excluded from quality checks.
-    mkdirSync(join(root, "test/fixtures/fork-pack/scripts"), { recursive: true });
-    writeFileSync(
-      join(root, "test/fixtures/fork-pack/scripts/upstream.mjs"),
-      "// @ts-nocheck\ndebugger;\n",
-    );
-    git("add", "test/fixtures/fork-pack/scripts/upstream.mjs");
+    const forkPack = "test/fixtures/fork-pack/scripts";
+    mkdirSync(join(root, forkPack), { recursive: true });
+    const rejectedSource = "// @ts-nocheck\ndebugger;\n";
+    for (const name of [
+      "local-package-install.mjs",
+      "npm-command.mjs",
+      "package-artifacts.mjs",
+      "package-workspaces.mjs",
+      "release-packages.mjs",
+    ]) {
+      const fixture = `${forkPack}/${name}`;
+      writeFileSync(join(root, fixture), rejectedSource);
+      git("add", fixture);
+    }
     const removed = join(root, "scripts/deleted.mjs");
     writeFileSync(removed, "throw new Error();\n");
     git("add", "scripts/deleted.mjs");
     rmSync(removed);
     const clean = runQuality(originalCommon);
     assert.equal(clean.status, 0, `${clean.stdout}\n${clean.stderr}`);
+    const unapproved = `${forkPack}/upstream.mjs`;
+    writeFileSync(join(root, unapproved), rejectedSource);
+    git("add", unapproved);
+    const snapshot = runQuality(originalCommon, ["lint"]);
+    assert.equal(snapshot.status, 1, snapshot.stdout + snapshot.stderr);
+    assert.match(snapshot.stdout, /upstream\.mjs/);
+    assert.match(snapshot.stdout, /repo-policy(?:\/|\()ban-ts-comment/);
+    rmSync(join(root, unapproved));
 
     // Bulk oxlint suppressions must be rejected.
-    writeFileSync(join(root, "oxlint-suppressions.json"), "{}\n");
+    const bulk = ["oxlint-suppressions.json", "docs/oxlint-suppressions.json"];
+    for (const path of bulk) {
+      writeFileSync(join(root, path), "{}\n");
+    }
     const suppressed = runQuality(originalCommon, ["lint"]);
     assert.equal(suppressed.status, 1, suppressed.stdout + suppressed.stderr);
-    assert.match(suppressed.stderr, /Remove bulk Oxlint suppressions/);
-    rmSync(join(root, "oxlint-suppressions.json"));
+    assert.match(
+      suppressed.stderr,
+      /Remove bulk Oxlint suppressions: docs\/oxlint-suppressions\.json, oxlint-suppressions\.json/,
+    );
+    for (const path of bulk) {
+      rmSync(join(root, path));
+    }
 
     // Git ignores untracked evidence, but tracked inputs still belong to the gate.
-    writeFileSync(join(root, "evidence/tracked.json"), '{"unformatted":true}\n');
-    git("add", "--force", "evidence/tracked.json", "evidence/probe.mjs");
+    writeFileSync(join(root, "evidence/tracked.jsonc"), '// maintained\n{"unformatted":true}\n');
+    git("add", "--force", "evidence/tracked.jsonc", "evidence/probe.mjs");
     mkdirSync(join(root, ".github/actions"), { recursive: true });
     writeFileSync(
       join(root, ".github/actions/new tool.mjs"),
       'import { n } from "../../docs/scratch.mjs";\nconsole.log(n);\ndebugger;\n',
     );
+    mkdirSync(join(root, "tools"));
+    writeFileSync(join(root, "tools/check.mjs"), "debugger;\n");
     const changed = runQuality(originalCommon);
     assert.equal(changed.status, 1, changed.stdout);
-    assert.match(changed.stdout, /evidence\/tracked\.json/);
+    assert.match(changed.stdout, /evidence\/tracked\.jsonc/);
     assert.match(changed.stdout, /missing project roots: evidence\/probe\.mjs/);
     assert.match(changed.stdout, /\.github\/actions\/new tool\.mjs/);
+    assert.match(changed.stdout, /tools\/check\.mjs/);
     assert.match(changed.stdout, /docs\/scratch\.mjs.*Cannot find name 'missingName'/);
     assert.match(changed.stdout, /^lint: exit 1$/m);
+  },
+);
+
+await test(
+  "quality uses compiler config paths and ambient types in a read-only caller checkout",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { cwd, track, write, run } = externalRepoFixture(t);
+    track(".gitignore", "node_modules/\nconfig/types/\n");
+    const compilerOptions = {
+      ...baseCompilerOptions,
+      lib: ["esnext", "ESNext.Disposable"],
+      module: "ESNext",
+      erasableSyntaxOnly: false,
+      types: ["fixture"],
+      paths: { fixture: ["../helper.ts"] },
+    };
+    const base = "config/compiler.json";
+    track(
+      base,
+      JSON.stringify({ compilerOptions: { ...compilerOptions, typeRoots: ["./types"] } }),
+    );
+    track(
+      "tsconfig.json",
+      JSON.stringify({ extends: "./config/compiler.json", files: ["index.ts", "helper.ts"] }),
+    );
+    track("helper.ts", "export class Helper { constructor(public value: number) {} }\n");
+    track(
+      "index.ts",
+      'import { Helper } from "fixture";\nexport const helper = new Helper(ambient);\n',
+    );
+    write("config/types/fixture/index.d.ts", "declare const ambient: number;\n");
+    chmodSync(cwd, 0o555);
+    try {
+      const configured = run(["check"]);
+      assert.equal(configured.status, 0, configured.stdout + configured.stderr);
+      assert.ok(readdirSync(cwd).every((path) => !path.startsWith(".quality-")));
+    } finally {
+      chmodSync(cwd, 0o755);
+    }
+    write(base, JSON.stringify({ compilerOptions }));
+    write("node_modules/@types/fixture/index.d.ts", "declare const ambient: number;\n");
+    const automatic = run(["check"]);
+    assert.equal(automatic.status, 0, automatic.stdout + automatic.stderr);
+  },
+);
+
+await test(
+  "quality preserves external nested lint and format configurations",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { track, run } = externalRepoFixture(t);
+    track(".oxlintrc.jsonc", '{ // root policy\n"rules": { "no-debugger": "error" }\n}\n');
+    track("packages/child/.oxlintrc.jsonc", '{"rules": {"no-debugger": "off"}}\n');
+    track(".oxfmtrc.jsonc", '{ // root style\n"singleQuote": false\n}\n');
+    track("packages/child/.oxfmtrc.json", '{"singleQuote":true}\n');
+    track("packages/child/index.mjs", "debugger;\nexport const value = 'child';\n");
+    for (const task of ["lint", "format:check"]) {
+      const child = run([task]);
+      assert.equal(child.status, 0, child.stdout + child.stderr);
+    }
+    track("root.mjs", "debugger;\nexport const value = 'root';\n");
+    const lint = run(["lint"]);
+    assert.equal(lint.status, 1, lint.stdout + lint.stderr);
+    assert.match(lint.stdout, /no-debugger/);
+    const format = run(["format:check"]);
+    assert.equal(format.status, 1, format.stdout + format.stderr);
+    assert.match(format.stdout, /root\.mjs/);
+    assert.doesNotMatch(format.stdout, /packages\/child\/index\.mjs/);
   },
 );
 
@@ -536,7 +653,7 @@ await test(
     const rejectedResults = await Promise.all(
       rejected.map(async ({ name, content }) => {
         const fixture = qualityFixture(t);
-        writeFileSync(join(fixture.root, "scripts/common.mjs"), content);
+        writeFileSync(join(fixture.root, "scripts/validation.mjs"), content);
         const result = await spawnCapture(process.execPath, ["scripts/check-quality.mjs"], {
           cwd: fixture.root,
           env: hermeticEnv(),

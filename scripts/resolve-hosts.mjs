@@ -1,4 +1,5 @@
-import { appendGitHubOutput, errorMessage } from "./common.mjs";
+import { appendGitHubOutput } from "./github-actions.mjs";
+import { errorMessage } from "./validation.mjs";
 import { parseArgs } from "node:util";
 import { resolveHostTargets } from "./hosts.mjs";
 
@@ -20,8 +21,8 @@ try {
       host: values.host,
       officialVersion: values["official-version"],
       forkRef: values["fork-ref"],
-      officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
-      officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
+      officialInstallerCache: process.env["PI_OFFICIAL_INSTALLER_CACHE"],
+      officialInstallerSha256: process.env["PI_OFFICIAL_INSTALLER_SHA256"],
     });
     appendGitHubOutput({
       "official-version": targets.officialVersion,

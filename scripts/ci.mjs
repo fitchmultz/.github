@@ -1,11 +1,5 @@
-import {
-  appendGitHubOutput,
-  appendStepSummary,
-  FULL_SHA_PATTERN,
-  isRecord,
-  readMatch,
-  REPO_SLUG_PATTERN,
-} from "./common.mjs";
+import { appendGitHubOutput, appendStepSummary } from "./github-actions.mjs";
+import { FULL_SHA_PATTERN, isRecord, readMatch, REPO_SLUG_PATTERN } from "./validation.mjs";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
@@ -36,18 +30,24 @@ Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or fail
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
 const smokeRepo = "pi-fitch-kit";
+/** @type {ReadonlySet<string>} */
 export const linuxOnlyFleetPaths = new Set([
   ".github/actions/setup-linux-dns/action.yml",
   "scripts/apt-install.sh",
+  "scripts/apt_wait_locks.py",
   "scripts/install-baseline-tools.sh",
   "scripts/setup-linux-dns.sh",
 ]);
+/** @type {ReadonlySet<string>} */
 export const nonFleetExact = new Set([
   "AGENTS.md",
   "README.md",
   "renovate.json",
   "pi-extensions.json",
+  ".fitchhub/standards-record.json",
+  ".gitattributes",
   ".gitignore",
+  ".ignore",
   ".oxfmtrc.json",
   ".oxlintrc.json",
   "tsconfig.json",
@@ -63,14 +63,21 @@ export const nonFleetExact = new Set([
   "scripts/check-baseline.mjs",
   "scripts/check-quality.mjs",
   "scripts/oxlint-ts-comments.mjs",
+  "scripts/npm-registry-visibility.mjs",
   "scripts/npm-release-core.mjs",
   "scripts/npm-release-evidence.mjs",
   "scripts/npm-version-files.mjs",
   "scripts/npm-release.mjs",
   "scripts/npm-version.mjs",
   "scripts/observer/tsconfig.json",
+  "scripts/quality-compiler-sandbox.mjs",
   "scripts/release-coverage.mjs",
   "scripts/report-canary.mjs",
+  "scripts/resolve-node-version.mjs",
+  "scripts/workflow-architecture.mjs",
+  "scripts/workflow-pins.mjs",
+  "tools/check-size.sh",
+  "tools/check-waivers.mjs",
 ]);
 /** @param {string} path */
 export const nonFleetPath = (path) =>
@@ -90,7 +97,7 @@ const darwinFleetPath = (path) => fullFleetPath(path) && !linuxOnlyFleetPaths.ha
 /** @param {Record<string,unknown>&{repo:string}} entry */
 function compatibilityEntry(entry) {
   const copy = { ...entry };
-  delete copy.releaseQualification;
+  delete copy["releaseQualification"];
   return copy;
 }
 
@@ -119,14 +126,14 @@ function readFleet(revision) {
       return null;
     }
     if (
-      typeof entry.repo !== "string" ||
-      !REPO_SLUG_PATTERN.test(entry.repo) ||
-      seen.has(entry.repo)
+      typeof entry["repo"] !== "string" ||
+      !REPO_SLUG_PATTERN.test(entry["repo"]) ||
+      seen.has(entry["repo"])
     ) {
       return null;
     }
-    seen.add(entry.repo);
-    entries.push(compatibilityEntry({ ...entry, repo: entry.repo }));
+    seen.add(entry["repo"]);
+    entries.push(compatibilityEntry({ ...entry, repo: entry["repo"] }));
   }
   return entries;
 }
@@ -273,11 +280,11 @@ function requiredFleet() {
   return fleetSelection();
 }
 function fleetSelection() {
-  const required = process.env.FLEET_REQUIRED;
+  const required = process.env["FLEET_REQUIRED"];
   if (required !== "true" && required !== "false") {
     throw new Error("FLEET_REQUIRED must be explicitly true or false");
   }
-  const repository = process.env.FLEET_REPOSITORY;
+  const repository = process.env["FLEET_REPOSITORY"];
   if (repository === undefined) {
     throw new Error("FLEET_REPOSITORY must be set");
   }
@@ -305,10 +312,10 @@ function fleetSelection() {
 }
 function check() {
   const { required, repository } = requiredFleet();
-  const fleet = process.env.FLEET;
+  const fleet = process.env["FLEET"];
   // A push to main is smoke-only: its pull request already qualified the same content, and the daily canary re-qualifies.
-  const pushSkip = required === "true" && process.env.EVENT === "push" && fleet === "skipped";
-  const allowSkip = required === "false" || process.env.EVENT === "push";
+  const pushSkip = required === "true" && process.env["EVENT"] === "push" && fleet === "skipped";
+  const allowSkip = required === "false" || process.env["EVENT"] === "push";
   if (fleet !== "success" && !(allowSkip && fleet === "skipped")) {
     throw new Error(
       `Fleet must succeed${allowSkip ? " or be intentionally skipped" : ""} (received ${JSON.stringify(fleet)})`,

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
-  globSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { readRecord, records, spawnCapture, string } from "../scripts/common.mjs";
+import { spawnCapture } from "../scripts/process.mjs";
+import { readRecord, records, string } from "../scripts/validation.mjs";
 
 const script = fileURLToPath(new URL("../scripts/check-baseline.mjs", import.meta.url));
 const baselineWorkflowPath = new URL("../.github/workflows/baseline.yml", import.meta.url);
@@ -32,7 +33,7 @@ await test(
       await import("../scripts/check-baseline.mjs");
     const { defaultCheckTimeoutMs } = await import("../scripts/check-quality.mjs");
     const { jobs } = readRecord(parse(readFileSync(baselineWorkflowPath, "utf8")));
-    const minutes = readRecord(readRecord(jobs).baseline)["timeout-minutes"];
+    const minutes = readRecord(readRecord(jobs)["baseline"])["timeout-minutes"];
     assert.ok(typeof minutes === "number");
     assert.equal(DEFAULT_COMMAND_TIMEOUT_MS, 300_000);
     assert.equal(defaultCheckTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS);
@@ -50,6 +51,28 @@ await test(
   },
 );
 const link = "https://fitchhub.com/standards/agent-baseline.md";
+const recordFile = ".fitchhub/standards-record.json";
+const baselineStandard = {
+  slug: "agent-baseline",
+  version: "v1.8",
+  url: "https://fitchhub.com/standards/agent-baseline/v1.8.md",
+};
+const waiver = {
+  id: "test-waiver",
+  rule: "agent-baseline/workflow-pin",
+  scope: "AGENTS.md",
+  reason: "Exercise the baseline waiver gate.",
+  compensatingCheck: "Run the fixture checks.",
+  approvedBy: "fixture",
+  approvedAt: "2026-12-30",
+  expiresOn: "9999-12-31",
+  removalCommand: "exit 1",
+};
+
+/** @param {Record<string, unknown>[]} waivers */
+const standardsRecord = (waivers) =>
+  JSON.stringify({ standards: [baselineStandard], waivers, sizeOverrides: [] });
+
 const compilerOptions = {
   strict: true,
   noUnusedLocals: true,
@@ -59,10 +82,14 @@ const compilerOptions = {
   noImplicitOverride: true,
   noUncheckedIndexedAccess: true,
   exactOptionalPropertyTypes: true,
+  noPropertyAccessFromIndexSignature: true,
+  allowUnusedLabels: false,
+  allowUnreachableCode: false,
   noUncheckedSideEffectImports: true,
   forceConsistentCasingInFileNames: true,
   erasableSyntaxOnly: true,
-  lib: ["es2024", "ESNext.Disposable"],
+  verbatimModuleSyntax: true,
+  lib: ["es2025", "ESNext.Disposable"],
 };
 
 const scrubbedEnvKeys = [
@@ -98,6 +125,7 @@ function checkout(t) {
     writeFileSync(join(cwd, path), content);
     pending.add(path);
   }
+  track(recordFile, standardsRecord([]));
   function stage() {
     if (pending.size > 0) {
       execFileSync("git", ["add", "--force", "--", ...pending], { cwd });
@@ -212,6 +240,8 @@ await test(
     track("extra.json", '{"extends":"./base.json","files":["pkg/index.ts"]}');
     run(0);
     track("pkg/index.ts", "debugger;\n");
+    run(0);
+    track("pkg/.oxlintrc.json", '{"extends":["../.oxlintrc.json"]}');
     assert.match(run(1), /no-debugger/);
     track("pkg/index.ts", "export const value=1\n");
     assert.match(run(1), /format: exit 1/);
@@ -403,9 +433,11 @@ await test(
     const { cwd, stage, track } = checkout(t);
     const { parse } = await import("yaml");
     const workflow = readRecord(parse(readFileSync(baselineWorkflowPath, "utf8")));
-    const steps = records(readRecord(readRecord(workflow.jobs).baseline).steps);
+    const steps = records(readRecord(readRecord(workflow["jobs"])["baseline"])["steps"]);
     const command = string(
-      steps.find((step) => step.name === "Install caller dependencies for type checking")?.run,
+      steps.find((step) => step["name"] === "Install caller dependencies for type checking")?.[
+        "run"
+      ],
     );
     assert.match(command, /npm ci --prefix "\$project" --ignore-scripts/);
     assert.match(command, /pnpm install --frozen-lockfile --ignore-scripts/);
@@ -478,25 +510,25 @@ await test(
       return readRecord(parse(readFileSync(file, "utf8")));
     }
     const baselineWf = readWorkflow("baseline");
-    assert.deepEqual(baselineWf.permissions, { contents: "read" });
-    const inputs = readRecord(readRecord(readRecord(baselineWf.on).workflow_call).inputs);
-    const nodeDesc = string(readRecord(inputs["node-version"]).description);
+    assert.deepEqual(baselineWf["permissions"], { contents: "read" });
+    const inputs = readRecord(readRecord(readRecord(baselineWf["on"])["workflow_call"])["inputs"]);
+    const nodeDesc = string(readRecord(inputs["node-version"])["description"]);
     assert.match(nodeDesc, /volta\.node\s*->\s*devEngines\.runtime\s+node\s*->\s*engines\.node/);
 
-    const baseline = readRecord(readRecord(baselineWf.jobs).baseline);
+    const baseline = readRecord(readRecord(baselineWf["jobs"])["baseline"]);
     assert.equal(baseline["timeout-minutes"], 25);
-    const steps = records(baseline.steps);
+    const steps = records(baseline["steps"]);
     const rustStep = steps.find(
-      (step) => step.name === "Add Rust checks to the selected toolchain",
+      (step) => step["name"] === "Add Rust checks to the selected toolchain",
     );
     assert.equal(
-      string(rustStep?.if),
+      string(rustStep?.["if"]),
       "hashFiles('source/**/Cargo.toml', '!source/**/node_modules/**') != ''",
     );
 
     /** @param {unknown} expression */
     const normalize = (expression) => string(expression).replaceAll(/\s+/g, " ");
-    const admission = normalize(baseline.if).slice(3, -2).trim();
+    const admission = normalize(baseline["if"]).slice(3, -2).trim();
     assert.equal(
       admission,
       [
@@ -513,15 +545,15 @@ await test(
         "contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id)) ) )",
       ].join(" "),
     );
-    assert.deepEqual(readWorkflow("pi-canary").concurrency, {
+    assert.deepEqual(readWorkflow("pi-canary")["concurrency"], {
       group: "pi-release-canary",
       "cancel-in-progress": false,
       queue: "max",
     });
-    const compatibility = readRecord(readWorkflow("pi-compatibility").jobs);
+    const compatibility = readRecord(readWorkflow("pi-compatibility")["jobs"]);
     for (const [id, value] of Object.entries(compatibility)) {
       const job = readRecord(value);
-      const condition = normalize(job.if);
+      const condition = normalize(job["if"]);
       if (job["runs-on"] === "ubuntu-latest") {
         assert.match(
           condition,
@@ -534,47 +566,189 @@ await test(
     }
     for (const [name, job] of Object.entries({
       baseline,
-      compatibility: readRecord(compatibility.compatibility),
+      compatibility: readRecord(compatibility["compatibility"]),
     })) {
       assert.equal(
-        normalize(job.name),
+        normalize(job["name"]),
         `\${{ (${admission}) && '${name}' || '${name} - CI not run (no admitted free runner)' }}`,
       );
     }
   },
 );
 
+await test("automation pins its own workflow and action dependencies", options, async () => {
+  const { parse } = await import("yaml");
+  const {
+    actionFilePattern,
+    checkActionPins,
+    checkWorkflowPins,
+    workflowFilePattern,
+    workflowPinWaiverScopes,
+  } = await import("../scripts/workflow-pins.mjs");
+  const cwd = fileURLToPath(new URL("../", import.meta.url));
+  const scopes = workflowPinWaiverScopes(cwd);
+  const files = execFileSync("git", ["ls-files", "-z"], { cwd, encoding: "utf8" }).split("\0");
+  for (const file of files) {
+    if (workflowFilePattern.test(file)) {
+      checkWorkflowPins(file, readRecord(parse(readFileSync(join(cwd, file), "utf8"))), scopes);
+    }
+    if (actionFilePattern.test(file)) {
+      checkActionPins(file, readRecord(parse(readFileSync(join(cwd, file), "utf8"))));
+    }
+  }
+});
+
 await test(
-  "workflows and composite actions pin all external uses to full SHAs",
+  "baseline rejects missing, expired, and stale waiver records and oversized worktree files",
   options,
-  async () => {
-    const { parse } = await import("yaml");
-    const cwd = new URL("../", import.meta.url);
-    /** @param {unknown} value @param {string} file */
-    function checkUse(value, file) {
-      if (typeof value === "string" && !value.startsWith("./") && !value.startsWith("docker://")) {
-        assert.match(value, /@[0-9a-f]{40}$/, `${file}: unpinned action or workflow: ${value}`);
-      }
+  (t) => {
+    const { cwd, track, run } = checkout(t);
+    track("AGENTS.md", link);
+    run(0);
+    rmSync(join(cwd, recordFile));
+    assert.match(run(1), /Failed to read standards record/);
+
+    track(recordFile, standardsRecord([{ ...waiver, expiresOn: "2000-01-01" }]));
+    assert.match(run(1), /Waiver test-waiver expired on 2000-01-01/);
+    track(recordFile, standardsRecord([{ ...waiver, scope: "missing/file.yml" }]));
+    assert.match(run(1), /Waiver test-waiver is stale\/orphaned/);
+    track(recordFile, standardsRecord([{ ...waiver, removalCommand: "exit 0" }]));
+    assert.match(run(1), /Waiver test-waiver is stale: removalCommand exited 0/);
+
+    track(recordFile, standardsRecord([waiver]));
+    run(0);
+    writeFileSync(join(cwd, "oversized.sh"), `#!/bin/sh\n${"# padding\n".repeat(600)}`);
+    assert.match(run(1), /oversized\.sh: .*601 lines \(limit 600\)/);
+  },
+);
+
+await test("baseline enforces workflow and action commit and container pins", options, (t) => {
+  const { track, run } = checkout(t);
+  track("AGENTS.md", link);
+  const sha = "a".repeat(40);
+  const digest = "b".repeat(64);
+  const action = "custom/composite/action.yaml";
+  const workflow = ".github/workflows/pins.yaml";
+
+  /** @param {string} uses */
+  const composite = (uses) =>
+    track(
+      action,
+      JSON.stringify({
+        name: "Pinned action",
+        description: "Pin fixture",
+        runs: {
+          using: "composite",
+          steps: [{ uses }],
+        },
+      }),
+    );
+
+  /** @param {Record<string, unknown>} [overrides] @param {string} [uses] */
+  function writeWorkflow(overrides = {}, uses = `owner/repo/.github/workflows/build.yml@${sha}`) {
+    track(
+      workflow,
+      JSON.stringify({
+        on: "push",
+        jobs: {
+          reusable: { uses },
+          build: {
+            "runs-on": "ubuntu-latest",
+            container: `node:26@sha256:${digest}`,
+            services: { redis: { image: `redis:8@sha256:${digest}` } },
+            steps: [{ uses: "./custom/composite" }],
+            ...overrides,
+          },
+        },
+      }),
+    );
+  }
+
+  composite(`docker://alpine@sha256:${digest}`);
+  writeWorkflow();
+  run(0);
+
+  for (const ref of ["v4", "a".repeat(39), "A".repeat(40)]) {
+    composite(`actions/checkout@${ref}`);
+    assert.match(run(1), /composite\/action\.yaml step 1 uses: .*full 40-character commit SHA/);
+  }
+  composite("docker://alpine:latest");
+  assert.match(run(1), /composite\/action\.yaml step 1 uses: .*full @sha256 digest/);
+  composite(`actions/checkout@${sha}`);
+
+  writeWorkflow({}, "someone/.github/.github/workflows/build.yml@main");
+  assert.match(run(1), /pins\.yaml: reusable uses: .*full 40-character commit SHA/);
+  writeWorkflow({ steps: [{ uses: "docker://alpine:latest" }] });
+  assert.match(run(1), /pins\.yaml: build step 1 uses: .*full @sha256 digest/);
+  writeWorkflow({ container: { image: "node:26" } });
+  assert.match(run(1), /pins\.yaml: build container: .*full @sha256 digest/);
+  writeWorkflow({ services: { redis: { image: `redis@sha256:${digest.toUpperCase()}` } } });
+  assert.match(run(1), /pins\.yaml: build service redis: .*full @sha256 digest/);
+  writeWorkflow({ container: { image: `node:26@sha256:${digest}` } });
+  run(0);
+});
+
+await test("baseline checks docker image pins in root action metadata", options, (t) => {
+  const { track, run } = checkout(t);
+  track("AGENTS.md", link);
+  track("action.yml", "runs:\n  using: docker\n  image: docker://alpine:latest\n");
+  assert.match(run(1), /action\.yml: runs\.image: .*full @sha256 digest/);
+});
+
+await test(
+  "privileged first-party @main calls require an active workflow pin waiver covering the caller",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    const file = ".github/workflows/caller.yml";
+    const uses = "fitchmultz/.github/.github/workflows/baseline.yml@main";
+
+    /** @param {Record<string, unknown>} [job] @param {Record<string, unknown>} [workflow] */
+    const caller = (job = {}, workflow = {}) =>
+      track(file, JSON.stringify({ on: "push", jobs: { caller: { uses, ...job } }, ...workflow }));
+
+    caller();
+    run(0);
+    for (const job of [
+      { secrets: "inherit" },
+      { secrets: { token: "${{ secrets.TOKEN }}" } },
+      { permissions: { "id-token": "write" } },
+      { permissions: "write-all" },
+    ]) {
+      caller(job);
+      assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
     }
-    for (const file of globSync(".github/workflows/*.{yml,yaml}", { cwd })) {
-      const { jobs } = readRecord(parse(readFileSync(new URL(file, cwd), "utf8")));
-      for (const value of Object.values(readRecord(jobs))) {
-        const job = readRecord(value);
-        checkUse(job.uses, file);
-        for (const step of records(job.steps ?? [])) {
-          checkUse(step.uses, file);
-        }
-      }
+    caller({}, { permissions: "write-all" });
+    assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
+    for (const permissions of [{ contents: "read" }, {}]) {
+      caller({ permissions }, { permissions: { "id-token": "write" } });
+      run(0);
     }
-    for (const file of globSync(".github/actions/**/action.{yml,yaml}", { cwd })) {
-      const action = readRecord(parse(readFileSync(new URL(file, cwd), "utf8")));
-      const runs = readRecord(action.runs);
-      if (runs.using === "composite") {
-        for (const step of records(runs.steps)) {
-          checkUse(step.uses, file);
-        }
-      }
+    caller({}, { permissions: { "id-token": "write" } });
+    for (const unrelatedRule of [
+      "oxlint-oxfmt/skip-lib-check",
+      "agent-baseline/workflow-runner-architecture",
+    ]) {
+      track(recordFile, standardsRecord([{ ...waiver, scope: ".", rule: unrelatedRule }]));
+      assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
     }
+    track(recordFile, standardsRecord([waiver]));
+    assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
+
+    caller({ secrets: "inherit" }, { permissions: { "id-token": "write" } });
+    for (const [scope, rule] of [
+      [file, "agent-baseline/workflow-pin"],
+      [".github/workflows", "agent-baseline/github-actions-sha-pin"],
+      [".", "agent-baseline/workflow-pin"],
+    ]) {
+      track(recordFile, standardsRecord([{ ...waiver, scope, rule }]));
+      run(0);
+    }
+    track(recordFile, standardsRecord([{ ...waiver, scope: file, expiresOn: "2000-01-01" }]));
+    assert.match(run(1), /Waiver test-waiver expired/);
+    track(recordFile, standardsRecord([{ ...waiver, scope: file, removalCommand: "exit 0" }]));
+    assert.match(run(1), /Waiver test-waiver is stale: removalCommand exited 0/);
   },
 );
 
@@ -585,37 +759,49 @@ await test(
     const { cwd } = checkout(t);
     const { parse } = await import("yaml");
     const workflow = readRecord(parse(readFileSync(baselineWorkflowPath, "utf8")));
-    const steps = records(readRecord(readRecord(workflow.jobs).baseline).steps);
-    const resolveIndex = steps.findIndex((step) => step.name === "Resolve Node.js version");
-    const command = string(steps[resolveIndex]?.run);
+    const steps = records(readRecord(readRecord(workflow["jobs"])["baseline"])["steps"]);
+    const resolveIndex = steps.findIndex((step) => step["name"] === "Resolve Node.js version");
+    const command = string(steps[resolveIndex]?.["run"]);
     const automationSetupIndex = steps.findIndex(
-      (step) => step.name === "Use Node.js 26 for the baseline automation",
+      (step) => step["name"] === "Use Node.js 26 for the baseline automation",
     );
     const automationInstallIndex = steps.findIndex(
-      (step) => step.name === "Install the pinned quality tools",
+      (step) => step["name"] === "Install the pinned quality tools",
     );
     assert.ok(automationSetupIndex >= 0 && automationSetupIndex < resolveIndex);
     assert.ok(automationInstallIndex >= 0 && automationInstallIndex < resolveIndex);
     assert.match(
-      string(steps.find((step) => step.id === "automation_node")?.run),
+      string(steps.find((step) => step["id"] === "automation_node")?.["run"]),
       /AUTOMATION_NODE="\$\(command -v node\)"/,
     );
-    const checkStep = steps.find((step) => step.name === "Check tracked sources");
+    const checkStep = steps.find((step) => step["name"] === "Check tracked sources");
     assert.equal(
-      readRecord(checkStep?.env).AUTOMATION_NODE,
+      readRecord(checkStep?.["env"])["AUTOMATION_NODE"],
       "${{ steps.automation_node.outputs.node }}",
     );
     assert.equal(
-      string(checkStep?.run),
-      '"$AUTOMATION_NODE" ../automation/scripts/check-baseline.mjs',
+      string(checkStep?.["run"]).trim(),
+      'command -v shellcheck >/dev/null\n"$AUTOMATION_NODE" ../automation/scripts/check-baseline.mjs',
     );
-    assert.match(command, /"\$AUTOMATION_NODE" -e/);
+    assert.match(
+      command,
+      /"\$AUTOMATION_NODE" \.\.\/automation\/scripts\/resolve-node-version\.mjs/,
+    );
     assert.doesNotMatch(command, /\b(?:python3|jq)\b/);
 
+    const automation = join(cwd, "automation");
+    const automationScripts = join(automation, "scripts");
+    mkdirSync(automationScripts, { recursive: true });
+    copyFileSync(
+      new URL("../scripts/resolve-node-version.mjs", import.meta.url),
+      join(automationScripts, "resolve-node-version.mjs"),
+    );
     /** @param {string} name @returns {string} */
     const directory = (name) => {
-      const path = join(cwd, name);
-      mkdirSync(path);
+      const parent = join(cwd, name);
+      const path = join(parent, "source");
+      mkdirSync(path, { recursive: true });
+      symlinkSync(automation, join(parent, "automation"), "dir");
       return path;
     };
     /** @param {string} path @param {string} [requested] @param {NodeJS.ProcessEnv} [env] */
@@ -761,7 +947,7 @@ await test(
     track(".github/actions/js/action.yml", "runs:\n  using: node24\n  main: index.js\n");
     track(
       ".github/actions/non-shell/action.yml",
-      "runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n    - shell: python\n      run: print(1)\n",
+      `runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@${"a".repeat(40)}\n    - shell: python\n      run: print(1)\n`,
     );
     // Leading whitespace and an absolute shell path must still be checked by shellcheck.
     const action =
@@ -1446,9 +1632,12 @@ await test(
   (t) => {
     const { cwd, track, run } = checkout(t);
     track("AGENTS.md", link);
-    track("native/Cargo.toml", '[workspace]\nmembers = ["lib"]\nresolver = "2"\n');
+    const workspace =
+      '[workspace]\nmembers = ["lib"]\nresolver = "2"\n[workspace.lints.rust]\nunsafe_code = "forbid"\n';
+    track("native/Cargo.toml", workspace);
     const manifest = '[package]\nname = "example"\nversion = "0.1.0"\nedition = "2021"\n';
-    track("native/lib/Cargo.toml", manifest);
+    const inherited = `${manifest}[lints]\nworkspace = true\n`;
+    track("native/lib/Cargo.toml", inherited);
     // Unformatted AND unused variable: both cargo fmt and cargo clippy diagnostics appear in one pass.
     track("native/lib/src/lib.rs", "pub fn example() { let unused = 1; }\n");
     execFileSync("cargo", ["generate-lockfile", "--offline"], {
@@ -1467,9 +1656,14 @@ await test(
     track("native/lib/src/lib.rs", "pub fn example() {}\n");
     track("tools/unused.py", 'import sys\n\nsys.stdout.write("ok")\n');
     track("tools/format.py", "value = 1\n");
-    track("native/lib/Cargo.toml", `${manifest}[lints.cargo]\nnonexistent_lint = "deny"\n`);
+    for (const override of ["", "[lints]\n", '[lints.rust]\nunsafe_code = "allow"\n']) {
+      track("native/lib/Cargo.toml", manifest + override);
+      assert.match(run(1), /native\/lib\/Cargo\.toml: set \[lints\] workspace = true/);
+    }
+    track("native/lib/Cargo.toml", `lints = { workspace = true }\n${manifest}`);
+    track("native/Cargo.toml", `${workspace}[workspace.lints.cargo]\nnonexistent_lint = "deny"\n`);
     assert.match(run(1), /warnings are denied by `build.warnings`/);
-    track("native/lib/Cargo.toml", manifest);
+    track("native/Cargo.toml", workspace);
     const log = run(0);
     assert.deepEqual(log.match(/^\$ cargo fmt .*$/gm), ["$ cargo fmt --all --check"]);
     assert.deepEqual(log.match(/^\$ cargo clippy .*$/gm), [

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
-import {
+import fs, {
   chmodSync,
   closeSync,
   existsSync,
@@ -23,42 +23,41 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { inspect } from "node:util";
+import { entryFromManifest, fleetLanes, runnerPlatform } from "../scripts/fleet.mjs";
 import {
   appendGitHubOutput,
   appendStepSummary,
-  awaitsFirstPublication,
-  compareCodeUnits,
-  concurrently,
-  entryFromManifest,
-  fleetLanes,
-  FORK_INSTALL_FILES,
-  FULL_SHA_PATTERN,
   GITHUB_API_VERSION,
   githubHeaders,
-  isolatedEnvironment,
+  parseJsonResponse,
+} from "../scripts/github-actions.mjs";
+import {
+  readJson,
+  readObject,
+  sha256,
+  sha256Hex,
+  sha512Sri,
+  writeJson,
+} from "../scripts/json-io.mjs";
+import { normalizeRepoUrl, NPM_REGISTRY, publishedMetadata } from "../scripts/npm-registry.mjs";
+import { concurrently, run, spawnCapture } from "../scripts/process.mjs";
+import {
+  compareCodeUnits,
+  FULL_SHA_PATTERN,
   isOutsideDirectory,
   isPositiveSafeInteger,
   isRecord,
-  normalizeRepoUrl,
-  NPM_REGISTRY,
-  parseJsonResponse,
-  publishedMetadata,
-  readJson,
   readMatch,
-  readObject,
   REPO_SLUG_PATTERN,
-  run,
   RUN_ID_PATTERN,
-  runnerPlatform,
-  sha256,
-  sha256Hex,
   SHA256_PATTERN,
-  sha512Sri,
-  spawnCapture,
+} from "../scripts/validation.mjs";
+import {
+  FORK_INSTALL_FILES,
+  isolatedEnvironment,
   stageSource,
   worktreePaths,
-  writeJson,
-} from "../scripts/common.mjs";
+} from "../scripts/workspace.mjs";
 
 /** @param {import("node:test").TestContext} t @param {string} name */
 function temporaryDirectory(t, name) {
@@ -96,12 +95,12 @@ await test("isolation paths preserve one filesystem identity through directory a
   mkdirSync(target);
   symlinkSync(target, alias, "dir");
   const env = isolatedEnvironment(join(alias, "new-root"));
-  assert.ok(env.HOME !== undefined && env.TMPDIR !== undefined);
-  assert.equal(env.HOME, realpathSync.native(env.HOME));
-  assert.equal(env.TMPDIR, realpathSync.native(env.TMPDIR));
-  assert.equal(env.USERPROFILE, env.HOME);
-  assert.equal(env.TMP, env.TMPDIR);
-  assert.equal(env.TEMP, env.TMPDIR);
+  assert.ok(env["HOME"] !== undefined && env["TMPDIR"] !== undefined);
+  assert.equal(env["HOME"], realpathSync.native(env["HOME"]));
+  assert.equal(env["TMPDIR"], realpathSync.native(env["TMPDIR"]));
+  assert.equal(env["USERPROFILE"], env["HOME"]);
+  assert.equal(env["TMP"], env["TMPDIR"]);
+  assert.equal(env["TEMP"], env["TMPDIR"]);
 });
 
 await test("isolatedEnvironment forwards host proxy configuration without leaking unrelated env vars", (t) => {
@@ -117,23 +116,23 @@ await test("isolatedEnvironment forwards host proxy configuration without leakin
     "UNRELATED_SECRET",
   ];
   restoreEnvironment(t, keys);
-  process.env.HTTP_PROXY = "http://192.168.122.1:3128";
-  process.env.HTTPS_PROXY = "http://192.168.122.1:3128";
-  process.env.NO_PROXY = "localhost,127.0.0.1,::1";
-  process.env.http_proxy = "http://192.168.122.1:3128";
-  process.env.https_proxy = "http://192.168.122.1:3128";
-  process.env.no_proxy = "localhost,127.0.0.1,::1";
-  process.env.NODE_USE_ENV_PROXY = "1";
-  process.env.UNRELATED_SECRET = "must-not-leak";
+  process.env["HTTP_PROXY"] = "http://192.168.122.1:3128";
+  process.env["HTTPS_PROXY"] = "http://192.168.122.1:3128";
+  process.env["NO_PROXY"] = "localhost,127.0.0.1,::1";
+  process.env["http_proxy"] = "http://192.168.122.1:3128";
+  process.env["https_proxy"] = "http://192.168.122.1:3128";
+  process.env["no_proxy"] = "localhost,127.0.0.1,::1";
+  process.env["NODE_USE_ENV_PROXY"] = "1";
+  process.env["UNRELATED_SECRET"] = "must-not-leak";
   const env = isolatedEnvironment(join(root, "iso"));
-  assert.equal(env.HTTP_PROXY, "http://192.168.122.1:3128");
-  assert.equal(env.HTTPS_PROXY, "http://192.168.122.1:3128");
-  assert.equal(env.NO_PROXY, "localhost,127.0.0.1,::1");
-  assert.equal(env.http_proxy, "http://192.168.122.1:3128");
-  assert.equal(env.https_proxy, "http://192.168.122.1:3128");
-  assert.equal(env.no_proxy, "localhost,127.0.0.1,::1");
-  assert.equal(env.NODE_USE_ENV_PROXY, "1");
-  assert.equal(env.UNRELATED_SECRET, undefined);
+  assert.equal(env["HTTP_PROXY"], "http://192.168.122.1:3128");
+  assert.equal(env["HTTPS_PROXY"], "http://192.168.122.1:3128");
+  assert.equal(env["NO_PROXY"], "localhost,127.0.0.1,::1");
+  assert.equal(env["http_proxy"], "http://192.168.122.1:3128");
+  assert.equal(env["https_proxy"], "http://192.168.122.1:3128");
+  assert.equal(env["no_proxy"], "localhost,127.0.0.1,::1");
+  assert.equal(env["NODE_USE_ENV_PROXY"], "1");
+  assert.equal(env["UNRELATED_SECRET"], undefined);
 });
 
 const scoped = {
@@ -143,21 +142,7 @@ const scoped = {
 };
 const unscoped = { repo: "pi-oracle", npmPackage: "pi-oracle", npmRelease: "automatic" };
 
-await test("only an explicitly bootstrapping owned channel may await its first publication", () => {
-  const pending = { ...scoped, npmBootstrap: true };
-  assert.equal(awaitsFirstPublication(scoped), false);
-  assert.equal(awaitsFirstPublication(pending), true);
-  assert.equal(awaitsFirstPublication({ ...pending, npmRelease: "off" }), false);
-  assert.equal(awaitsFirstPublication({ ...unscoped, npmBootstrap: true }), false);
-  assert.equal(
-    awaitsFirstPublication({ ...pending, npmPackage: "@someone/pi-mcp-adapter" }),
-    false,
-  );
-  assert.equal(awaitsFirstPublication(pending, "pi-mcp-adapter"), false);
-  assert.equal(awaitsFirstPublication(undefined, "@fitchmultz/pi-mcp-adapter"), false);
-});
-
-await test("published metadata normalizes npm records and permits only an owned first-publication 404", (t) => {
+await test("published metadata normalizes npm records and rejects registry 404s", (t) => {
   const bin = temporaryDirectory(t, "pi-fake-npm-");
   const npm = join(bin, "npm");
   /** @param {string} body */
@@ -165,7 +150,7 @@ await test("published metadata normalizes npm records and permits only an owned 
     writeFileSync(npm, `#!/bin/sh\n${body}\n`);
     chmodSync(npm, 0o755);
   };
-  const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
+  const env = { ...process.env, PATH: `${bin}${delimiter}${process.env["PATH"] ?? ""}` };
   fake(`echo '{"error":{"code":"E404","summary":"Not Found"}}'; exit 1`);
   for (const repo of ["pi-subagents", "pi-mcp-adapter", "pi-apply-edits"]) {
     assert.throws(
@@ -173,22 +158,20 @@ await test("published metadata normalizes npm records and permits only an owned 
       /npm exited 1/,
     );
   }
-  const pending = { ...scoped, npmBootstrap: true };
-  assert.equal(publishedMetadata(pending, [], { env }), null);
   assert.throws(() => publishedMetadata(unscoped, [], { env }), /npm exited 1/);
   fake(`printf 'npm ERR! code E404\\r\\n' >&2; exit 1`);
-  assert.equal(publishedMetadata(pending, [], { env }), null);
+  assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);
   fake(`echo 'npm error code E404' >&2; exit 1`);
-  assert.equal(publishedMetadata(pending, [], { env }), null);
+  assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);
   fake(`echo 'HTTP 404 Not Found'; exit 1`);
-  assert.throws(() => publishedMetadata(pending, [], { env }), /npm exited 1/);
+  assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);
   for (const message of [
     "npm error code ETIMEDOUT",
     "proxy: npm error code E404",
     "npm error code E404 from proxy",
   ]) {
     fake(`echo '{"error":{"code":"E500","summary":"proxy-E404"}}'; echo '${message}' >&2; exit 1`);
-    assert.throws(() => publishedMetadata(pending, [], { env }), /npm exited 1/);
+    assert.throws(() => publishedMetadata(scoped, [], { env }), /npm exited 1/);
   }
   const record = {
     name: "@fitchmultz/pi-mcp-adapter",
@@ -253,7 +236,7 @@ await test("published metadata normalizes npm records and permits only an owned 
   fake(
     `echo partial-stdout; echo partial-stderr >&2; exec "${process.execPath}" -e 'setInterval(() => {}, 1000)'`,
   );
-  assert.throws(() => publishedMetadata(pending, [], { env, timeout: 300 }), { code: "ETIMEDOUT" });
+  assert.throws(() => publishedMetadata(scoped, [], { env, timeout: 300 }), { code: "ETIMEDOUT" });
   assert.ok(stdout.mock.calls.some((call) => call.arguments[0] === "partial-stdout\n"));
   assert.ok(stderr.mock.calls.some((call) => call.arguments[0] === "partial-stderr\n"));
 });
@@ -299,7 +282,7 @@ await test("concurrently captures synchronous throws and replays every buffered 
   const stdout = [];
   /** @type {string[]} */
   const stderr = [];
-  /** @type {import("../scripts/common.mjs").Reporter} */
+  /** @type {import("../scripts/process.mjs").Reporter} */
   const reporter = {
     write: (text) => {
       stdout.push(text);
@@ -356,26 +339,26 @@ await test("spawnCapture fails with a bounded error above the 64 MiB subprocess 
 await test("isolatedEnvironment avoids current-directory PATH entries and resolves only nonempty shared npm caches", (t) => {
   const directory = temporaryDirectory(t, "pi-isolation-path-");
   restoreEnvironment(t, ["PATH", "npm_config_cache", "https_proxy"]);
-  process.env.PATH = "";
-  process.env.npm_config_cache = "";
-  process.env.https_proxy = "";
+  process.env["PATH"] = "";
+  process.env["npm_config_cache"] = "";
+  process.env["https_proxy"] = "";
   const local = isolatedEnvironment(directory);
-  assert.equal(local.PATH, dirname(process.execPath));
-  assert.equal(local.npm_config_cache, join(realpathSync.native(directory), "npm-cache"));
-  assert.equal(local.npm_config_registry, "https://registry.npmjs.org");
-  assert.equal(local.https_proxy, undefined);
+  assert.equal(local["PATH"], dirname(process.execPath));
+  assert.equal(local["npm_config_cache"], join(realpathSync.native(directory), "npm-cache"));
+  assert.equal(local["npm_config_registry"], "https://registry.npmjs.org");
+  assert.equal(local["https_proxy"], undefined);
   const bin = join(directory, "bin");
   const tools = join(directory, "tools");
-  process.env.PATH = ["", bin, ".", "relative/bin", "", tools, ""].join(delimiter);
+  process.env["PATH"] = ["", bin, ".", "relative/bin", "", tools, ""].join(delimiter);
   assert.equal(
-    isolatedEnvironment(directory).PATH,
+    isolatedEnvironment(directory)["PATH"],
     [dirname(process.execPath), bin, tools].join(delimiter),
   );
-  delete process.env.PATH;
-  process.env.npm_config_cache = "shared-cache";
+  delete process.env["PATH"];
+  process.env["npm_config_cache"] = "shared-cache";
   const shared = isolatedEnvironment(directory);
-  assert.equal(shared.PATH, dirname(process.execPath));
-  assert.equal(shared.npm_config_cache, resolve("shared-cache"));
+  assert.equal(shared["PATH"], dirname(process.execPath));
+  assert.equal(shared["npm_config_cache"], resolve("shared-cache"));
 });
 
 await test("fleet defaults collapse duplicate lanes and reject empty nodes or an incorrect mac-only inference", () => {
@@ -408,7 +391,7 @@ await test("concurrently preserves task order even when tasks finish out of orde
   const record = (text) => {
     output.push(text);
   };
-  /** @type {import("../scripts/common.mjs").Reporter} */
+  /** @type {import("../scripts/process.mjs").Reporter} */
   const reporter = {
     write: record,
     log: record,
@@ -542,6 +525,36 @@ await test("spawnCapture keeps a timeout failure when SIGTERM cleanup exits with
   assert.equal("code" in result.error && result.error.code, 7);
 });
 
+await test("spawnCapture resolves with an AbortError without spawning when signal is already aborted", async (t) => {
+  const root = temporaryDirectory(t, "pi-spawn-aborted-");
+  const execFileSpy = t.mock.method(childProcess, "execFile");
+  syncBuiltinESMExports();
+  t.after(() => {
+    execFileSpy.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const customReason = new Error("already canceled");
+  for (let iteration = 0; iteration < 10; iteration += 1) {
+    const marker = join(root, `marker-${String(iteration)}`);
+    const signal = iteration % 2 === 0 ? AbortSignal.abort() : AbortSignal.abort(customReason);
+    const result = await spawnCapture(
+      process.execPath,
+      ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "spawned")`],
+      { signal },
+    );
+    assert.equal(existsSync(marker), false, `iteration ${String(iteration)} spawned child`);
+    assert.equal(result.status, null);
+    assert.equal(result.signal, null);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+    assert.ok(result.error instanceof Error);
+    assert.equal(result.error.name, "AbortError");
+    assert.equal("code" in result.error && result.error.code, "ABORT_ERR");
+    assert.equal(result.error.cause, signal.reason);
+  }
+  assert.equal(execFileSpy.mock.callCount(), 0);
+});
+
 await test("run logs commands, captures piped output, and forwards quiet failures", (t) => {
   const stdout = t.mock.method(process.stdout, "write", () => true);
   const stderr = t.mock.method(process.stderr, "write", () => true);
@@ -621,11 +634,11 @@ await test("run logs commands, captures piped output, and forwards quiet failure
 
 await test("githubHeaders accepts a printable token and never echoes malformed header values", (t) => {
   restoreEnvironment(t, ["GH_TOKEN"]);
-  delete process.env.GH_TOKEN;
+  delete process.env["GH_TOKEN"];
   assert.deepEqual(githubHeaders(), { Accept: "application/vnd.github+json" });
-  process.env.GH_TOKEN = "valid-token";
-  assert.equal(githubHeaders().Authorization, "Bearer valid-token");
-  assert.equal(githubHeaders("explicit-token").Authorization, "Bearer explicit-token");
+  process.env["GH_TOKEN"] = "valid-token";
+  assert.equal(githubHeaders()["Authorization"], "Bearer valid-token");
+  assert.equal(githubHeaders("explicit-token")["Authorization"], "Bearer explicit-token");
   assert.equal(GITHUB_API_VERSION, "2022-11-28");
   for (const value of [
     "",
@@ -634,13 +647,13 @@ await test("githubHeaders accepts a printable token and never echoes malformed h
     "hidden-secreté",
     "hidden-secret\u007f",
   ]) {
-    process.env.GH_TOKEN = value;
+    process.env["GH_TOKEN"] = value;
     assert.throws(githubHeaders, { message: "Invalid GH_TOKEN" });
   }
 });
 
 await test("isRecord accepts only plain and null-prototype objects, including ESM namespaces", async () => {
-  for (const value of [{}, Object.create(null), await import("../scripts/common.mjs")]) {
+  for (const value of [{}, Object.create(null), await import("../scripts/validation.mjs")]) {
     assert.equal(isRecord(value), true);
   }
   for (const value of [
@@ -708,13 +721,13 @@ await test("writeJson preserves group write permission under a restrictive umask
   const file = join(temporaryDirectory(t, "pi-json-mode-"), "metadata.json");
   writeFileSync(file, "{}");
   chmodSync(file, 0o664);
-  const common = new URL("../scripts/common.mjs", import.meta.url);
+  const jsonIo = new URL("../scripts/json-io.mjs", import.meta.url);
   const result = childProcess.spawnSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
-      `import { writeJson } from ${JSON.stringify(common.href)};
+      `import { writeJson } from ${JSON.stringify(jsonIo.href)};
        process.umask(0o022);
        writeJson(process.argv[1], { updated: true });`,
       file,
@@ -745,16 +758,72 @@ await test("writeJson replaces a symlink without inheriting its permissions or m
   }
 });
 
+await test("writeJson fsyncs both the temp file and parent directory and preserves original errors when cleanup fails", (t) => {
+  const directory = temporaryDirectory(t, "pi-json-durability-");
+  const file = join(directory, "durable.json");
+  /** @type {string[]} */
+  const events = [];
+  const nativeFsync = fs.fsyncSync;
+  const nativeRename = fs.renameSync;
+  const nativeRm = fs.rmSync;
+  const fsyncMock = t.mock.method(fs, "fsyncSync", (/** @type {number} */ fd) => {
+    events.push("fsync");
+    nativeFsync(fd);
+  });
+  const renameMock = t.mock.method(
+    fs,
+    "renameSync",
+    (/** @type {fs.PathLike} */ oldPath, /** @type {fs.PathLike} */ newPath) => {
+      events.push("rename");
+      nativeRename(oldPath, newPath);
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    writeJson(file, { durable: true });
+    assert.deepEqual(events, ["fsync", "rename", "fsync"]);
+    assert.deepEqual(readObject(file), { durable: true });
+  } finally {
+    fsyncMock.mock.restore();
+    renameMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const originalFailure = new Error("simulated rename failure");
+  const failingRename = t.mock.method(fs, "renameSync", () => {
+    throw originalFailure;
+  });
+  const failingRm = t.mock.method(fs, "rmSync", () => {
+    throw new Error("cleanup failed");
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(
+      () => writeJson(file, { durable: false }),
+      (error) => error === originalFailure,
+    );
+  } finally {
+    failingRename.mock.restore();
+    failingRm.mock.restore();
+    syncBuiltinESMExports();
+    for (const entry of readdirSync(directory)) {
+      if (entry.startsWith(".json-")) {
+        nativeRm(join(directory, entry), { force: true });
+      }
+    }
+  }
+});
+
 await test("readJson rejects a FIFO without waiting for a writer", (t) => {
   const file = join(temporaryDirectory(t, "pi-json-fifo-"), "metadata.json");
   run("mkfifo", [file], { quiet: true });
-  const common = new URL("../scripts/common.mjs", import.meta.url);
+  const jsonIo = new URL("../scripts/json-io.mjs", import.meta.url);
   const result = childProcess.spawnSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
-      `import { readJson } from ${JSON.stringify(common.href)}; readJson(process.argv[1]);`,
+      `import { readJson } from ${JSON.stringify(jsonIo.href)}; readJson(process.argv[1]);`,
       file,
     ],
     { encoding: "utf8", timeout: 2_000 },

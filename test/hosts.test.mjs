@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -10,35 +11,26 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { constants as osConstants, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { officialHost } from "./fixtures/official-host.mjs";
-import {
-  codingAgent,
-  FORK_INSTALL_FILES,
-  isolatedEnvironment,
-  NPM_REGISTRY,
-  readObject,
-  readRecord,
-  sha256,
-  sha256Hex,
-  sha512Sri,
-  string,
-  writeJson,
-} from "../scripts/common.mjs";
+import { readObject, sha256, sha256Hex, sha512Sri, writeJson } from "../scripts/json-io.mjs";
+import { codingAgent, NPM_REGISTRY } from "../scripts/npm-registry.mjs";
+import { readRecord, string } from "../scripts/validation.mjs";
+import { FORK_INSTALL_FILES, isolatedEnvironment } from "../scripts/workspace.mjs";
 import { checkResources } from "../scripts/cli-probe.mjs";
 import {
   hostIdentity,
-  officialRelease,
   prepareHost,
   resolveHostTargets,
   selectDevelopmentHost,
   verifyForkArtifact,
   writeDevelopmentManifest,
 } from "../scripts/hosts.mjs";
+import { officialRelease } from "../scripts/official-installer.mjs";
 
 /** @param {string} name */
 const metadata = (name, dependencies = {}) => ({
@@ -356,9 +348,9 @@ await test("development pins outside the loader aliases change only when the hos
     writeJson(file, { devDependencies, peerDependencies, overrides });
     writeDevelopmentManifest(file, host);
     const selected = readObject(file);
-    assert.deepEqual(selected.devDependencies, { ...devDependencies, ...host });
-    assert.deepEqual(selected.peerDependencies, peerDependencies);
-    assert.deepEqual(selected.overrides, {
+    assert.deepEqual(selected["devDependencies"], { ...devDependencies, ...host });
+    assert.deepEqual(selected["peerDependencies"], peerDependencies);
+    assert.deepEqual(selected["overrides"], {
       "is-number@^6.0.0": "7.0.0",
       ...(host[durable] === undefined
         ? { [`${durable}@1.12.0`]: overrides[`${durable}@1.12.0`] }
@@ -474,19 +466,19 @@ export default [build, required, optional, shared, sharedPeer];`,
   const graphLink = join(dist, "graph-link");
   symlinkSync("cli.js", graphLink, "file");
   const prepared = hostIdentity(host, env);
-  const selected = selectDevelopmentHost(development, prepared, env);
+  const selected = await selectDevelopmentHost(development, prepared, env);
   assert.deepEqual(readFileSync(join(development, "package.json")), originalManifest);
   assert.equal(readFileSync(join(development, "package-lock.json"), "utf8"), originalLock);
   const installed = realpathSync.native(join(development, "node_modules"));
   const imports = readRecord(await import(pathToFileURL(join(installed, chord, entry)).href));
-  assert.deepEqual(imports.default, [
+  assert.deepEqual(imports["default"], [
     "development esbuild",
     "host-only",
     "@fixture/optional",
     "shared",
     "shared-peer",
   ]);
-  assert.equal(readObject(join(installed, "shared/package.json")).version, "2.0.0");
+  assert.equal(readObject(join(installed, "shared/package.json"))["version"], "2.0.0");
   assert.ok(
     realpathSync.native(join(installed, chord, "node_modules/shared")) ===
       realpathSync.native(join(host, "node_modules/shared")),
@@ -494,7 +486,7 @@ export default [build, required, optional, shared, sharedPeer];`,
   const indirect = readRecord(
     await import(pathToFileURL(join(installed, durable, "index.js")).href),
   );
-  assert.equal(indirect.default, imports.default);
+  assert.equal(indirect["default"], imports["default"]);
   for (const name of [codingAgent, ...aliases]) {
     assert.equal(realpathSync.native(join(installed, name)), prepared.packageDirs[name]);
   }
@@ -503,7 +495,7 @@ export default [build, required, optional, shared, sharedPeer];`,
   }
   assert.deepEqual(selected, prepared);
   assert.equal(hostIdentity(host, env).runtimeGraphSha256, prepared.runtimeGraphSha256);
-  assert.throws(
+  await assert.rejects(
     () => selectDevelopmentHost(host, prepared, env),
     /--source and --directory must be different/,
   );
@@ -538,7 +530,7 @@ function unavailableHost(root, packageDirs) {
     runtimeGraphSha256: "",
   };
 }
-await test("failed native host selection restores metadata and preserves caller-owned files", (t) => {
+await test("failed native host selection restores metadata and preserves caller-owned files", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-host-selection-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "package.json");
@@ -554,7 +546,7 @@ await test("failed native host selection restores metadata and preserves caller-
   mkdirSync(join(root, "node_modules"));
   const marker = join(root, "node_modules", "caller-owned.txt");
   writeFileSync(marker, "preserve caller-owned content");
-  assert.throws(
+  await assert.rejects(
     () =>
       selectDevelopmentHost(
         root,
@@ -568,7 +560,82 @@ await test("failed native host selection restores metadata and preserves caller-
   assert.equal(readFileSync(marker, "utf8"), "preserve caller-owned content");
 });
 
-await test("host-provided Pi packages in dependencies or non-wildcard peerDependencies fail closed before npm install", (t) => {
+await test("interrupting live npm restores both original metadata files after npm exits", async (t) => {
+  for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) {
+    const root = mkdtempSync(join(tmpdir(), "pi-host-interrupt-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const file = join(root, "package.json");
+    const lock = join(root, "package-lock.json");
+    const ready = join(root, "ready");
+    const exited = join(root, "exited");
+    const manifest = `{\r\n  "devDependencies": {"${codingAgent}": "1.0.0"}\r\n}\r\n`;
+    const originalLock = '{"lockfileVersion":3}\r\n';
+    writeFileSync(file, manifest);
+    if (signal === "SIGINT") {
+      writeFileSync(lock, originalLock);
+    }
+    writeFileSync(
+      join(root, "npm"),
+      `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(lock)}, "npm lock");
+process.once("SIGTERM", () => {
+  setTimeout(() => {
+    writeFileSync(${JSON.stringify(lock)}, "npm final lock");
+    writeFileSync(${JSON.stringify(exited)}, "");
+    process.exit(0);
+  }, 30);
+});
+writeFileSync(${JSON.stringify(ready)}, "");
+setTimeout(() => process.exit(1), 10_000);
+`,
+      { mode: 0o755 },
+    );
+    const host = unavailableHost(tmpdir(), { [codingAgent]: join(root, "selected-package") });
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+import { selectDevelopmentHost } from ${JSON.stringify(new URL("../scripts/hosts.mjs", import.meta.url).href)};
+try {
+  await selectDevelopmentHost(${JSON.stringify(root)}, ${JSON.stringify(host)}, process.env);
+} catch (error) {
+  if (process.exitCode === undefined) throw error;
+}
+`,
+      ],
+      {
+        env: { ...process.env, PATH: [root, process.env["PATH"]].join(delimiter) },
+        stdio: "ignore",
+      },
+    );
+    const closed = once(child, "close");
+    t.after(async () => {
+      child.kill("SIGKILL");
+      await closed;
+    });
+    const deadline = Date.now() + 5000;
+    while (!existsSync(ready) && child.exitCode === null && Date.now() < deadline) {
+      await timers.setTimeout(10);
+    }
+    assert.ok(existsSync(ready), "npm did not start");
+    assert.match(readFileSync(file, "utf8"), /file:.*selected-package/);
+    assert.equal(readFileSync(lock, "utf8"), "npm lock");
+    assert.ok(child.kill(signal));
+    assert.deepEqual(await closed, [128 + osConstants.signals[signal], null]);
+    assert.ok(existsSync(exited), "npm did not finish writing before restoration");
+    assert.equal(readFileSync(file, "utf8"), manifest);
+    if (signal === "SIGINT") {
+      assert.equal(readFileSync(lock, "utf8"), originalLock);
+    } else {
+      assert.equal(existsSync(lock), false);
+    }
+  }
+});
+
+await test("host-provided Pi packages in dependencies or non-wildcard peerDependencies fail closed before npm install", async (t) => {
   const cases = [
     {
       label: "typebox in dependencies (pi-session-finder regression)",
@@ -614,7 +681,7 @@ await test("host-provided Pi packages in dependencies or non-wildcard peerDepend
     const file = join(root, "package.json");
     writeJson(file, manifest);
     const original = readFileSync(file, "utf8");
-    assert.throws(
+    await assert.rejects(
       () => selectDevelopmentHost(root, unavailableHost(tmpdir(), {}), isolatedEnvironment(root)),
       pattern,
       label,

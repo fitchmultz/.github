@@ -15,7 +15,7 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
    }
    ```
 
-2. Add `.github/workflows/pi-compatibility.yml` calling `@main` (the reusable workflow resolves and checks out its own commit via `job.workflow_sha`; `automation-ref` remains an optional override, and third-party Actions stay pinned to full commit SHAs):
+2. Add `.github/workflows/pi-compatibility.yml`. Non-secret check callers (`baseline.yml`, `pi-compatibility.yml`) call `fitchmultz/.github` workflows at `@main` (each reusable workflow resolves and checks out its own commit via `job.workflow_sha`; `automation-ref` remains an optional override). Secret-bearing or OIDC release callers (`npm-release*.yml`) using `@main` for `automationRef` receipt reuse record an explicit standing waiver in `.fitchhub/standards-record.json` or pin a full commit SHA. All third-party actions and container images stay pinned to full commit SHAs or `@sha256:` digests:
 
    ```yaml
    name: Pi compatibility
@@ -33,13 +33,13 @@ Supports public repositories in [`fleet.json`](../fleet.json) plus unlisted or p
        uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
    ```
 
-3. Require the successful caller-qualified `<caller-job> / compatibility` aggregate check (for example, `compatibility / compatibility` for the caller above) in branch protection. See [qualification](qualification.md) for host lanes/budgets and [npm releases](npm-releases.md) for automatic publishing.
+3. Require the successful caller-qualified `<caller-job> / compatibility` aggregate check (for example, `compatibility / compatibility` for the caller above) in branch protection. See [qualification](qualification.md) for host lanes and budgets and [npm releases](npm-releases.md) for automatic publishing.
 
 To scope macOS on PRs for a repository that has shared macOS lanes, list its Darwin-sensitive paths in `fleet.json` as `darwinPaths` and add `pull-requests: read` alongside `contents: read` in the caller. Leave `platforms` at its `auto` default. If the API cannot verify the PR file list, or the repository has no `darwinPaths` list, the workflow retains its configured macOS lanes. Use `platforms: all` to force full platform coverage or `platforms: linux` for an intentionally Linux-only runtime run.
 
 ## Engineering baseline
 
-Any repository can add this job independently of Pi qualification and publishing. Call the workflow at `@main` as above. It needs `contents: read` and exposes one job named `baseline`.
+Any repository can add this job independently of Pi qualification and publishing. Call the non-secret check workflow at `@main` as above. It needs `contents: read` and exposes one job named `baseline`.
 
 ```yaml
 jobs:
@@ -51,9 +51,9 @@ Public callers default to `ubuntu-latest` and can pass a Linux runner label or J
 
 Require the `baseline / baseline` check (or `<caller-job> / baseline` if your caller job uses another name). Missing visibility or failed admission skips the job under `baseline - CI not run (no admitted free runner)`, so the [skipped job](https://docs.github.com/en/pull-requests/reference/status-checks) cannot satisfy that requirement or consume hosted minutes.
 
-Tool downloads match the runner's `x86_64` or `aarch64` architecture. The workflow uses the `node-version` input when set, then the first non-blank line of `.nvmrc` or `.node-version` (stripping a UTF-8 BOM and inline `#` comments before trimming), and parses caller `package.json` only as a fallback when neither file supplies a version (`volta.node`, then a `devEngines.runtime` entry whose `name` matches `node` case-insensitively, then `engines.node`), defaulting to Node 26. `inputs.node-version` and `package.json` version strings reject CR/LF characters before trimming, and invalid fallback `package.json` JSON fails the job. Caller dependency installation uses that resolved version, while the baseline checker and pinned quality tools run on Node 26 so callers on Node 22, 24 or 26 work.
+Tool downloads match the runner's `x86_64` or `aarch64` architecture. The workflow uses the `node-version` input when set, then the first non-blank line of `.nvmrc` or `.node-version` (stripping a UTF-8 BOM and inline `#` comments before trimming), and parses caller `package.json` only as a fallback when neither file supplies a version (`volta.node`, then a `devEngines.runtime` entry whose `name` matches `node` case-insensitively, then `engines.node`), defaulting to Node 26. `inputs.node-version` and `package.json` version strings reject CR/LF characters before trimming, and invalid fallback `package.json` JSON fails the job. Caller dependency installation uses that resolved version, while the baseline checker and pinned quality tools run on Node 26 so callers on Node 22, 24, or 26 work.
 
-Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow runs `npm ci` for each tracked `package-lock.json` and `pnpm install --frozen-lockfile` for each tracked `pnpm-lock.yaml`, including nested projects outside `node_modules`. Both installs disable lifecycle scripts. The gate follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options, runs type-aware Oxlint and Oxfmt, and checks shell scripts, composite action shell steps and workflows. The baseline checks `ban-ts-comment` independently, so inline lint exceptions cannot suppress it. Cargo workspaces need committed lockfiles for Clippy; Python sources get both Ruff checks. No `fleet.json` entry is required.
+Link the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) from root `AGENTS.md` or `AGENTS.override.md`. The workflow runs `npm ci` for each tracked `package-lock.json` and `pnpm install --frozen-lockfile` for each tracked `pnpm-lock.yaml`, including nested projects outside `node_modules`. Both installs disable lifecycle scripts. The gate runs `tools/check-size.sh`, validates `.fitchhub/standards-record.json` via `tools/check-waivers.mjs --probe`, follows TypeScript project references, checks tracked JS/TS coverage and effective compiler options without forcing `erasableSyntaxOnly` on external callers, preserves caller `.oxlintrc.jsonc` and nested configs for type-aware Oxlint and Oxfmt, checks `ban-ts-comment` independently so inline lint exceptions cannot suppress it, verifies `command -v shellcheck` before running `actionlint`, checks shell scripts, composite action shell steps, workflows, and third-party SHA/digest pins, verifies Rust workspace member `[lints] workspace = true` plus `rustfmt` and locked Clippy (requiring committed `Cargo.lock` files), and runs both Ruff checks on Python sources. No `fleet.json` entry is required.
 
 ## Security updates
 
@@ -70,5 +70,5 @@ Do not add a scheduled `.github/dependabot.yml` version updater; routine depende
 
 ## Rollout and administration
 
-- **Candidate fork qualification:** Dispatch `Automation CI` with `fork-ref` set to a full commit SHA and `source-ref: main` (or a temporary coordinated branch via `PI_COMPATIBILITY_SOURCE_REF`, cleared after merge) to qualify every active repository in `fleet.json` across its Linux/macOS lanes without activating code or updating canary issues.
+- **Candidate fork qualification:** Dispatch `Automation CI` with `fork-ref` set to a full commit SHA and `source-ref: main` to qualify every active repository in `fleet.json` across its Linux/macOS lanes without activating code or updating canary issues.
 - **Canary toggle:** Set `PI_COMPATIBILITY_ENABLED=true` in `fitchmultz/.github` Actions variables to enable scheduled and manual `Pi release canary` runs.

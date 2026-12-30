@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -9,11 +10,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { checkResources, probeCli } from "../scripts/cli-probe.mjs";
-import { readObject, readRecord, records, writeJson } from "../scripts/common.mjs";
+import { readObject, writeJson } from "../scripts/json-io.mjs";
+import { readRecord, records } from "../scripts/validation.mjs";
 
 await test("qualification help is available without required arguments; ordinary invocations still require them", () => {
   /** @param {...string} args */
@@ -30,6 +33,11 @@ await test("qualification help is available without required arguments; ordinary
   const missing = invoke();
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /Required: --repo/);
+  assert.doesNotMatch(missing.stderr, /\n\s+at /);
+  const unknown = invoke("--unknown");
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Unknown option '--unknown'/);
+  assert.doesNotMatch(unknown.stderr, /\n\s+at /);
 });
 
 /** @param {import("node:test").TestContext} t */
@@ -77,6 +85,71 @@ function failedSetup(t, failCleanup = false) {
 
 await test("qualification removes the isolated profile when Git cannot resolve HEAD", (t) => {
   assert.equal(existsSync(failedSetup(t).root), false);
+});
+
+await test("SIGINT and SIGTERM clean up the qualification root during a live npm command", async (t) => {
+  for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) {
+    const fixture = mkdtempSync(join(tmpdir(), "qualify-interrupt-"));
+    t.after(() => rmSync(fixture, { recursive: true, force: true }));
+    const preload = join(fixture, "interrupt.mjs");
+    const receipt = join(fixture, "allocated");
+    const ready = join(fixture, "ready");
+    const npm = `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(ready)}, "");
+setTimeout(() => process.exit(1), 10_000);
+`;
+    writeFileSync(
+      preload,
+      `import childProcess from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const { execFile } = childProcess;
+const { mkdtempSync } = fs;
+childProcess.execFile = (command, args, ...options) => command === "npm"
+  ? execFile(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(npm)}], ...options)
+  : execFile(command, args, ...options);
+fs.mkdtempSync = () => {
+  const root = mkdtempSync(${JSON.stringify(join(fixture, "pc-"))});
+  fs.writeFileSync(${JSON.stringify(receipt)}, root);
+  return root;
+};
+syncBuiltinESMExports();
+`,
+    );
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        preload,
+        "scripts/qualify.mjs",
+        "--repo",
+        "pi-fitch-kit",
+        "--host",
+        "official",
+        "--source",
+        fixture,
+        "--output",
+        join(fixture, "output"),
+      ],
+      { stdio: "ignore" },
+    );
+    const closed = once(child, "close");
+    t.after(async () => {
+      child.kill("SIGKILL");
+      await closed;
+    });
+    const deadline = Date.now() + 5000;
+    while (!existsSync(ready) && child.exitCode === null && Date.now() < deadline) {
+      await setTimeout(10);
+    }
+    assert.ok(existsSync(ready), "npm did not start");
+    const root = readFileSync(receipt, "utf8");
+    assert.ok(existsSync(root));
+    assert.ok(child.kill(signal));
+    assert.deepEqual(await closed, [128 + osConstants.signals[signal], null]);
+    assert.equal(existsSync(root), false);
+  }
 });
 
 await test("failed cleanup reports the root without masking the Git setup error", (t) => {
@@ -239,16 +312,16 @@ await test("probe-copy failure preserves root and records secondaryErrors withou
   const { root, report } = failedPostReport(t, { seedProbe: true, failProbeCopy: true });
   assert.equal(existsSync(root), true);
   assert.equal(existsSync(join(root, "probes", "fresh.txt")), true);
-  assert.equal(report.result, "failed");
-  assert.equal(report.phase, "prepare");
-  assert.match(String(report.error), /Repository must supply its package-specific check:compat/);
-  assert.equal(report.preservedRoot, root);
-  const secondary = records(report.secondaryErrors);
+  assert.equal(report["result"], "failed");
+  assert.equal(report["phase"], "prepare");
+  assert.match(String(report["error"]), /Repository must supply its package-specific check:compat/);
+  assert.equal(report["preservedRoot"], root);
+  const secondary = records(report["secondaryErrors"]);
   assert.equal(secondary.length, 1);
   const [first] = secondary;
   assert.ok(first !== undefined);
-  assert.equal(first.phase, "probe-copy");
-  assert.match(String(first.error), /fixture probe copy denied/);
+  assert.equal(first["phase"], "probe-copy");
+  assert.match(String(first["error"]), /fixture probe copy denied/);
 });
 
 await test("rerun removes stale output/probes even when no fresh probes were produced", (t) => {
@@ -271,16 +344,16 @@ await test("rerun removes stale output/probes even when no fresh probes were pro
 await test("post-report cleanup failure records preservedRoot and secondaryErrors without masking primary failure", (t) => {
   const { root, report } = failedPostReport(t, { failRootCleanup: true });
   assert.equal(existsSync(root), true);
-  assert.equal(report.result, "failed");
-  assert.equal(report.phase, "prepare");
-  assert.match(String(report.error), /Repository must supply its package-specific check:compat/);
-  assert.equal(report.preservedRoot, root);
-  const secondary = records(report.secondaryErrors);
+  assert.equal(report["result"], "failed");
+  assert.equal(report["phase"], "prepare");
+  assert.match(String(report["error"]), /Repository must supply its package-specific check:compat/);
+  assert.equal(report["preservedRoot"], root);
+  const secondary = records(report["secondaryErrors"]);
   assert.equal(secondary.length, 1);
   const [first] = secondary;
   assert.ok(first !== undefined);
-  assert.equal(first.phase, "cleanup");
-  assert.match(String(first.error), /fixture removal denied/);
+  assert.equal(first["phase"], "cleanup");
+  assert.match(String(first["error"]), /fixture removal denied/);
 });
 
 await test("checkResources enforces +path/-path overrides, literal and glob matching, and containment", (t) => {
@@ -391,9 +464,9 @@ await test("probeCli clears stale observation.json, logs command timeoutMs, incl
   );
   assert.equal(existsSync(staleObservation), false);
   const command = readRecord(readObject(join(probeDir, "command.json")));
-  assert.equal(command.timeoutMs, 45_000);
-  assert.equal(command.status, 7);
-  assert.equal(command.signal, null);
+  assert.equal(command["timeoutMs"], 45_000);
+  assert.equal(command["status"], 7);
+  assert.equal(command["signal"], null);
 
   const badJsonCli = join(root, "bad-json-cli.mjs");
   writeFileSync(badJsonCli, 'console.log(JSON.stringify({ ok: true })); console.log("{broken");\n');

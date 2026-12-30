@@ -58,7 +58,7 @@ await test("identity() accepts valid manifests and repository URL normalizations
 });
 
 await test("identity() rejects invalid channel, name, private, version, and repository fields", () => {
-  /** @type {[import("../scripts/common.mjs").FleetEntry | undefined, Record<string,unknown>, RegExp][]} */
+  /** @type {[import("../scripts/fleet.mjs").FleetEntry | undefined, Record<string,unknown>, RegExp][]} */
   const cases = [
     [undefined, validManifest(), /no enabled, owned npm release channel/],
     [{ ...entry, npmRelease: "manual" }, validManifest(), /no enabled, owned npm release channel/],

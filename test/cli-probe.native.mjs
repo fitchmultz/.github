@@ -17,26 +17,20 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { probeCli, resourceNames } from "../scripts/cli-probe.mjs";
 import { probeModel } from "../scripts/observer/probe-model.mjs";
-import {
-  codingAgent,
-  isolatedEnvironment,
-  readObject,
-  readRecord,
-  records,
-  string,
-  run,
-  sha256,
-  writeJson,
-} from "../scripts/common.mjs";
+import { readObject, sha256, writeJson } from "../scripts/json-io.mjs";
+import { codingAgent } from "../scripts/npm-registry.mjs";
+import { run } from "../scripts/process.mjs";
+import { readRecord, records, string } from "../scripts/validation.mjs";
+import { isolatedEnvironment } from "../scripts/workspace.mjs";
 import { hostIdentity, selectDevelopmentHost } from "../scripts/hosts.mjs";
 
 assert.ok(
-  process.env.PI_TEST_HOST !== undefined && process.env.PI_TEST_HOST !== "",
+  process.env["PI_TEST_HOST"] !== undefined && process.env["PI_TEST_HOST"] !== "",
   "PI_TEST_HOST must identify a real installed Pi consumer",
 );
-const host = hostIdentity(process.env.PI_TEST_HOST);
+const host = hostIdentity(process.env["PI_TEST_HOST"]);
 
-await test("native development imports reuse the prepared SDK, TypeBox and transitive runtime graph", (t) => {
+await test("native development imports reuse the prepared SDK, TypeBox and transitive runtime graph", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-native-host-selection-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const development = join(root, "development");
@@ -52,13 +46,13 @@ await test("native development imports reuse the prepared SDK, TypeBox and trans
     readFileSync(join(development, file)),
   );
   const env = isolatedEnvironment(root);
-  const selected = selectDevelopmentHost(development, host, env);
+  const selected = await selectDevelopmentHost(development, host, env);
   assert.deepEqual(selected, host);
   for (const [index, file] of ["package.json", "package-lock.json"].entries()) {
     assert.deepEqual(readFileSync(join(development, file)), originals[index]);
   }
-  const typebox = string(host.packageDirs.typebox);
-  const exports = readRecord(readObject(join(typebox, "package.json")).exports);
+  const typebox = string(host.packageDirs["typebox"]);
+  const exports = readRecord(readObject(join(typebox, "package.json"))["exports"]);
   writeFileSync(
     join(development, "imports.mjs"),
     `import assert from "node:assert/strict";
@@ -68,7 +62,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from ${JSON.stringify(codingAgent)};
 import { SessionManager as PreparedSessionManager } from ${JSON.stringify(pathToFileURL(host.index).href)};
 import { Type } from "typebox";
-import { Type as PreparedType } from ${JSON.stringify(pathToFileURL(join(typebox, string(readRecord(exports["."]).import))).href)};
+import { Type as PreparedType } from ${JSON.stringify(pathToFileURL(join(typebox, string(readRecord(exports["."])["import"]))).href)};
 assert.equal(SessionManager, PreparedSessionManager);
 assert.equal(Type, PreparedType);
 const selectedAi = fileURLToPath(import.meta.resolve("@earendil-works/pi-ai"));
@@ -84,7 +78,7 @@ assert.equal(realpathSync(fileURLToPath(import.meta.resolve(${JSON.stringify(cod
 
 await test("exact development overrides select the native host without changing unrelated overrides or distribution bytes", async (t) => {
   for (const version of ["1.0.0", "1.0.2", "1.1.0"]) {
-    await t.test(`development SDK ${version}`, (subtest) => {
+    await t.test(`development SDK ${version}`, async (subtest) => {
       const root = mkdtempSync(join(tmpdir(), "pi-native-exact-override-"));
       subtest.after(() => rmSync(root, { recursive: true, force: true }));
       const development = join(root, "development");
@@ -120,14 +114,14 @@ await test("exact development overrides select the native host without changing 
       }
       const original = readFileSync(join(development, "package.json"));
       const originalLock = version === "1.0.0" ? null : readFileSync(lockFile);
-      const selected = selectDevelopmentHost(development, host, isolatedEnvironment(root));
+      const selected = await selectDevelopmentHost(development, host, isolatedEnvironment(root));
       assert.deepEqual(
         selected,
         host,
         "SDK, actual CLI, cohort, TypeBox, physical paths and runtime lock/graph must all match",
       );
       assert.equal(
-        readObject(join(development, "node_modules/is-number/package.json")).version,
+        readObject(join(development, "node_modules/is-number/package.json"))["version"],
         "7.0.0",
         "unrelated version-qualified override still applies",
       );
@@ -139,7 +133,7 @@ await test("exact development overrides select the native host without changing 
               pathToFileURL(join(development, "node_modules/is-even/package.json")),
             ),
           ),
-        ).version,
+        )["version"],
         "3.0.1",
         "unrelated nested override still applies",
       );
@@ -177,17 +171,17 @@ await test("non-selected qualified overrides still fail native npm validation an
         "-e",
         `
       import { selectDevelopmentHost } from ${JSON.stringify(new URL("../scripts/hosts.mjs", import.meta.url).href)};
-      selectDevelopmentHost(${JSON.stringify(root)}, ${JSON.stringify(host)}, process.env);
+      await selectDevelopmentHost(${JSON.stringify(root)}, ${JSON.stringify(host)}, process.env);
     `,
       ],
       { env: isolatedEnvironment(root), encoding: "utf8" },
     );
     if (
-      process.env.PI_COMPAT_EVIDENCE_DIR !== undefined &&
-      process.env.PI_COMPAT_EVIDENCE_DIR !== ""
+      process.env["PI_COMPAT_EVIDENCE_DIR"] !== undefined &&
+      process.env["PI_COMPAT_EVIDENCE_DIR"] !== ""
     ) {
-      mkdirSync(process.env.PI_COMPAT_EVIDENCE_DIR, { recursive: true });
-      writeJson(join(process.env.PI_COMPAT_EVIDENCE_DIR, `${basename(root)}.json`), {
+      mkdirSync(process.env["PI_COMPAT_EVIDENCE_DIR"], { recursive: true });
+      writeJson(join(process.env["PI_COMPAT_EVIDENCE_DIR"], `${basename(root)}.json`), {
         executable: process.execPath,
         status: result.status,
         signal: result.signal,
@@ -209,29 +203,31 @@ await test("non-selected qualified overrides still fail native npm validation an
 function fixture(t, code, pi = { extensions: ["index.ts"] }) {
   const root = mkdtempSync(join(tmpdir(), "pi-compat-native-"));
   t.after(() => {
-    if (
-      process.env.PI_COMPAT_EVIDENCE_DIR !== undefined &&
-      process.env.PI_COMPAT_EVIDENCE_DIR !== "" &&
-      existsSync(join(root, "probes"))
-    ) {
-      // A failed copy/verification leaves the originals intact and fails this cleanup hook.
-      const probes = join(root, "probes");
-      const destination = join(process.env.PI_COMPAT_EVIDENCE_DIR, basename(root));
-      const hashes = Object.fromEntries(
-        readdirSync(probes, { recursive: true, withFileTypes: true })
-          .filter((entry) => entry.isFile())
-          .map((entry) => {
-            const fullPath = join(entry.parentPath, entry.name);
-            return [relative(probes, fullPath).split(sep).join("/"), sha256(fullPath)];
-          }),
-      );
-      cpSync(probes, destination, { recursive: true });
-      for (const [file, hash] of Object.entries(hashes)) {
-        assert.equal(sha256(join(destination, file)), hash);
+    try {
+      if (
+        process.env["PI_COMPAT_EVIDENCE_DIR"] !== undefined &&
+        process.env["PI_COMPAT_EVIDENCE_DIR"] !== "" &&
+        existsSync(join(root, "probes"))
+      ) {
+        const probes = join(root, "probes");
+        const destination = join(process.env["PI_COMPAT_EVIDENCE_DIR"], basename(root));
+        const hashes = Object.fromEntries(
+          readdirSync(probes, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => {
+              const fullPath = join(entry.parentPath, entry.name);
+              return [relative(probes, fullPath).split(sep).join("/"), sha256(fullPath)];
+            }),
+        );
+        cpSync(probes, destination, { recursive: true });
+        for (const [file, hash] of Object.entries(hashes)) {
+          assert.equal(sha256(join(destination, file)), hash);
+        }
+        writeJson(join(destination, "sha256.json"), hashes);
       }
-      writeJson(join(destination, "sha256.json"), hashes);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
-    rmSync(root, { recursive: true, force: true });
   });
   const extension = join(root, "extension");
   mkdirSync(extension);
@@ -286,10 +282,12 @@ export default function(pi) {
     resourceNames(observations[1], "activeTools"),
   );
   for (const result of observations) {
-    assert.deepEqual(result.selectedModel, probeModel);
-    assert.ok(records(result.tools).some((tool) => tool.name === "compatibility_fixture_echo"));
+    assert.deepEqual(result["selectedModel"], probeModel);
+    assert.ok(
+      records(result["tools"]).some((tool) => tool["name"] === "compatibility_fixture_echo"),
+    );
     assert.ok(resourceNames(result, "activeTools").includes("compatibility_fixture_echo"));
-    assert.equal(result.indexSha256, host.indexSha256);
+    assert.equal(result["indexSha256"], host.indexSha256);
   }
 });
 
@@ -332,11 +330,14 @@ await test("native theme acceptance honors package discovery, manifest selection
     }
     const result = probe();
     assert.deepEqual(
-      records(result.themes).map(({ name }) => name),
+      records(result["themes"]).map(({ name }) => name),
       names,
     );
     if (names.length > 0) {
-      assert.equal(records(result.themes)[0]?.sourcePath, join(extension, "themes", "valid.json"));
+      assert.equal(
+        records(result["themes"])[0]?.["sourcePath"],
+        join(extension, "themes", "valid.json"),
+      );
     }
   }
 });
@@ -348,9 +349,9 @@ await test("existing but invalid packaged themes cannot receive a green qualific
   });
   mkdirSync(join(extension, "themes"));
   const missingColor = themeFixture();
-  delete readRecord(missingColor.colors).accent;
+  delete readRecord(missingColor["colors"])["accent"];
   const unresolvedColor = themeFixture();
-  readRecord(unresolvedColor.colors).accent = "missing-fixture-variable";
+  readRecord(unresolvedColor["colors"])["accent"] = "missing-fixture-variable";
   for (const content of [
     "{invalid json}",
     JSON.stringify(missingColor),

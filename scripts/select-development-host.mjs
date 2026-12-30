@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { writeJson } from "./common.mjs";
-import { exactVersionPattern, prepareHost, selectDevelopmentHost } from "./hosts.mjs";
+import { writeJson } from "./json-io.mjs";
+import { prepareHost, selectDevelopmentHost } from "./hosts.mjs";
+import { exactVersionPattern } from "./official-installer.mjs";
 
 const help = `Usage: node scripts/select-development-host.mjs --source PATH --directory PATH --version X.Y.Z
 
@@ -55,7 +56,12 @@ if (values.help === true) {
     "--source and --directory must be different directories",
   );
   const host = await prepareHost(hostDirectory, "official", version, process.env);
-  const selected = selectDevelopmentHost(sourceDirectory, host, process.env);
-  writeJson(join(hostDirectory, "host.json"), { provenance: host.provenance, ...selected });
-  console.log(JSON.stringify(selected));
+  try {
+    const selected = await selectDevelopmentHost(sourceDirectory, host, process.env);
+    writeJson(join(hostDirectory, "host.json"), { provenance: host.provenance, ...selected });
+    console.log(JSON.stringify(selected));
+  } catch (error) {
+    console.error(String(error));
+    process.exitCode ??= 1;
+  }
 }

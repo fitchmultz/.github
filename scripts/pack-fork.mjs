@@ -13,17 +13,11 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import {
-  codingAgent,
-  FORK_INSTALL_FILES,
-  readObject,
-  readRecord,
-  records,
-  string,
-  run,
-  sha256,
-  writeJson,
-} from "./common.mjs";
+import { readObject, sha256, writeJson } from "./json-io.mjs";
+import { codingAgent } from "./npm-registry.mjs";
+import { run } from "./process.mjs";
+import { readRecord, records, string } from "./validation.mjs";
+import { FORK_INSTALL_FILES } from "./workspace.mjs";
 
 /** @import { Node } from "typescript/ast" */
 /** @typedef {{ specifier: string, reference: boolean }} DeclarationSpecifier */
@@ -186,13 +180,13 @@ try {
     outDir: output,
     build: false,
   });
-  assert.deepEqual(artifactSet.source, { commit: ref, dirty: false });
-  const packages = records(artifactSet.packages).map((pkg) => ({
-    name: string(pkg.name),
-    version: string(pkg.version),
-    tarball: string(pkg.tarball),
-    tarballPath: string(pkg.tarballPath),
-    integrity: string(pkg.integrity),
+  assert.deepEqual(artifactSet["source"], { commit: ref, dirty: false });
+  const packages = records(artifactSet["packages"]).map((pkg) => ({
+    name: string(pkg["name"]),
+    version: string(pkg["version"]),
+    tarball: string(pkg["tarball"]),
+    tarballPath: string(pkg["tarballPath"]),
+    integrity: string(pkg["integrity"]),
   }));
   await checkDeclarations(packages);
   mkdirSync(join(output, "install-lock"));
@@ -206,9 +200,9 @@ try {
     packageNames: [codingAgent],
   });
   const lock = readObject(join(output, "install-lock/package-lock.json"));
-  const installed = readRecord(lock.packages);
-  readRecord(installed[""]).dependencies = manifest.dependencies;
-  const overrides = readRecord(manifest.overrides);
+  const installed = readRecord(lock["packages"]);
+  readRecord(installed[""])["dependencies"] = manifest["dependencies"];
+  const overrides = readRecord(manifest["overrides"]);
   const packagesByName = new Map(packages.map((pkg) => [pkg.name, pkg]));
   const rewrittenPaths = new Set();
   const marker = "node_modules/";
@@ -223,12 +217,12 @@ try {
     }
     const entry = readRecord(value);
     assert.equal(
-      entry.version,
+      entry["version"],
       artifact.version,
       `Source installer/artifact version mismatch: ${artifact.name}`,
     );
-    entry.resolved = overrides[artifact.name];
-    entry.integrity = artifact.integrity;
+    entry["resolved"] = overrides[artifact.name];
+    entry["integrity"] = artifact.integrity;
     rewrittenPaths.add(path);
   }
   assert.ok(

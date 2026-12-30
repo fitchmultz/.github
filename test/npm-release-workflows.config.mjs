@@ -6,7 +6,8 @@ import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
-import { readRecord, records, string, writeJson } from "../scripts/common.mjs";
+import { writeJson } from "../scripts/json-io.mjs";
+import { readRecord, records, string } from "../scripts/validation.mjs";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}";
@@ -18,7 +19,7 @@ const loadYaml = (relPath) => readRecord(parse(readFileSync(join(repoRoot, relPa
 /** @param {string} name */
 const workflow = (name) => loadYaml(`.github/workflows/${name}.yml`);
 /** @param {Record<string, unknown>} config @param {string} id */
-const job = (config, id) => readRecord(readRecord(config.jobs)[id]);
+const job = (config, id) => readRecord(readRecord(config["jobs"])[id]);
 /** @param {ReturnType<typeof records>} steps @param {string} key @param {string} value */
 const findStep = (steps, key, value) => {
   const step = steps.find((item) => item[key] === value);
@@ -27,23 +28,23 @@ const findStep = (steps, key, value) => {
 };
 /** @param {ReturnType<typeof records>} steps @param {string} action */
 const uses = (steps, action) =>
-  steps.filter((step) => typeof step.uses === "string" && step.uses.startsWith(`${action}@`));
+  steps.filter((step) => typeof step["uses"] === "string" && step["uses"].startsWith(`${action}@`));
 
 const prepareWorkflow = workflow("npm-release-prepare");
-const prepareSteps = records(job(prepareWorkflow, "prepare").steps);
+const prepareSteps = records(job(prepareWorkflow, "prepare")["steps"]);
 const bumpWorkflow = workflow("npm-release-bump");
-const bumpSteps = records(job(bumpWorkflow, "version").steps);
+const bumpSteps = records(job(bumpWorkflow, "version")["steps"]);
 const publishAction = loadYaml(".github/actions/npm-publish/action.yml");
-const publishSteps = records(readRecord(publishAction.runs).steps);
+const publishSteps = records(readRecord(publishAction["runs"])["steps"]);
 
 /** @param {Record<string, unknown>} step @param {string} cwd @param {NodeJS.ProcessEnv} [env] */
 const runBash = (step, cwd, env = {}) =>
-  spawnSync("bash", ["-eo", "pipefail", "-c", string(step.run)], {
+  spawnSync("bash", ["-eo", "pipefail", "-c", string(step["run"])], {
     cwd,
     encoding: "utf8",
     env: {
       ...process.env,
-      PATH: [join(cwd, "bin"), dirname(process.execPath), process.env.PATH].join(delimiter),
+      PATH: [join(cwd, "bin"), dirname(process.execPath), process.env["PATH"]].join(delimiter),
       RUNNER_TEMP: cwd,
       ...env,
     },
@@ -72,44 +73,50 @@ function expectArgs(result, args) {
 await test("prepare isolates draft access and uses workflow-owned runner scripts", () => {
   const select = job(prepareWorkflow, "select");
   const prepare = job(prepareWorkflow, "prepare");
-  assert.deepEqual(select.permissions, { contents: "write" });
-  assert.deepEqual(prepare.permissions, { contents: "read" });
+  assert.deepEqual(select["permissions"], { contents: "write" });
+  assert.deepEqual(prepare["permissions"], { contents: "read" });
   assert.equal(select["timeout-minutes"], 5);
-  assert.equal(prepare.needs, "select");
+  assert.equal(prepare["needs"], "select");
 
   const sparse = findStep(prepareSteps, "id", "workflow-scripts");
   assert.equal(
-    sparse.if,
+    sparse["if"],
     "inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha",
   );
-  const checkout = readRecord(sparse.with);
-  assert.equal(checkout.repository, "${{ job.workflow_repository }}");
-  assert.equal(checkout.ref, "${{ job.workflow_sha }}");
-  assert.equal(checkout.path, "workflow-source");
+  const checkout = readRecord(sparse["with"]);
+  assert.equal(checkout["repository"], "${{ job.workflow_repository }}");
+  assert.equal(checkout["ref"], "${{ job.workflow_sha }}");
+  assert.equal(checkout["path"], "workflow-source");
   assert.equal(checkout["sparse-checkout-cone-mode"], false);
   assert.deepEqual(string(checkout["sparse-checkout"]).trim().split("\n"), [
     "/scripts/apt-install.sh",
+    "/scripts/apt_wait_locks.py",
     "/scripts/checkout-fork-temp.sh",
-    "/scripts/common.mjs",
+    "/scripts/fleet.mjs",
+    "/scripts/json-io.mjs",
+    "/scripts/npm-registry.mjs",
     "/scripts/pack-fork.mjs",
+    "/scripts/process.mjs",
     "/scripts/setup-linux-dns.sh",
+    "/scripts/validation.mjs",
+    "/scripts/workspace.mjs",
   ]);
 
   const native = findStep(prepareSteps, "name", "Install native offline prerequisites");
   assert.equal(
-    readRecord(native.env).APT_INSTALL_ROOT,
+    readRecord(native["env"])["APT_INSTALL_ROOT"],
     "${{ steps.workflow-scripts.outcome == 'success' && 'workflow-source' || 'automation' }}",
   );
-  assert.match(string(native.run), /bash "\$APT_INSTALL_ROOT\/scripts\/setup-linux-dns\.sh"/);
+  assert.match(string(native["run"]), /bash "\$APT_INSTALL_ROOT\/scripts\/setup-linux-dns\.sh"/);
   assert.match(
-    string(native.run),
+    string(native["run"]),
     /bash "\$APT_INSTALL_ROOT\/scripts\/apt-install\.sh" fd-find ripgrep zstd attr/,
   );
 });
 
 await test("prepare and publish agree on candidate, fork-host, and qualification artifacts", () => {
   const uploads = uses(prepareSteps, "actions/upload-artifact").map((step) =>
-    readRecord(step.with),
+    readRecord(step["with"]),
   );
   const downloads = uses(publishSteps, "actions/download-artifact");
   const expected = [
@@ -121,43 +128,43 @@ await test("prepare and publish agree on candidate, fork-host, and qualification
     expected,
   );
   for (const upload of uploads) {
-    assert.equal(upload.overwrite, true);
+    assert.equal(upload["overwrite"], true);
   }
   assert.deepEqual(
-    downloads.map((step) => step.with),
+    downloads.map((step) => step["with"]),
     [
       ...expected,
       { name: "npm-release-qualification", path: "${{ runner.temp }}/npm-qualification" },
     ],
   );
   assert.deepEqual(
-    downloads.map((step) => step.if),
+    downloads.map((step) => step["if"]),
     [undefined, undefined, "inputs.qualified == 'true'"],
   );
   const setupNode = uses(publishSteps, "actions/setup-node")[0];
   assert.ok(setupNode);
-  assert.equal("registry-url" in readRecord(setupNode.with), false);
+  assert.equal("registry-url" in readRecord(setupNode["with"]), false);
 });
 
 await test("prepare recovers the candidate from the selecting attempt with both original digests", () => {
   const select = job(prepareWorkflow, "select");
-  const upload = uses(records(select.steps), "actions/upload-artifact")[0];
+  const upload = uses(records(select["steps"]), "actions/upload-artifact")[0];
   const download = uses(prepareSteps, "actions/download-artifact")[0];
   assert.ok(upload && download);
-  assert.equal(readRecord(select.outputs).attempt, "${{ github.run_attempt }}");
-  assert.equal(upload.if, "steps.select.outputs.recovered == 'true'");
+  assert.equal(readRecord(select["outputs"])["attempt"], "${{ github.run_attempt }}");
+  assert.equal(upload["if"], "steps.select.outputs.recovered == 'true'");
   assert.equal(
-    readRecord(upload.with).name,
+    readRecord(upload["with"])["name"],
     "npm-recovered-${{ inputs.source-ref }}-${{ github.run_attempt }}",
   );
-  assert.equal(download.if, "needs.select.outputs.recovered == 'true'");
-  assert.deepEqual(download.with, {
+  assert.equal(download["if"], "needs.select.outputs.recovered == 'true'");
+  assert.deepEqual(download["with"], {
     name: "npm-recovered-${{ inputs.source-ref }}-${{ needs.select.outputs.attempt }}",
-    path: readRecord(upload.with).path,
+    path: readRecord(upload["with"])["path"],
   });
 
   const step = findStep(prepareSteps, "id", "prepare");
-  const { RECOVERED, RECOVERED_SHA256, RECOVERED_RECEIPT_SHA256 } = readRecord(step.env);
+  const { RECOVERED, RECOVERED_SHA256, RECOVERED_RECEIPT_SHA256 } = readRecord(step["env"]);
   assert.deepEqual(
     { RECOVERED, RECOVERED_SHA256, RECOVERED_RECEIPT_SHA256 },
     {
@@ -166,7 +173,7 @@ await test("prepare recovers the candidate from the selecting attempt with both 
       RECOVERED_RECEIPT_SHA256: "${{ needs.select.outputs.receipt-sha256 }}",
     },
   );
-  const script = string(step.run);
+  const script = string(step["run"]);
   assert.match(script, /test "\$SOURCE_REF" = "\$GITHUB_SHA"/);
   assert.match(
     script,
@@ -177,8 +184,8 @@ await test("prepare recovers the candidate from the selecting attempt with both 
 await test("the release planner checks out the source and resolves a full automation SHA", () => {
   const planWorkflow = workflow("npm-release-plan");
   const plan = job(planWorkflow, "plan");
-  assert.deepEqual(planWorkflow.permissions, { contents: "read" });
-  assert.deepEqual(plan.permissions, { contents: "write" });
+  assert.deepEqual(planWorkflow["permissions"], { contents: "read" });
+  assert.deepEqual(plan["permissions"], { contents: "write" });
   const outputs = [
     "automation-ref",
     "release",
@@ -189,19 +196,19 @@ await test("the release planner checks out the source and resolves a full automa
     "fork-ref",
   ];
   assert.deepEqual(
-    plan.outputs,
+    plan["outputs"],
     Object.fromEntries(outputs.map((key) => [key, `\${{ steps.plan.outputs.${key} }}`])),
   );
-  const call = readRecord(readRecord(planWorkflow.on).workflow_call);
+  const call = readRecord(readRecord(planWorkflow["on"])["workflow_call"]);
   assert.deepEqual(
-    call.outputs,
+    call["outputs"],
     Object.fromEntries(outputs.map((key) => [key, { value: `\${{ jobs.plan.outputs.${key} }}` }])),
   );
 
-  const steps = records(plan.steps);
-  const checkout = uses(steps, "actions/checkout").map((step) => readRecord(step.with));
+  const steps = records(plan["steps"]);
+  const checkout = uses(steps, "actions/checkout").map((step) => readRecord(step["with"]));
   assert.deepEqual(
-    checkout.find((item) => item.path === "extension"),
+    checkout.find((item) => item["path"] === "extension"),
     {
       ref: "${{ github.sha }}",
       path: "extension",
@@ -210,9 +217,9 @@ await test("the release planner checks out the source and resolves a full automa
     },
   );
   const step = findStep(steps, "id", "plan");
-  const env = readRecord(step.env);
-  assert.equal(env.LC_ALL, "C");
-  const script = string(step.run);
+  const env = readRecord(step["env"]);
+  assert.equal(env["LC_ALL"], "C");
+  const script = string(step["run"]);
   assert.match(script, /if \[\[ ! "\$RESOLVED_AUTOMATION_REF" =~ \^\[a-f0-9\]\{40\}\$ \]\]; then/);
   const planIndex = script.indexOf("node automation/scripts/npm-release.mjs plan");
   const resolveIndex = script.indexOf(
@@ -238,7 +245,7 @@ printf '%s\\n' "$CHECKED_OUT_REF"
   const runPlan = (/** @type {string} */ ref) => {
     writeFileSync(output, "");
     return runBash(step, root, {
-      LC_ALL: string(env.LC_ALL),
+      LC_ALL: string(env["LC_ALL"]),
       SOURCE_REF: source,
       GITHUB_OUTPUT: output,
       CHECKED_OUT_REF: ref,
@@ -254,7 +261,7 @@ printf '%s\\n' "$CHECKED_OUT_REF"
 
 await test("version reconciliation skips build setup on completion and forwards optional CLI arguments", () => {
   const version = job(bumpWorkflow, "version");
-  assert.deepEqual(version.environment, { name: "release", url: runUrl });
+  assert.deepEqual(version["environment"], { name: "release", url: runUrl });
   const cache = uses(bumpSteps, "actions/cache")[0];
   assert.ok(cache);
   for (const step of [
@@ -262,11 +269,11 @@ await test("version reconciliation skips build setup on completion and forwards 
     cache,
     findStep(bumpSteps, "name", "Use the reviewed automation npm"),
   ]) {
-    assert.equal(step.if, "github.event_name != 'workflow_run'");
+    assert.equal(step["if"], "github.event_name != 'workflow_run'");
   }
-  const app = readRecord(findStep(bumpSteps, "id", "app").with);
-  assert.equal(app.owner, undefined);
-  assert.equal(app.repositories, undefined);
+  const app = readRecord(findStep(bumpSteps, "id", "app")["with"]);
+  assert.equal(app["owner"], undefined);
+  assert.equal(app["repositories"], undefined);
 
   const reconcile = findStep(bumpSteps, "id", "reconcile");
   using fixture = mkdtempDisposableSync(join(tmpdir(), "npm-release-bump-"));
@@ -291,15 +298,15 @@ await test("version reconciliation skips build setup on completion and forwards 
 });
 
 await test("release coverage maps evidence inputs and rejects malformed checkout refs before checkout", () => {
-  const steps = records(job(workflow("npm-release-coverage"), "coverage").steps);
+  const steps = records(job(workflow("npm-release-coverage"), "coverage")["steps"]);
   const guard = findStep(steps, "name", "Validate checkout refs");
   assert.equal(steps[0], guard);
-  assert.deepEqual(guard.env, {
+  assert.deepEqual(guard["env"], {
     LC_ALL: "C",
     SOURCE_REF: "${{ inputs.source-ref }}",
     AUTOMATION_REF: "${{ inputs.automation-ref || job.workflow_sha }}",
   });
-  assert.deepEqual(findStep(steps, "id", "evidence").env, {
+  assert.deepEqual(findStep(steps, "id", "evidence")["env"], {
     GH_TOKEN: "${{ github.token }}",
     SOURCE_REF: "${{ inputs.source-ref }}",
     RELEASE_SOURCE: "${{ inputs.release-source }}",
@@ -314,7 +321,7 @@ await test("release coverage maps evidence inputs and rejects malformed checkout
 
   using fixture = mkdtempDisposableSync(join(tmpdir(), "npm-release-coverage-"));
   const env = {
-    LC_ALL: string(readRecord(guard.env).LC_ALL),
+    LC_ALL: string(readRecord(guard["env"])["LC_ALL"]),
     SOURCE_REF: source,
     AUTOMATION_REF: automation,
   };
@@ -337,27 +344,39 @@ await test("release workflows serialize publishing with least-privilege permissi
   })) {
     const release = workflow(name);
     const publish = job(release, "publish");
-    assert.equal(release.concurrency, undefined);
-    assert.deepEqual(publish.concurrency, {
+    assert.equal(release["concurrency"], undefined);
+    assert.deepEqual(publish["concurrency"], {
       group: "npm-publish-${{ github.repository }}",
       "cancel-in-progress": false,
     });
-    assert.deepEqual(publish.environment, { name: "npm", url: runUrl });
-    assert.deepEqual(publish.permissions, {
+    assert.deepEqual(publish["environment"], { name: "npm", url: runUrl });
+    assert.deepEqual(publish["permissions"], {
       ...(qualified === "true" ? { actions: "read" } : {}),
       contents: "write",
       "id-token": "write",
     });
     assert.equal(publish["timeout-minutes"], 25);
-    const steps = records(publish.steps);
+    const steps = records(publish["steps"]);
     const checkouts = uses(steps, "actions/checkout");
     assert.deepEqual(
-      checkouts.map((checkout) => readRecord(checkout.with)["persist-credentials"]),
+      checkouts.map((checkout) => readRecord(checkout["with"])["persist-credentials"]),
       [false],
     );
     const action = findStep(steps, "uses", "./automation/.github/actions/npm-publish");
-    assert.equal(readRecord(action.with).qualified, qualified);
+    assert.equal(readRecord(action["with"])["qualified"], qualified);
+    assert.equal(
+      readFileSync(join(repoRoot, `.github/workflows/${name}.yml`), "utf8").includes(
+        "NPM_BOOTSTRAP_TOKEN",
+      ),
+      false,
+    );
   }
+  assert.equal(
+    readFileSync(join(repoRoot, ".github/actions/npm-publish/action.yml"), "utf8").includes(
+      "NPM_BOOTSTRAP_TOKEN",
+    ),
+    false,
+  );
 });
 
 for (const { label, steps, name, build = false } of [
@@ -410,7 +429,7 @@ fi
         NPM_VERSION_FILE: versionFile,
         GITHUB_ACTION_PATH: actionPath,
         npm_config_ignore_scripts: string(
-          readRecord(step.env ?? {}).npm_config_ignore_scripts ?? "",
+          readRecord(step["env"] ?? {})["npm_config_ignore_scripts"] ?? "",
         ),
       });
     };

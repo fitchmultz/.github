@@ -1,5 +1,6 @@
 import fleet from "../fleet.json" with { type: "json" };
-import { fleetLanes, readRecord, records, runnerPlatform, string } from "../scripts/common.mjs";
+import { fleetLanes, runnerPlatform } from "../scripts/fleet.mjs";
+import { readRecord, records, string } from "../scripts/validation.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -203,17 +204,17 @@ function runCanary(options = {}) {
     );
     /** @type {RecordedCall[]} */
     const calls = records(JSON.parse(readFileSync(callsFile, "utf8"))).map((call) => {
-      const rawHeaders = readRecord(call.headers);
+      const rawHeaders = readRecord(call["headers"]);
       /** @type {Record<string, string>} */
       const headers = {};
       for (const [key, value] of Object.entries(rawHeaders)) {
         headers[key] = string(value);
       }
       return {
-        url: string(call.url),
-        method: string(call.method),
+        url: string(call["url"]),
+        method: string(call["method"]),
         headers,
-        body: call.body,
+        body: call["body"],
       };
     });
     return { result, calls };
@@ -991,10 +992,10 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
         ["POST", "PATCH"],
       );
       assert.match(
-        string(readRecord(mutations[0]?.body).body),
+        string(readRecord(mutations[0]?.body)["body"]),
         /not as a passing compatibility check/,
       );
-      assert.match(string(readRecord(mutations[0]?.body).body), /actions\/runs\/123/);
+      assert.match(string(readRecord(mutations[0]?.body)["body"]), /actions\/runs\/123/);
       assert.deepEqual(readRecord(mutations[1]?.body), {
         state: "closed",
         state_reason: "not_planned",
@@ -1008,11 +1009,11 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
     const infrastructure = calls.find((call) => call.url.endsWith("/issues/130"));
     const infraBody = readRecord(infrastructure?.body);
     assert.equal(
-      infraBody.state,
+      infraBody["state"],
       "open",
       "a failed run still reports missing evidence as infrastructure",
     );
-    assert.match(string(infraBody.body), diagnostic);
+    assert.match(string(infraBody["body"]), diagnostic);
     if (mayRetire) {
       assert.match(result.stdout, /RETIRED Pi compatibility: pi-local-agents-only \(#96\)/);
       assert.match(result.stdout, /RETIRED Pi compatibility: pi-edit-session-in-place \(#97\)/);
@@ -1047,8 +1048,8 @@ await test("only full canaries maintain fleet trackers and retire removed entrie
       .map((call) => [
         call.method,
         call.url,
-        readRecord(call.body).state,
-        readRecord(call.body).state_reason,
+        readRecord(call.body)["state"],
+        readRecord(call.body)["state_reason"],
       ]),
     [
       [
@@ -1076,13 +1077,13 @@ await test("complete passing artifacts do not hide a cancelled or skipped fleet 
     assert.equal(result.status, 0, result.stderr);
     const writes = calls.filter(({ method }) => method !== "GET");
     assert.deepEqual(
-      writes.map(({ url, body }) => [url, readRecord(body).state]),
+      writes.map(({ url, body }) => [url, readRecord(body)["state"]]),
       [
         ["https://api.github.com/repos/fitchmultz/.github/issues/131", "closed"],
         ["https://api.github.com/repos/fitchmultz/.github/issues/130", "open"],
       ],
     );
-    const infraBody = string(readRecord(writes[1]?.body).body);
+    const infraBody = string(readRecord(writes[1]?.body)["body"]);
     assert.ok(infraBody.includes(`Qualification result: ${conclusion}.`));
     assert.doesNotMatch(infraBody, /Incomplete or inconsistent source evidence:/);
   }
@@ -1133,8 +1134,8 @@ await test("integration covers 100-item pagination, PR filtering, duplicate supe
   ]);
   for (const call of calls) {
     assert.equal(call.headers["x-github-api-version"], "2022-11-28");
-    assert.equal(call.headers.accept, "application/vnd.github+json");
-    assert.equal(call.headers.authorization, "Bearer fixture-only");
+    assert.equal(call.headers["accept"], "application/vnd.github+json");
+    assert.equal(call.headers["authorization"], "Bearer fixture-only");
     if (call.method === "GET") {
       assert.equal(call.headers["content-type"], undefined);
     } else {
@@ -1150,9 +1151,9 @@ await test("integration covers 100-item pagination, PR filtering, duplicate supe
       ["PATCH", "https://api.github.com/repos/fitchmultz/.github/issues/100"],
     ],
   );
-  assert.equal(readRecord(writes[0]?.body).state, "closed");
-  assert.equal(readRecord(writes[0]?.body).state_reason, "completed");
-  assert.match(string(readRecord(writes[1]?.body).body), /Superseded by #131/);
+  assert.equal(readRecord(writes[0]?.body)["state"], "closed");
+  assert.equal(readRecord(writes[0]?.body)["state_reason"], "completed");
+  assert.match(string(readRecord(writes[1]?.body)["body"]), /Superseded by #131/);
   assert.deepEqual(readRecord(writes[2]?.body), {
     state: "closed",
     state_reason: "not_planned",
@@ -1172,11 +1173,11 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   assert.equal(createdInfra.length, 1);
   assert.equal(createdInfra[0]?.url, "https://api.github.com/repos/fitchmultz/.github/issues");
   assert.equal(
-    readRecord(createdInfra[0].body).title,
+    readRecord(createdInfra[0].body)["title"],
     "Pi compatibility: fleet qualification infrastructure",
   );
   assert.match(
-    string(readRecord(createdInfra[0].body).body),
+    string(readRecord(createdInfra[0].body)["body"]),
     /Incomplete or inconsistent source evidence:/,
   );
 
@@ -1189,7 +1190,7 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   assert.equal(infraReopen.result.status, 0, infraReopen.result.stderr);
   const reopenedInfra = infraReopen.calls.find((call) => call.url.endsWith("/issues/130"));
   assert.equal(reopenedInfra?.method, "PATCH");
-  assert.equal(readRecord(reopenedInfra.body).state, "open");
+  assert.equal(readRecord(reopenedInfra.body)["state"], "open");
   assert.ok(!("state_reason" in readRecord(reopenedInfra.body)));
 
   // 3. Close open infrastructure issue when a package failed but ALL fleet evidence is complete.
@@ -1207,10 +1208,10 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   assert.equal(completeFailedPkg.result.status, 0, completeFailedPkg.result.stderr);
   const closedInfra = completeFailedPkg.calls.find((call) => call.url.endsWith("/issues/130"));
   assert.equal(closedInfra?.method, "PATCH");
-  assert.equal(readRecord(closedInfra.body).state, "closed");
-  assert.equal(readRecord(closedInfra.body).state_reason, "completed");
+  assert.equal(readRecord(closedInfra.body)["state"], "closed");
+  assert.equal(readRecord(closedInfra.body)["state_reason"], "completed");
   assert.doesNotMatch(
-    string(readRecord(closedInfra.body).body),
+    string(readRecord(closedInfra.body)["body"]),
     /Incomplete or inconsistent source evidence:/,
   );
   const supersededInfra = completeFailedPkg.calls.filter(({ url }) =>
@@ -1221,15 +1222,15 @@ await test("integration covers infrastructure open, reopen, close on complete fa
     ["POST", "PATCH"],
   );
   assert.match(
-    string(readRecord(supersededInfra[0]?.body).body),
+    string(readRecord(supersededInfra[0]?.body)["body"]),
     /Superseded by #130, which now tracks this report across all hosts\./,
   );
   assert.deepEqual(supersededInfra[1]?.body, { state: "closed", state_reason: "not_planned" });
   const reopenedPkg = completeFailedPkg.calls.find((call) => call.url.endsWith("/issues/131"));
   assert.equal(reopenedPkg?.method, "PATCH");
-  assert.equal(readRecord(reopenedPkg.body).state, "open");
+  assert.equal(readRecord(reopenedPkg.body)["state"], "open");
   assert.ok(!("state_reason" in readRecord(reopenedPkg.body)));
-  assert.match(string(readRecord(reopenedPkg.body).body), /seeded failure/);
+  assert.match(string(readRecord(reopenedPkg.body)["body"]), /seeded failure/);
 
   // 3b. Reopen closed infrastructure issue when a package fails AND another repo has missing evidence.
   const partialFailedFleet = fullFleetArtifacts("pi-fitch-kit").filter(
@@ -1250,17 +1251,17 @@ await test("integration covers infrastructure open, reopen, close on complete fa
     call.url.endsWith("/issues/130"),
   );
   assert.equal(reopenedInfraWithPkgFail?.method, "PATCH");
-  assert.equal(readRecord(reopenedInfraWithPkgFail.body).state, "open");
+  assert.equal(readRecord(reopenedInfraWithPkgFail.body)["state"], "open");
   assert.ok(!("state_reason" in readRecord(reopenedInfraWithPkgFail.body)));
   assert.match(
-    string(readRecord(reopenedInfraWithPkgFail.body).body),
+    string(readRecord(reopenedInfraWithPkgFail.body)["body"]),
     /Incomplete or inconsistent source evidence: macuse\./,
   );
   const reopenedFailedPkg = failedWithIncomplete.calls.find((call) =>
     call.url.endsWith("/issues/131"),
   );
   assert.equal(reopenedFailedPkg?.method, "PATCH");
-  assert.equal(readRecord(reopenedFailedPkg.body).state, "open");
+  assert.equal(readRecord(reopenedFailedPkg.body)["state"], "open");
 
   // 4. Create new repo tracker via POST when a package fails with no existing tracker.
   const createPkg = runCanary({
@@ -1276,7 +1277,7 @@ await test("integration covers infrastructure open, reopen, close on complete fa
   const postedPkg = createPkg.calls.filter((call) => call.method === "POST");
   assert.equal(postedPkg.length, 1);
   assert.equal(postedPkg[0]?.url, "https://api.github.com/repos/fitchmultz/.github/issues");
-  assert.equal(readRecord(postedPkg[0].body).title, "Pi compatibility: pi-fitch-kit");
+  assert.equal(readRecord(postedPkg[0].body)["title"], "Pi compatibility: pi-fitch-kit");
 
   // 5. Full-fleet success closes open infrastructure and repo trackers with completed reason.
   const fullSuccess = runCanary({
@@ -1295,8 +1296,8 @@ await test("integration covers infrastructure open, reopen, close on complete fa
     successWrites.map((call) => [
       call.method,
       call.url,
-      readRecord(call.body).state,
-      readRecord(call.body).state_reason,
+      readRecord(call.body)["state"],
+      readRecord(call.body)["state_reason"],
     ]),
     [
       [
@@ -1342,9 +1343,9 @@ await test("a failed repo supersedes duplicates only when its evidence is comple
           : []),
       ],
     );
-    assert.equal(readRecord(writes[0]?.body).state, "open");
+    assert.equal(readRecord(writes[0]?.body)["state"], "open");
     if (complete) {
-      assert.match(string(readRecord(writes[1]?.body).body), /Superseded by #131/);
+      assert.match(string(readRecord(writes[1]?.body)["body"]), /Superseded by #131/);
       assert.deepEqual(writes[2]?.body, { state: "closed", state_reason: "not_planned" });
     }
   }
@@ -1486,7 +1487,7 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
       (call) =>
         call.method === "PATCH" &&
         call.url.endsWith("/issues/131") &&
-        readRecord(call.body).state === "closed",
+        readRecord(call.body)["state"] === "closed",
     ),
   );
 
@@ -1691,7 +1692,7 @@ await test("canary selection deduplicates known repos but rejects unknown and em
     writes.map(({ method }) => method),
     ["POST"],
   );
-  assert.equal(readRecord(writes[0]?.body).title, "Pi compatibility: pi-fitch-kit");
+  assert.equal(readRecord(writes[0]?.body)["title"], "Pi compatibility: pi-fitch-kit");
 });
 
 await test("integration fails closed on unknown repos, invalid CLI args, invalid issue numbers and API errors", () => {

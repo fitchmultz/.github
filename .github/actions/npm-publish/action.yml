@@ -19,15 +19,13 @@ inputs:
   tag-token:
     required: true
     description: Current repository App token for creating the tag reference
-  bootstrap-token:
-    required: false
-    description: Environment-only token for a first scoped publication
 runs:
   using: composite
   steps:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '26'
+        check-latest: true
         package-manager-cache: false
     - name: Use the reviewed publishing npm
       shell: bash
@@ -65,7 +63,6 @@ runs:
       env:
         RELEASE_TAG_TOKEN: ${{ inputs.tag-token }}
         GH_TOKEN: ${{ github.token }}
-        NPM_BOOTSTRAP_TOKEN: ${{ inputs.bootstrap-token }}
         SOURCE_REF: ${{ inputs.source-ref }}
         RELEASE_SOURCE: ${{ inputs.release-source }}
         OFFICIAL_VERSION: ${{ inputs.official-version }}

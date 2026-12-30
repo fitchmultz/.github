@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+os="$(uname -s)"
+if [[ "$os" != Linux ]]; then
+  printf 'install-baseline-tools.sh requires Linux (found %s); run it on a Linux runner.\n' "$os" >&2
+  exit 1
+fi
+
 arch="$(uname -m)"
 case "$arch" in
   x86_64|amd64)
@@ -62,6 +68,7 @@ validate_output_file GITHUB_PATH "${GITHUB_PATH:-}"
 directory="$(mktemp -d "${RUNNER_TEMP%/}/baseline.XXXXXXXX")"
 download=
 cleanup() {
+  trap - EXIT INT TERM HUP
   if [[ -n "$download" ]]; then
     kill "$download" 2>/dev/null || true
     wait "$download" 2>/dev/null || true

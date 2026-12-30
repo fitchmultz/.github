@@ -7,19 +7,21 @@ import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
+import { fleetLanes } from "./fleet.mjs";
 import {
   appendGitHubOutput,
-  fleetLanes,
-  FULL_SHA_PATTERN,
   GITHUB_API_VERSION,
   githubHeaders,
+  parseJsonResponse,
+} from "./github-actions.mjs";
+import {
+  FULL_SHA_PATTERN,
   isPositiveSafeInteger,
   isRecord,
-  parseJsonResponse,
   present,
   readRecord,
   records,
-} from "./common.mjs";
+} from "./validation.mjs";
 import { isStableVersion, newer, versionParts } from "./npm-release-core.mjs";
 import { git } from "./npm-version-files.mjs";
 import { isVersionCommit } from "./npm-version.mjs";
@@ -62,10 +64,10 @@ function failed(reason, error) {
   const detail = error instanceof Error ? error.message : "Unknown error";
   const context =
     (cause instanceof Error || isRecord(cause)) && present(cause.name)
-      ? ` (cause: ${cause.name}${"code" in cause && present(cause.code) ? `, ${cause.code}` : ""})`
+      ? ` (cause: ${cause.name}${"code" in cause && present(cause["code"]) ? `, ${cause["code"]}` : ""})`
       : "";
   const message = stripVTControlCharacters(`${detail}${context}`);
-  const token = process.env.GH_TOKEN;
+  const token = process.env["GH_TOKEN"];
   const safe = present(token) ? message.replaceAll(token, "[redacted]") : message;
   console.error(`${reason}: ${oneLine(safe)}`);
   return { covered: false, reason };
@@ -82,7 +84,7 @@ function parseJson(text, label) {
 
 /** @param {unknown} lane @returns {lane is Lane} */
 function isLane(lane) {
-  return isRecord(lane) && present(lane.os) && present(lane.host) && present(lane.node);
+  return isRecord(lane) && present(lane["os"]) && present(lane["host"]) && present(lane["node"]);
 }
 
 /** @param {string} repository @param {string|undefined} requiredLanes @returns {Lane[]} */
@@ -144,14 +146,17 @@ function manifest(source, at, file) {
 
 /** @param {Plan} plan @param {string} parent @param {Api} api @returns {Promise<boolean>} */
 async function verifiedBump({ source, sourceRef, releaseSource }, parent, api) {
-  const current = manifest(source, sourceRef, "package.json").version;
+  const current = manifest(source, sourceRef, "package.json")["version"];
   assert.ok(isStableVersion(current), "The bump version must be a stable x.y.z version");
-  const previous = manifest(source, parent, "package.json").version;
+  const previous = manifest(source, parent, "package.json")["version"];
   const lock = manifest(source, sourceRef, "package-lock.json");
   if (current === previous || (isStableVersion(previous) && !newer(current, previous))) {
     return false;
   }
-  if (lock.version !== current || readRecord(readRecord(lock.packages)[""]).version !== current) {
+  if (
+    lock["version"] !== current ||
+    readRecord(readRecord(lock["packages"])[""])["version"] !== current
+  ) {
     return false;
   }
   const commit = {
@@ -206,18 +211,18 @@ export async function releaseCoverage(plan, api, receiptFor) {
 /** @param {Record<string,unknown>} pr @param {string} repository @param {string} parent @returns {string|undefined} */
 function mergedHead(pr, repository, parent) {
   if (
-    !present(pr.merged_at) ||
-    pr.merge_commit_sha !== parent ||
-    !isRecord(pr.base) ||
-    pr.base.ref !== "main"
+    !present(pr["merged_at"]) ||
+    pr["merge_commit_sha"] !== parent ||
+    !isRecord(pr["base"]) ||
+    pr["base"]["ref"] !== "main"
   ) {
     return;
   }
-  const fullName = isRecord(pr.base.repo) ? pr.base.repo.full_name : undefined;
+  const fullName = isRecord(pr["base"]["repo"]) ? pr["base"]["repo"]["full_name"] : undefined;
   if (!present(fullName) || fullName.toLowerCase() !== repository.toLowerCase()) {
     return;
   }
-  const head = isRecord(pr.head) ? pr.head.sha : undefined;
+  const head = isRecord(pr["head"]) ? pr["head"]["sha"] : undefined;
   return isSha(head) ? head : undefined;
 }
 
@@ -258,7 +263,7 @@ function mismatches(receipt, expected, lanes) {
       fields.push(key);
     }
   }
-  const actual = receipt.lanes;
+  const actual = receipt["lanes"];
   if (
     !Array.isArray(actual) ||
     !actual.every(isLane) ||
@@ -272,12 +277,12 @@ function mismatches(receipt, expected, lanes) {
 /** @param {Record<string,unknown>} run @param {string} workflowPath @param {string} prHead @returns {run is Record<string,unknown> & {id:number}} */
 function isMatchingRun(run, workflowPath, prHead) {
   return (
-    run.event === "pull_request" &&
-    run.status === "completed" &&
-    run.conclusion === "success" &&
-    run.path === workflowPath &&
-    run.head_sha === prHead &&
-    isPositiveSafeInteger(run.id)
+    run["event"] === "pull_request" &&
+    run["status"] === "completed" &&
+    run["conclusion"] === "success" &&
+    run["path"] === workflowPath &&
+    run["head_sha"] === prHead &&
+    isPositiveSafeInteger(run["id"])
   );
 }
 
@@ -314,8 +319,8 @@ async function findHeadReceipt({ workflowPath, lanes }, expected, api, receiptFo
   let total = 0;
   for (let page = 1; page <= maxPages; page++) {
     const response = readRecord(await api(pageQuery(query, page)));
-    const runs = records(response.workflow_runs);
-    total = Math.max(total, totalCount(response.total_count));
+    const runs = records(response["workflow_runs"]);
+    total = Math.max(total, totalCount(response["total_count"]));
     inspected += runs.length;
     for (const run of runs) {
       if (
@@ -367,7 +372,20 @@ async function findReceipt(inputs, merged, evidence, api, receiptFor) {
 
 /** @param {string} repository */
 function githubApi(repository) {
-  const base = defaulted(process.env.GITHUB_API_URL, "https://api.github.com").replace(/\/+$/, "");
+  const base = defaulted(process.env["GITHUB_API_URL"], "https://api.github.com").replace(
+    /\/+$/,
+    "",
+  );
+  const parsedBase = URL.parse(base);
+  assert.ok(
+    parsedBase !== null &&
+      parsedBase.protocol === "https:" &&
+      parsedBase.username === "" &&
+      parsedBase.password === "" &&
+      parsedBase.search === "" &&
+      parsedBase.hash === "",
+    "GITHUB_API_URL must be an HTTPS URL without credentials",
+  );
   const headers = { ...githubHeaders(), "X-GitHub-Api-Version": GITHUB_API_VERSION };
   const url = (/** @type {string} */ path) => `${base}/repos/${repository}/${path}`;
   /** @type {GitHubRequest} */
@@ -404,24 +422,24 @@ async function latestArtifact(api, runId, name) {
   let complete = false;
   for (let page = 1; page <= maxPages; page++) {
     const response = readRecord(await api(pageQuery(query, page)));
-    const artifacts = records(response.artifacts);
-    total = Math.max(total, totalCount(response.total_count));
+    const artifacts = records(response["artifacts"]);
+    total = Math.max(total, totalCount(response["total_count"]));
     inspected += artifacts.length;
     for (const artifact of artifacts) {
-      if (artifact.name !== name || artifact.expired === true) {
+      if (artifact["name"] !== name || artifact["expired"] === true) {
         continue;
       }
-      const createdAt = present(artifact.created_at) ? Date.parse(artifact.created_at) : NaN;
+      const createdAt = present(artifact["created_at"]) ? Date.parse(artifact["created_at"]) : NaN;
       assert.ok(
-        isPositiveSafeInteger(artifact.id) && Number.isFinite(createdAt),
+        isPositiveSafeInteger(artifact["id"]) && Number.isFinite(createdAt),
         "Invalid qualification artifact metadata",
       );
       if (
         newest === undefined ||
         createdAt > newest.createdAt ||
-        (createdAt === newest.createdAt && artifact.id > newest.id)
+        (createdAt === newest.createdAt && artifact["id"] > newest.id)
       ) {
-        newest = { id: artifact.id, createdAt };
+        newest = { id: artifact["id"], createdAt };
       }
     }
     if (artifacts.length < pageSize || (total > 0 && inspected === total)) {
@@ -515,24 +533,24 @@ async function downloadReceipt(request, api, id, name) {
   return parseJson(unzip(["-p", zip, receiptFile]), "Qualification receipt");
 }
 
-if (import.meta.main) {
+async function main() {
   const env = process.env;
-  const repository = env.GITHUB_REPOSITORY ?? "";
-  const receiptName = defaulted(env.RECEIPT_NAME, defaultReceiptName);
+  const repository = env["GITHUB_REPOSITORY"] ?? "";
+  const receiptName = defaulted(env["RECEIPT_NAME"], defaultReceiptName);
   const { request, api } = githubApi(repository);
   const result = await releaseCoverage(
     {
       source: "extension",
       repository,
-      sourceRef: env.SOURCE_REF ?? "",
-      releaseSource: env.RELEASE_SOURCE ?? "",
-      officialVersion: env.OFFICIAL_VERSION ?? "",
-      forkRef: env.FORK_REF ?? "",
-      automationRef: env.AUTOMATION_REF ?? "",
-      workflowPath: env.WORKFLOW_PATH,
-      requiredLanes: env.REQUIRED_LANES,
+      sourceRef: env["SOURCE_REF"] ?? "",
+      releaseSource: env["RELEASE_SOURCE"] ?? "",
+      officialVersion: env["OFFICIAL_VERSION"] ?? "",
+      forkRef: env["FORK_REF"] ?? "",
+      automationRef: env["AUTOMATION_REF"] ?? "",
+      workflowPath: env["WORKFLOW_PATH"],
+      requiredLanes: env["REQUIRED_LANES"],
       receiptName,
-      extraJson: env.EXTRA_JSON,
+      extraJson: env["EXTRA_JSON"],
     },
     api,
     (id) => downloadReceipt(request, api, id, receiptName),
@@ -540,4 +558,16 @@ if (import.meta.main) {
   const reason = oneLine(result.reason);
   console.log(reason);
   appendGitHubOutput({ covered: result.covered, reason }, env);
+}
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const token = process.env["GH_TOKEN"];
+    const safe = present(token) ? detail.replaceAll(token, "[redacted]") : detail;
+    console.error(oneLine(stripVTControlCharacters(safe)));
+    process.exitCode = 1;
+  }
 }

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       source-ref:
-        description: Fleet source ref (empty uses the configured rollout ref or main)
+        description: Fleet source ref (empty uses main)
         type: string
         default: ''
       fork-ref:
@@ -39,6 +39,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - id: scope
         env:
@@ -65,6 +66,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - run: &reviewed-npm |
           PM="$(node <<'JS'
@@ -98,7 +100,7 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { join } from 'node:path';
-          import { isolatedEnvironment } from './scripts/common.mjs';
+          import { isolatedEnvironment } from './scripts/workspace.mjs';
           import { prepareHost } from './scripts/hosts.mjs';
           const root = process.env.RUNNER_TEMP;
           await prepareHost(join(root, 'test-host'), 'official', process.env.OFFICIAL_VERSION, isolatedEnvironment(join(root, 'profile')));
@@ -128,6 +130,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           cache: npm
       - run: *reviewed-npm
       - id: deps
@@ -139,7 +142,11 @@ jobs:
         with:
           version: '12.31.0'
       - name: Check shell scripts, composite actions, workflows and strict JS and TS quality
-        run: node scripts/check-baseline.mjs
+        run: |
+          command -v shellcheck >/dev/null
+          node scripts/check-baseline.mjs
+      - run: npm run check:size
+      - run: npm run check:waivers
       - name: Test the quality policy and fork packing
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs test/pack-fork.test.mjs test/npm-release-workflows.config.mjs
@@ -154,9 +161,7 @@ jobs:
       official-version: ${{ needs.hosts.outputs.official-version }}
       official-installer-sha256: ${{ needs.hosts.outputs.official-installer-sha256 }}
       fork-ref: ${{ needs.hosts.outputs.fork-ref }}
-      # During the initial cross-repository PR rollout, this variable selects the candidate branches.
-      # Clear it once those branches have merged; normal operation always qualifies main.
-      source-ref: ${{ inputs.source-ref || vars.PI_COMPATIBILITY_SOURCE_REF || 'main' }}
+      source-ref: ${{ inputs.source-ref || 'main' }}
 
   automation:
     if: ${{ !cancelled() }}
@@ -170,6 +175,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          check-latest: true
           package-manager-cache: false
       - env:
           SCOPE: ${{ needs.scope.result }}

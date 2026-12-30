@@ -11,16 +11,10 @@ import {
   resolve,
   sep,
 } from "node:path";
-import {
-  isRecord,
-  readObject,
-  readRecord,
-  readArray,
-  sha512Sri,
-  string,
-  run,
-  stageSource,
-} from "./common.mjs";
+import { readObject, sha512Sri } from "./json-io.mjs";
+import { run, runAsync } from "./process.mjs";
+import { isRecord, readArray, readRecord, string } from "./validation.mjs";
+import { stageSource } from "./workspace.mjs";
 import { selectDevelopmentHost } from "./hosts.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 
@@ -45,7 +39,7 @@ export function changelogFragment(path) {
 // Match only paths supplied by the checkout, Git tree, or archive. Never use a declaration as a filesystem path.
 /** @param {Record<string,unknown>} manifest @param {()=>Iterable<string>} paths */
 export function pluginFiles(manifest, paths) {
-  const plugins = isRecord(manifest.chord) ? manifest.chord.plugins : undefined;
+  const plugins = isRecord(manifest["chord"]) ? manifest["chord"]["plugins"] : undefined;
   if (!Array.isArray(plugins)) {
     return [];
   }
@@ -91,7 +85,7 @@ export function pluginVersion(text) {
     if (JSON.parse(token) === version) {
       const prefix = text.slice(0, index);
       const suffix = text.slice(index + token.length);
-      if (readRecord(JSON.parse(prefix + JSON.stringify(probe) + suffix)).version === probe) {
+      if (readRecord(JSON.parse(prefix + JSON.stringify(probe) + suffix))["version"] === probe) {
         return { version, prefix, suffix };
       }
     }
@@ -116,9 +110,15 @@ export function previousPluginVersion(text) {
  * Stages `source`, a clean checkout of the commit to release, in `development` and builds it the way every release
  * candidate is built: imports and types resolve from the prepared `official` host, and the locked dependencies
  * that `npm pack` bundles are installed after the build. Package commands receive only `env`.
+ * @param {string} source
+ * @param {string} development
+ * @param {import("./hosts.mjs").HostIdentity} official
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ signal?: AbortSignal | undefined }} [options]
  */
-/** @param {string} source @param {string} development @param {import("./hosts.mjs").HostIdentity} official @param {NodeJS.ProcessEnv} env */
-export function buildPackage(source, development, official, env) {
+export async function buildPackage(source, development, official, env, options = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
   stageSource(source, development);
   const npmrc = join(development, ".npmrc");
   const npmrcStat = lstatSync(npmrc, { throwIfNoEntry: false });
@@ -131,11 +131,12 @@ export function buildPackage(source, development, official, env) {
       "Project npm configuration must not contain credentials",
     );
   }
-  run("npm", ["ci", "--ignore-scripts", "--dry-run"], { cwd: development, env });
-  selectDevelopmentHost(development, official, env);
-  run("npm", ["run", "build", "--if-present"], { cwd: development, env });
+  const runOptions = { cwd: development, env, ...(signal === undefined ? {} : { signal }) };
+  await runAsync("npm", ["ci", "--ignore-scripts", "--dry-run"], runOptions);
+  await selectDevelopmentHost(development, official, env, options);
+  await runAsync("npm", ["run", "build", "--if-present"], runOptions);
   // Pack reviewed bundled dependencies, retaining the output compiled against the selected latest SDK.
-  run("npm", ["ci", "--ignore-scripts"], { cwd: development, env });
+  await runAsync("npm", ["ci", "--ignore-scripts"], runOptions);
 }
 
 /** Packs the built `development` directory into `destination` and returns npm's record of the one tarball. */
@@ -170,8 +171,8 @@ export function packPackage(development, destination, env, { ignoreScripts = tru
     return packResult(packedJson);
   } catch (error) {
     for (const rejected of packEntries(packedJson)) {
-      if (isRecord(rejected) && isTarballBasename(rejected.filename)) {
-        rmSync(resolve(development, destination, rejected.filename), { force: true });
+      if (isRecord(rejected) && isTarballBasename(rejected["filename"])) {
+        rmSync(resolve(development, destination, rejected["filename"]), { force: true });
       }
     }
     throw error;
@@ -204,9 +205,9 @@ export function packResult(value) {
   const result = readRecord(results[0]);
   const { filename } = result;
   assert.ok(isTarballBasename(filename), "Expected a tarball basename");
-  const files = readArray(result.files);
+  const files = readArray(result["files"]);
   for (const file of files) {
-    const path = string(readRecord(file).path);
+    const path = string(readRecord(file)["path"]);
     assert.ok(
       !/(^|\/)(\.git|\.pi|\.env[^/]*|\.npmrc|\.artifacts|\.debug|\.dogfood|\.DS_Store)(\/|$)/i.test(
         path,
@@ -215,11 +216,11 @@ export function packResult(value) {
     );
   }
   return {
-    name: string(result.name),
-    version: string(result.version),
+    name: string(result["name"]),
+    version: string(result["version"]),
     files,
     filename,
-    integrity: string(result.integrity),
+    integrity: string(result["integrity"]),
   };
 }
 
@@ -229,7 +230,7 @@ export function packResult(value) {
  */
 /** @param {Record<string,unknown>} published @param {string} directory */
 export async function publishedTarball(published, directory) {
-  const { tarball, integrity } = readRecord(published.dist ?? {});
+  const { tarball, integrity } = readRecord(published["dist"] ?? {});
   assert.ok(
     typeof tarball === "string" &&
       typeof integrity === "string" &&
@@ -373,19 +374,19 @@ function canonicalManifestValue(value) {
 /** @param {string} file */
 function installedManifest(file) {
   const manifest = readObject(file);
-  delete manifest.version;
-  delete manifest.devDependencies;
-  delete manifest.overrides;
-  delete manifest.packageManager;
-  delete manifest.devEngines;
-  if (isRecord(manifest.scripts)) {
+  delete manifest["version"];
+  delete manifest["devDependencies"];
+  delete manifest["overrides"];
+  delete manifest["packageManager"];
+  delete manifest["devEngines"];
+  if (isRecord(manifest["scripts"])) {
     const scripts = Object.fromEntries(
-      Object.entries(manifest.scripts).filter(([name]) => installScripts.has(name)),
+      Object.entries(manifest["scripts"]).filter(([name]) => installScripts.has(name)),
     );
     if (Object.keys(scripts).length === 0) {
-      delete manifest.scripts;
+      delete manifest["scripts"];
     } else {
-      manifest.scripts = scripts;
+      manifest["scripts"] = scripts;
     }
   }
   return JSON.stringify(
@@ -457,7 +458,7 @@ export function packageDifference(candidate, published, directory, env) {
   const plugins = new Set(pluginFiles(current, () => built.keys()));
   const versions =
     plugins.size > 0 && previous !== undefined
-      ? { candidate: current.version, published: readObject(previous.file).version }
+      ? { candidate: current["version"], published: readObject(previous.file)["version"] }
       : undefined;
   for (const path of [...new Set([...built.keys(), ...released.keys()])].sort()) {
     if (path === "CHANGELOG.md" || /^changelog\.d\/[^/]+\.md$/i.test(path)) {

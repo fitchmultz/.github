@@ -1,21 +1,16 @@
-import {
-  isRecord,
-  readObject,
-  readRecord,
-  readArray,
-  records,
-  string,
-} from "../../scripts/common.mjs";
+import { readObject } from "../../scripts/json-io.mjs";
+import { isRecord, readArray, readRecord, records, string } from "../../scripts/validation.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = () => readObject(string(process.env.FAKE_GITHUB_STATE));
+const state = () => readObject(string(process.env["FAKE_GITHUB_STATE"]));
 /** @param {unknown} data */
-const save = (data) => writeFileSync(string(process.env.FAKE_GITHUB_STATE), JSON.stringify(data));
-const remote = () => string(process.env.FAKE_GITHUB_REMOTE);
+const save = (data) =>
+  writeFileSync(string(process.env["FAKE_GITHUB_STATE"]), JSON.stringify(data));
+const remote = () => string(process.env["FAKE_GITHUB_REMOTE"]);
 const objectSha = /^[a-f0-9]{40}$/;
 /** @param {string[]} args @param {{env?:NodeJS.ProcessEnv,input?:string|Buffer}} [options] */
 const git = (args, options = {}) =>
@@ -32,8 +27,10 @@ function buildTree(baseTree, entries) {
     const index = records(entries)
       .map((entry) => {
         const object =
-          entry.sha === null ? `0 ${"0".repeat(40)}` : `${string(entry.mode)} ${string(entry.sha)}`;
-        return `${object}\t${string(entry.path)}\0`;
+          entry["sha"] === null
+            ? `0 ${"0".repeat(40)}`
+            : `${string(entry["mode"])} ${string(entry["sha"])}`;
+        return `${object}\t${string(entry["path"])}\0`;
       })
       .join("");
     git(["update-index", "-z", "--index-info"], { env, input: index });
@@ -67,7 +64,7 @@ globalThis.fetch = async (input, options = {}) => {
   const url = new URL(input instanceof Request ? input.url : input);
   const data = state();
   const method = options.method ?? "GET";
-  const official = isRecord(data.officialHost) ? data.officialHost[url.href] : undefined;
+  const official = isRecord(data["officialHost"]) ? data["officialHost"][url.href] : undefined;
   if (typeof official === "string") {
     assert.equal(method, "GET");
     return new Response(official);
@@ -76,20 +73,20 @@ globalThis.fetch = async (input, options = {}) => {
     assert.equal(method, "GET");
     assert.equal(new Headers(options.headers).has("Authorization"), false);
     assert.ok(options.signal instanceof AbortSignal, "npm requests require an attempt timeout");
-    if (url.pathname.endsWith(".tgz") && typeof data.tarballPath === "string") {
-      return new Response(readFileSync(data.tarballPath));
+    if (url.pathname.endsWith(".tgz") && typeof data["tarballPath"] === "string") {
+      return new Response(readFileSync(data["tarballPath"]));
     }
-    return typeof data.invalidNpmJson === "string"
-      ? new Response(data.invalidNpmJson)
-      : json(data.registry);
+    return typeof data["invalidNpmJson"] === "string"
+      ? new Response(data["invalidNpmJson"])
+      : json(data["registry"]);
   }
   if (url.hostname !== "api.github.com") {
     throw new Error(`Unexpected host: ${url.href}`);
   }
   if (method !== "GET") {
-    appendFileSync(string(process.env.FAKE_GITHUB_LOG), `${method} ${url.pathname}\n`);
+    appendFileSync(string(process.env["FAKE_GITHUB_LOG"]), `${method} ${url.pathname}\n`);
   }
-  const prefix = `/repos/${string(process.env.GITHUB_REPOSITORY)}/`;
+  const prefix = `/repos/${string(process.env["GITHUB_REPOSITORY"])}/`;
   if (!url.pathname.startsWith(prefix)) {
     throw new Error(`Unexpected GitHub path: ${url.href}`);
   }
@@ -121,8 +118,8 @@ function verifyRequest(path, method, authorization) {
 function route(path, url, options, data) {
   if (/^commits\/[a-f0-9]{40}$/.test(path)) {
     const sha = path.split("/")[1];
-    const isBot = readArray(data.botCommits ?? []).includes(sha);
-    const verified = isBot && !readArray(data.unverifiedCommits ?? []).includes(sha);
+    const isBot = readArray(data["botCommits"] ?? []).includes(sha);
+    const verified = isBot && !readArray(data["unverifiedCommits"] ?? []).includes(sha);
     return json({
       sha,
       author: isBot
@@ -143,22 +140,25 @@ function route(path, url, options, data) {
 /** @param {Record<string,unknown>} data @param {NonNullable<Parameters<typeof fetch>[1]>} options */
 function updateMainRef(data, options) {
   assert.ok(options.signal instanceof AbortSignal, "GitHub ref writes require an attempt timeout");
-  if (isRecord(data.refUpdateError)) {
+  if (isRecord(data["refUpdateError"])) {
     const status =
-      typeof data.refUpdateError.status === "number" ? data.refUpdateError.status : 422;
-    if (typeof data.refUpdateError.text === "string") {
-      return new Response(data.refUpdateError.text, { status });
+      typeof data["refUpdateError"]["status"] === "number" ? data["refUpdateError"]["status"] : 422;
+    if (typeof data["refUpdateError"]["text"] === "string") {
+      return new Response(data["refUpdateError"]["text"], { status });
     }
-    return json(data.refUpdateError.body ?? { message: data.refUpdateError.message }, status);
+    return json(
+      data["refUpdateError"]["body"] ?? { message: data["refUpdateError"]["message"] },
+      status,
+    );
   }
   const body = readRecord(JSON.parse(string(options.body)));
-  const [note, ...remaining] = readArray(data.concurrentAdvances ?? []);
+  const [note, ...remaining] = readArray(data["concurrentAdvances"] ?? []);
   if (note !== undefined) {
-    data.concurrentAdvances = remaining;
+    data["concurrentAdvances"] = remaining;
     save(data);
     advanceConcurrently(string(note));
   }
-  const sha = string(body.sha);
+  const sha = string(body["sha"]);
   assert.match(sha, objectSha);
   const currentMain = git(["rev-parse", "--verify", "refs/heads/main"]);
   const ancestor = spawnSync(
@@ -171,7 +171,7 @@ function updateMainRef(data, options) {
   }
   assert.equal(ancestor.signal, null, ancestor.stderr);
   assert.ok(ancestor.status === 0 || ancestor.status === 1, ancestor.stderr);
-  if (body.force !== true && ancestor.status === 1) {
+  if (body["force"] !== true && ancestor.status === 1) {
     return json({ message: "Update is not a fast forward" }, 422);
   }
   git(["update-ref", "refs/heads/main", sha, currentMain]);
@@ -183,26 +183,26 @@ function gitWrite(path, options) {
   const data = state();
   if (path === "git/blobs" && options.method === "POST") {
     const body = readRecord(JSON.parse(string(options.body)));
-    assert.equal(body.encoding, "base64");
+    assert.equal(body["encoding"], "base64");
     const sha = git(["hash-object", "-w", "--stdin"], {
-      input: Buffer.from(string(body.content), "base64"),
+      input: Buffer.from(string(body["content"]), "base64"),
     });
     return json({ sha }, 201);
   }
   if (path === "git/trees" && options.method === "POST") {
     const body = readRecord(JSON.parse(string(options.body)));
-    const sha = buildTree(string(body.base_tree), body.tree);
-    return json({ sha: data.createdTreeSha ?? sha }, 201);
+    const sha = buildTree(string(body["base_tree"]), body["tree"]);
+    return json({ sha: data["createdTreeSha"] ?? sha }, 201);
   }
   if (path === "git/commits" && options.method === "POST") {
     const body = readRecord(JSON.parse(string(options.body)));
     const sha = git(
       [
         "commit-tree",
-        string(body.tree),
-        ...readArray(body.parents).flatMap((parent) => ["-p", string(parent)]),
+        string(body["tree"]),
+        ...readArray(body["parents"]).flatMap((parent) => ["-p", string(parent)]),
         "-m",
-        string(body.message),
+        string(body["message"]),
       ],
       {
         env: {
@@ -214,12 +214,12 @@ function gitWrite(path, options) {
         },
       },
     );
-    data.botCommits = [...readArray(data.botCommits ?? []), sha];
+    data["botCommits"] = [...readArray(data["botCommits"] ?? []), sha];
     save(data);
-    const verified = data.createdCommitVerified !== false;
+    const verified = data["createdCommitVerified"] !== false;
     return json(
       {
-        sha: data.createdCommitSha ?? sha,
+        sha: data["createdCommitSha"] ?? sha,
         verification: { verified, reason: verified ? "valid" : "unsigned" },
       },
       201,
@@ -233,7 +233,7 @@ function gitWrite(path, options) {
 /** @param {URL} url @param {Record<string,unknown>} data @param {unknown[]} items @param {string} [key] */
 function page(url, data, items, key) {
   const requested = Number(url.searchParams.get("per_page") ?? 30);
-  const size = Math.min(typeof data.pageSize === "number" ? data.pageSize : 100, requested);
+  const size = Math.min(typeof data["pageSize"] === "number" ? data["pageSize"] : 100, requested);
   const number = Number(url.searchParams.get("page") ?? 1);
   assert.ok(Number.isSafeInteger(size) && size > 0);
   assert.ok(Number.isSafeInteger(number) && number > 0);
@@ -256,11 +256,11 @@ function releaseRoute(path, url, options, data) {
       previous_tag_name: previous,
     } = readRecord(JSON.parse(string(options.body)));
     appendFileSync(
-      string(process.env.FAKE_GITHUB_LOG),
+      string(process.env["FAKE_GITHUB_LOG"]),
       `generate-notes previous=${previous === undefined ? "" : string(previous)}\n`,
     );
-    if (typeof data.generatedNotes === "string") {
-      return json({ body: data.generatedNotes });
+    if (typeof data["generatedNotes"] === "string") {
+      return json({ body: data["generatedNotes"] });
     }
     const changes = git([
       "log",
@@ -270,15 +270,15 @@ function releaseRoute(path, url, options, data) {
       previous === undefined ? string(target) : `${string(previous)}..${string(target)}`,
     ]);
     return json({
-      body: `## What's Changed\n\n${changes}\n\n**Full Changelog**: https://github.com/${string(process.env.GITHUB_REPOSITORY)}/${previous === undefined ? `releases/tag/${string(tag)}` : `compare/${string(previous)}...${string(tag)}`}`,
+      body: `## What's Changed\n\n${changes}\n\n**Full Changelog**: https://github.com/${string(process.env["GITHUB_REPOSITORY"])}/${previous === undefined ? `releases/tag/${string(tag)}` : `compare/${string(previous)}...${string(tag)}`}`,
     });
   }
   if (path === "releases") {
-    return page(url, data, records(data.releases));
+    return page(url, data, records(data["releases"]));
   }
   if (path === "actions/workflows/npm-release.yml/runs") {
     const filters = { head_sha: "head_sha", branch: "head_branch", event: "event" };
-    const runs = records(data.runs).filter((run) =>
+    const runs = records(data["runs"]).filter((run) =>
       Object.entries(filters).every(
         ([parameter, field]) =>
           !url.searchParams.has(parameter) || url.searchParams.get(parameter) === run[field],
@@ -291,8 +291,8 @@ function releaseRoute(path, url, options, data) {
   }
   const match = /^actions\/runs\/(\d+)\/(artifacts|jobs)$/.exec(path);
   if (match?.[2] === "artifacts") {
-    const artifacts = records(data.artifacts ?? []).filter(
-      (item) => item.run_id === Number(match[1]),
+    const artifacts = records(data["artifacts"] ?? []).filter(
+      (item) => item["run_id"] === Number(match[1]),
     );
     return page(url, data, artifacts, "artifacts");
   }
@@ -302,7 +302,7 @@ function releaseRoute(path, url, options, data) {
       "all",
       "Supersession needs jobs from previous attempts",
     );
-    const entry = isRecord(data.jobsByRun) ? data.jobsByRun[string(match[1])] : undefined;
+    const entry = isRecord(data["jobsByRun"]) ? data["jobsByRun"][string(match[1])] : undefined;
     if (entry === null) {
       return json({});
     }
