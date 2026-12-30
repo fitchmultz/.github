@@ -80,6 +80,7 @@ if [[ "$PWD" == *$'\n'* ]]; then
 fi
 mkdir bin
 fetch() {
+  local wait_rc=0
   curl -fsSL \
     --proto '=https' \
     --proto-redir '=https' \
@@ -91,8 +92,11 @@ fetch() {
     -o "$1" \
     -- "$2" &
   download=$!
-  wait "$download"
+  wait "$download" || wait_rc=$?
   download=
+  if [ "$wait_rc" -ne 0 ]; then
+    return "$wait_rc"
+  fi
   printf '%s  %s\n' "$3" "$1" | sha256sum -c -
   tar -xf "$1" --no-same-owner -- "$4"
   mv -- "$4" bin/
@@ -109,11 +113,8 @@ fetch actionlint.tar.gz \
 fetch ruff.tar.gz \
   "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-${ruff_arch}-unknown-linux-gnu.tar.gz" \
   "$ruff_sha" "ruff-${ruff_arch}-unknown-linux-gnu/ruff"
-{
-  echo "SHELLCHECK=$PWD/bin/shellcheck"
-  echo "ACTIONLINT=$PWD/bin/actionlint"
-  echo "RUFF=$PWD/bin/ruff"
-} >> "$GITHUB_ENV"
+printf 'SHELLCHECK=%s/bin/shellcheck\nACTIONLINT=%s/bin/actionlint\nRUFF=%s/bin/ruff\n' \
+  "$PWD" "$PWD" "$PWD" >> "$GITHUB_ENV"
 echo "$PWD/bin" >> "$GITHUB_PATH"
 # Later steps use these binaries until the runner clears RUNNER_TEMP.
 trap - EXIT INT TERM HUP

@@ -11,41 +11,32 @@ if ! command -v resolvectl >/dev/null 2>&1; then
 fi
 
 domains="$(resolvectl domain)"
-link_catchall=0
-if LC_ALL=C awk '
+link_catchall="$(LC_ALL=C awk '
   BEGIN { in_link = 0; found = 0 }
-  /^Link[[:space:]]/ {
-    in_link = 1
-    rest = $0
-    if (sub(/^Link[[:space:]]+[0-9]+[[:space:]]+\([^)]*\):/, "", rest) == 0) {
-      sub(/^[^:]*:/, "", rest)
+  {
+    if (/^Link[[:space:]]/) {
+      in_link = 1
+      text = $0
+      if (sub(/^Link[[:space:]]+[0-9]+[[:space:]]+\([^)]*\):/, "", text) == 0) {
+        sub(/^[^:]*:/, "", text)
+      }
+    } else if (/^[[:space:]]/) {
+      if (!in_link) next
+      text = $0
+    } else {
+      in_link = 0
+      next
     }
-    n = split(rest, tokens, /[[:space:]]+/)
+    n = split(text, tokens, /[[:space:]]+/)
     for (i = 1; i <= n; i++) {
       if (tokens[i] == "~.") {
         found = 1
         exit 0
       }
     }
-    next
   }
-  /^[[:space:]]/ {
-    if (in_link) {
-      n = split($0, tokens, /[[:space:]]+/)
-      for (i = 1; i <= n; i++) {
-        if (tokens[i] == "~.") {
-          found = 1
-          exit 0
-        }
-      }
-    }
-    next
-  }
-  { in_link = 0 }
-  END { exit(found ? 0 : 1) }
-' <<< "$domains"; then
-  link_catchall=1
-fi
+  END { print (found ? 1 : 0) }
+' <<< "$domains")"
 
 atomic_replace() {
   local tmp="$1"

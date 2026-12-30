@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -17,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { drainStream, installDarwinMvShim, writeTool } from "./shell-test-helpers.mjs";
 
 const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.url));
 
@@ -25,6 +25,7 @@ const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.ur
  * @param {{
  *   systemd?: boolean,
  *   hosted?: boolean,
+ *   dpkgArch?: string,
  *   updateStatus?: number,
  *   useLockRoot?: boolean,
  *   lockRootTrailingSlash?: boolean,
@@ -38,6 +39,7 @@ function harness(
   {
     systemd = true,
     hosted = false,
+    dpkgArch = "amd64",
     updateStatus = 0,
     useLockRoot = true,
     lockRootTrailingSlash = false,
@@ -83,17 +85,11 @@ function harness(
     mkdirSync(systemdRoot, { recursive: true });
   }
 
-  /** @param {string} name @param {string} body */
-  const writeTool = (name, body) => {
-    const target = join(bin, name);
-    writeFileSync(target, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`);
-    chmodSync(target, 0o755);
-  };
-
   if (useLockRoot) {
-    writeTool("sudo", 'exec "$@"');
+    writeTool(bin, "sudo", 'exec "$@"');
   } else {
     writeTool(
+      bin,
       "sudo",
       `case "\${1:-}" in
   systemctl|systemd-run|apt-get) exec "$@" ;;
@@ -102,19 +98,12 @@ function harness(
 esac`,
     );
   }
-  writeTool("systemctl", `printf 'systemctl %s\\n' "$*" >> "${log}"`);
-  writeTool("systemd-run", `printf 'systemd-run %s\\n' "$*" >> "${log}"`);
-  writeTool("dpkg", '[[ "$*" == "--print-architecture" ]]\nprintf "amd64\\n"');
-  if (process.platform === "darwin") {
-    writeTool(
-      "mv",
-      `if [ "\${1:-}" = "-fT" ] && [ "\${2:-}" = "--" ] && [ "$#" -eq 4 ]; then
-  exec "${process.execPath}" -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' -- "$3" "$4"
-fi
-exec /bin/mv "$@"`,
-    );
-  }
+  writeTool(bin, "systemctl", `printf 'systemctl %s\\n' "$*" >> "${log}"`);
+  writeTool(bin, "systemd-run", `printf 'systemd-run %s\\n' "$*" >> "${log}"`);
+  writeTool(bin, "dpkg", `[[ "$*" == "--print-architecture" ]]\nprintf "${dpkgArch}\\n"`);
+  installDarwinMvShim(bin);
   writeTool(
+    bin,
     "apt-get",
     `printf 'apt-get %s\\n' "$*" >> "${log}"
 if [[ "$*" == *" update "* ]]; then exit ${updateStatus}; fi
@@ -132,6 +121,7 @@ fi`,
     const lines = Object.entries(installed).map(([pkg, status]) => `${pkg}\t${status}`);
     writeFileSync(statusFile, lines.length > 0 ? `${lines.join("\n")}\n` : "");
     writeTool(
+      bin,
       "dpkg-query",
       `if [[ "$#" -lt 4 || "$1" != "-W" || "$2" != '-f=\${Status}\\n' || "$3" != "--" ]]; then
   printf 'unexpected dpkg-query args: %s\\n' "$*" >&2
@@ -174,6 +164,7 @@ exit "$rc"`,
 
   return {
     root,
+    bin,
     realPython,
     env,
     lockRoot,
@@ -182,6 +173,7 @@ exit "$rc"`,
     osReleasePath,
     usrLibOsReleasePath,
     log,
+    dpkgLog,
     /** @param {...string} packages */
     run: (...packages) => spawnSync("bash", [script, ...packages], { encoding: "utf8", env }),
     /** @param {string} mask @param {...string} packages */
@@ -198,16 +190,6 @@ exit "$rc"`,
     dpkgQueries: () =>
       existsSync(dpkgLog) ? readFileSync(dpkgLog, "utf8").trim().split("\n") : [],
   };
-}
-
-/** @param {import("node:stream").Readable} stream */
-async function drainStream(stream) {
-  let text = "";
-  stream.setEncoding("utf8");
-  for await (const chunk of stream) {
-    text += String(chunk);
-  }
-  return text;
 }
 
 await test("exits with usage error when invoked without package arguments", (t) => {
@@ -442,16 +424,16 @@ await test("enforces ASCII-only codename and package regex checks under LC_ALL=e
   const upperPkg = harness(t, {
     systemd: false,
     useLockRoot: false,
-    installed: { Zstd: "install ok installed" },
+    installed: { Ripgrep: "install ok installed" },
     extraEnv: { LC_ALL: "en_US.UTF-8" },
   });
-  const upperPkgResult = upperPkg.run("Zstd");
+  const upperPkgResult = upperPkg.run("Ripgrep");
   assert.equal(upperPkgResult.status, 0, upperPkgResult.stderr);
   assert.deepEqual(upperPkg.dpkgQueries(), []);
   assert.deepEqual(upperPkg.events(), [
     "sudo python3",
     "sudo rm",
-    "apt-get -o Acquire::Retries=3 install -y Zstd",
+    "apt-get -o Acquire::Retries=3 install -y Ripgrep",
   ]);
 });
 
@@ -679,3 +661,111 @@ await test("falls through for flags, version specifiers, .deb paths, and PI_APT_
   assert.deepEqual(locked.dpkgQueries(), []);
   assert.deepEqual(locked.events(), ["apt-get -o Acquire::Retries=3 install -y fd-find ripgrep"]);
 });
+
+await test("rejects restoring hosted Ubuntu sources on non-amd64 architectures", (t) => {
+  const h = harness(t, { systemd: false, hosted: true, dpkgArch: "arm64" });
+  const result = h.run("zstd");
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /Cannot restore the Ubuntu archive for this runner: Ubuntu 26\.04 \(arm64\)\./,
+  );
+  assert.equal(existsSync(h.ubuntuSource), false);
+  assert.deepEqual(h.events(), []);
+});
+
+await test("retries blocking fcntl lockf when non-blocking acquire raises EACCES", (t) => {
+  const pyHookDir = mkdtempSync(join(tmpdir(), "pi-apt-eacces-"));
+  t.after(() => rmSync(pyHookDir, { recursive: true, force: true }));
+  const hookLog = join(pyHookDir, "lockf.log");
+  writeFileSync(
+    join(pyHookDir, "sitecustomize.py"),
+    `import errno, fcntl, os
+_orig_lockf = fcntl.lockf
+_raised = False
+def _wrapped_lockf(fd, cmd, *args, **kwargs):
+    global _raised
+    if not _raised and (cmd & fcntl.LOCK_NB):
+        _raised = True
+        with open(os.environ["PI_TEST_LOCKF_LOG"], "a", encoding="utf-8") as out:
+            out.write("eacces\\n")
+        raise PermissionError(errno.EACCES, "lock contended")
+    if (cmd & fcntl.LOCK_NB) == 0:
+        with open(os.environ["PI_TEST_LOCKF_LOG"], "a", encoding="utf-8") as out:
+            out.write("blocking\\n")
+    return _orig_lockf(fd, cmd, *args, **kwargs)
+fcntl.lockf = _wrapped_lockf
+`,
+  );
+  const h = harness(t, {
+    systemd: false,
+    extraEnv: { PYTHONPATH: pyHookDir, PI_TEST_LOCKF_LOG: hookLog },
+  });
+  const listsLockFile = join(h.lockRoot, "var/lib/apt/lists/lock");
+  const result = h.run("zstd");
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(
+    result.stderr.includes(`Waiting for APT/dpkg lock: ${listsLockFile}\n`),
+    `expected lock wait message in stderr, got: ${result.stderr}`,
+  );
+  assert.deepEqual(readFileSync(hookLog, "utf8").trim().split("\n"), ["eacces", "blocking"]);
+  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd"]);
+});
+
+await test("tolerates non-zero exit from systemctl stop apt timers", (t) => {
+  const h = harness(t, { systemd: true });
+  writeTool(
+    h.bin,
+    "systemctl",
+    `printf 'systemctl %s\\n' "$*" >> "${h.log}"
+exit 5`,
+  );
+  const result = h.run("zstd");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(h.events(), [
+    "systemctl stop apt-daily.timer apt-daily-upgrade.timer",
+    "systemd-run --property=After=apt-daily.service apt-daily-upgrade.service --wait /bin/true",
+    "apt-get -o Acquire::Retries=3 install -y zstd",
+  ]);
+});
+
+await test("falls through when dpkg-query exits 0 with empty stdout", (t) => {
+  const h = harness(t, { systemd: false, useLockRoot: false });
+  writeTool(h.bin, "dpkg-query", `printf '%s\\n' "$*" >> "${h.dpkgLog}"`);
+  const result = h.run("zstd");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(h.dpkgQueries(), ["-W -f=${Status}\\n -- zstd"]);
+  assert.deepEqual(h.events(), [
+    "sudo python3",
+    "sudo rm",
+    "apt-get -o Acquire::Retries=3 install -y zstd",
+  ]);
+});
+
+for (const [signal, expectedCode] of /** @type {const} */ ([
+  ["HUP", 129],
+  ["INT", 130],
+  ["TERM", 143],
+])) {
+  await test(`cleans up staged ubuntu.sources temp file and exits ${expectedCode} on SIG${signal}`, (t) => {
+    const h = harness(t, { systemd: false, hosted: true });
+    const stagedFile = join(h.root, "staged-path");
+    writeTool(
+      h.bin,
+      "tee",
+      `[ -f "$2" ]
+printf '%s\\n' "$2" > "${stagedFile}"
+kill -s ${signal} "$PPID"
+exit 0`,
+    );
+
+    const result = h.run("zstd");
+    assert.equal(result.signal, null, result.stderr);
+    assert.equal(result.status, expectedCode, result.stderr);
+    const stagedPath = readFileSync(stagedFile, "utf8").trim();
+    assert.notEqual(stagedPath, "");
+    assert.equal(existsSync(stagedPath), false);
+    assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), []);
+    assert.deepEqual(h.events(), []);
+  });
+}
