@@ -140,7 +140,7 @@ jobs:
         run: node scripts/check-baseline.mjs
       - name: Test the quality policy and fork packing
         if: ${{ !cancelled() }}
-        run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs test/pack-fork.test.mjs
+        run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs test/pack-fork.test.mjs test/npm-release-workflows.config.mjs
 
   fleet:
     needs: [scope, hosts]

@@ -5,23 +5,49 @@ import { createHash, randomUUID } from "node:crypto";
 import fs, {
   appendFileSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import timers from "node:timers/promises";
-import { codingAgent, writeJson, readObject, readRecord, string } from "../scripts/common.mjs";
+import { fileURLToPath } from "node:url";
+import {
+  codingAgent,
+  isolatedEnvironment,
+  writeJson,
+  readObject,
+  readRecord,
+  string,
+} from "../scripts/common.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
 
 import { packResult } from "../scripts/npm-package.mjs";
+import { releaseMarker, sourceMarker } from "../scripts/npm-release-core.mjs";
+import {
+  deterministicTgz,
+  packedManifest,
+  releaseNotes,
+  sha256File,
+} from "../scripts/npm-release-evidence.mjs";
+const cliPath = fileURLToPath(new URL("../scripts/npm-release.mjs", import.meta.url));
+const gnuTarDir =
+  process.platform === "darwin" && existsSync("/opt/homebrew/opt/gnu-tar/libexec/gnubin/tar")
+    ? "/opt/homebrew/opt/gnu-tar/libexec/gnubin"
+    : undefined;
+/** @param {string} [current] */
+const gnuTarPath = (current = process.env.PATH ?? "") =>
+  gnuTarDir === undefined ? current : `${gnuTarDir}${delimiter}${current}`;
 const repository = "fitchmultz/pi-oracle";
 const name = "pi-oracle";
 const repositoryUrl = `git+https://github.com/${repository}.git`;
@@ -139,6 +165,7 @@ async function invoke(
   const argv = process.argv;
   const exitCode = process.exitCode;
   const env = {
+    PATH: gnuTarPath(),
     GITHUB_REPOSITORY: repo,
     GITHUB_OUTPUT: context.output,
     GH_TOKEN: undefined,
@@ -146,6 +173,7 @@ async function invoke(
     GITHUB_REF: undefined,
     GITHUB_WORKFLOW_REF: undefined,
     GITHUB_SHA: undefined,
+    GITHUB_STEP_SUMMARY: undefined,
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: undefined,
     ACTIONS_ID_TOKEN_REQUEST_URL: undefined,
     GITHUB_RUN_ID: undefined,
@@ -153,6 +181,11 @@ async function invoke(
     NPM_BOOTSTRAP_TOKEN: undefined,
     NODE_AUTH_TOKEN: undefined,
     NPM_TOKEN: undefined,
+    RELEASE_TAG_TOKEN: undefined,
+    RUNNER_ENVIRONMENT: undefined,
+    AWS_SECRET_ACCESS_KEY: undefined,
+    PI_OFFICIAL_INSTALLER_CACHE: undefined,
+    PI_OFFICIAL_INSTALLER_SHA256: undefined,
     ...environment,
   };
   const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
@@ -233,12 +266,16 @@ async function invoke(
       ...args,
     ];
     await import(`../scripts/npm-release.mjs?fixture=${randomUUID()}`);
+    const rawOutputs = existsSync(context.output)
+      ? readFileSync(context.output, "utf8").trim()
+      : "";
     /** @type {Record<string,string>} */
     const outputs = Object.fromEntries(
-      (existsSync(context.output)
-        ? readFileSync(context.output, "utf8").trim().split("\n")
-        : []
-      ).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+      (rawOutputs === "" ? [] : rawOutputs.split("\n")).map((line) => {
+        const separator = line.indexOf("=");
+        assert.ok(separator > 0, `Malformed GITHUB_OUTPUT line: ${line}`);
+        return [line.slice(0, separator), line.slice(separator + 1)];
+      }),
     );
     return { errors: errors.join("\n"), failed: cliFailed(), requests, outputs, logs };
   } finally {
@@ -606,18 +643,14 @@ await test("publication requires exact frozen host identities before artifact ac
 });
 
 await test("package-specific release qualifications cannot be bypassed by the shared publisher", async (t) => {
-  for (const packageName of [
-    "pi-subagents",
-    "pi-agent-browser-native",
-    "pi-apply-edits",
-    "pi-oracle",
-    "pi-cursor-sdk",
-    "pi-zai-mcp",
-    "pi-codex-goal",
-    "pi-posthorse",
-    "pi-mcp-adapter",
-  ]) {
-    const repo = `fitchmultz/${packageName}`;
+  const qualified = fleet.filter((item) => item.releaseQualification === true);
+  assert.ok(
+    qualified.length > 0,
+    "Expected at least one releaseQualification channel in fleet.json",
+  );
+  for (const item of qualified) {
+    const repo = `fitchmultz/${item.repo}`;
+    const packageName = string(item.npmPackage);
     const f = fixture(t, "1.0.0", undefined, repo, packageName);
     const environment = {
       GITHUB_ACTIONS: "true",
@@ -1041,13 +1074,27 @@ await test("an unfinished published draft selects its original release bytes bef
   }
 });
 
-/** @param {import("node:test").TestContext} t @param {ReturnType<typeof publicationFixture>} f @param {{guard?:string,bootstrap?:boolean,recovery?:boolean,qualificationJobs?:(attempt:number)=>object[]}} [options] */
+/** @typedef {{guard?:string,bootstrap?:boolean,recovery?:boolean,qualificationJobs?:(attempt:number)=>object[],qualificationPages?:(attempt:number)=>object[],existingRefResponse?:object[],tagObjects?:Record<string,object>,createdTagSha?:string,releaseListOverride?:object[][],environmentPolicy?:object,branchPoliciesResponse?:object,expectedBootstrapToken?:string}} BoundaryOptions */
+/** @param {import("node:test").TestContext} t @param {ReturnType<typeof publicationFixture>} f @param {BoundaryOptions} [options] */
 function publicationBoundary(
   t,
   f,
-  { guard, bootstrap = false, recovery = false, qualificationJobs } = {},
+  {
+    guard,
+    bootstrap = false,
+    recovery = false,
+    qualificationJobs,
+    qualificationPages,
+    existingRefResponse,
+    tagObjects = {},
+    createdTagSha = "c".repeat(40),
+    releaseListOverride,
+    environmentPolicy,
+    branchPoliciesResponse,
+    expectedBootstrapToken = "bootstrap-fixture",
+  } = {},
 ) {
-  /** @type {{command:string,args:string[],cwd:string}[]} */
+  /** @type {{command:string,args:string[],cwd:string,input:unknown,timeout:number|undefined}[]} */
   const calls = [];
   let published = recovery;
   const nativeSpawnSync = childProcess.spawnSync;
@@ -1060,7 +1107,8 @@ function publicationBoundary(
       /** @type {import("node:child_process").SpawnSyncOptionsWithStringEncoding} */ options,
     ) => {
       if (command === "tar") {
-        const env = options.env ?? process.env;
+        assert.ok(options.env, "tar must run with an explicit isolated environment");
+        const env = options.env;
         assert.equal(
           env.NPM_BOOTSTRAP_TOKEN,
           undefined,
@@ -1068,18 +1116,29 @@ function publicationBoundary(
         );
         assert.equal(env.NODE_AUTH_TOKEN, undefined);
         assert.equal(env.NPM_TOKEN, undefined);
+        assert.equal(env.GH_TOKEN, undefined);
+        assert.equal(env.RELEASE_TAG_TOKEN, undefined);
+        assert.equal(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, undefined);
+        assert.equal(env.ACTIONS_ID_TOKEN_REQUEST_URL, undefined);
         assert.equal(
           env.RUNNER_ENVIRONMENT,
           undefined,
           "runner context must not reach artifact inspection",
         );
         assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+        assert.equal(env.TAR_OPTIONS, undefined);
       }
       if (command !== "gh" && command !== "npm") {
         return nativeSpawnSync(command, args, options);
       }
       assert.ok(typeof options.cwd === "string" && options.env);
-      calls.push({ command, args, cwd: options.cwd });
+      calls.push({
+        command,
+        args,
+        cwd: options.cwd,
+        input: options.input,
+        timeout: options.timeout,
+      });
       assert.equal(
         options.env.NPM_BOOTSTRAP_TOKEN,
         undefined,
@@ -1093,7 +1152,7 @@ function publicationBoundary(
       if (command === "npm") {
         const config = readFileSync(string(options.env.npm_config_userconfig), "utf8");
         assert.equal(options.env.GH_TOKEN, undefined);
-        assert.equal(options.env.NODE_AUTH_TOKEN, bootstrap ? "bootstrap-fixture" : undefined);
+        assert.equal(options.env.NODE_AUTH_TOKEN, bootstrap ? expectedBootstrapToken : undefined);
         assert.equal(
           config,
           bootstrap ? "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n" : "",
@@ -1101,9 +1160,18 @@ function publicationBoundary(
         if (bootstrap) {
           assert.equal(statSync(string(options.env.npm_config_userconfig)).mode & 0o777, 0o600);
         }
-        assert.equal(args.join(" ").includes("bootstrap-fixture"), false);
-        assert.equal(options.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, "fixture");
+        assert.equal(args.join(" ").includes(expectedBootstrapToken), false);
         if (args[0] === "whoami") {
+          assert.equal(
+            options.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+            undefined,
+            "OIDC vars must not reach npm whoami",
+          );
+          assert.equal(
+            options.env.ACTIONS_ID_TOKEN_REQUEST_URL,
+            undefined,
+            "OIDC vars must not reach npm whoami",
+          );
           assert.equal(
             options.env.RUNNER_ENVIRONMENT,
             undefined,
@@ -1112,6 +1180,8 @@ function publicationBoundary(
           assert.deepEqual(args, ["whoami", "--registry=https://registry.npmjs.org/"]);
           value = guard === "account" ? "other-user\n" : "fitchmultz\n";
         } else {
+          assert.equal(options.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, "fixture");
+          assert.equal(options.env.ACTIONS_ID_TOKEN_REQUEST_URL, "https://example.invalid/oidc");
           assert.equal(options.env.RUNNER_ENVIRONMENT, "github-hosted");
           assert.deepEqual(args, [
             "publish",
@@ -1132,10 +1202,21 @@ function publicationBoundary(
           "GitHub subprocess must never receive npm credentials",
         );
         assert.equal(
+          options.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+          undefined,
+          "GitHub subprocess must never receive OIDC credentials",
+        );
+        assert.equal(
+          options.env.ACTIONS_ID_TOKEN_REQUEST_URL,
+          undefined,
+          "GitHub subprocess must never receive OIDC credentials",
+        );
+        assert.equal(
           options.env.RUNNER_ENVIRONMENT,
           undefined,
           "runner context must not reach GitHub subprocesses",
         );
+        assert.equal(options.timeout, args[0] === "api" ? 60_000 : 180_000);
 
         assert.equal(readFileSync(string(options.env.npm_config_userconfig), "utf8"), "");
         const path = string(args[1]).replace(`repos/${f.repository}/`, "");
@@ -1146,16 +1227,26 @@ function publicationBoundary(
           if (/^(?:environments|actions)\//.test(pathName)) {
             return gates(pathName);
           }
+          if (
+            pathName.startsWith("git/tags/") &&
+            pathName.slice("git/tags/".length) in tagObjects
+          ) {
+            return tagObjects[pathName.slice("git/tags/".length)];
+          }
           switch (pathName) {
             case `compare/${f.ref}...main`:
               return { status: guard === "main" ? "diverged" : "ahead" };
             case "releases?per_page=100":
+              if (releaseListOverride !== undefined) {
+                return releaseListOverride;
+              }
               return recovery || guard === "release"
                 ? [
                     [
                       {
                         tag_name: `v${f.version}`,
                         draft: true,
+                        prerelease: false,
                         assets: [],
                         body:
                           guard === "release"
@@ -1165,7 +1256,10 @@ function publicationBoundary(
                     ],
                   ]
                 : [[]];
-            case `git/matching-refs/tags/v${f.version}`:
+            case `git/matching-refs/tags/v${f.version}?per_page=100`:
+              if (existingRefResponse !== undefined) {
+                return existingRefResponse;
+              }
               return guard === "tag" || recovery
                 ? [
                     {
@@ -1175,11 +1269,11 @@ function publicationBoundary(
                   ]
                 : [];
             case "git/tags":
-              return { sha: "c".repeat(40) };
+              return { sha: createdTagSha };
             case "git/refs":
               return {};
             case "releases":
-              return { tag_name: `v${f.version}`, draft: true, assets: [] };
+              return { tag_name: `v${f.version}`, draft: true, prerelease: false, assets: [] };
             default:
               assert.equal(commandArgs[0], "release");
               return "";
@@ -1189,30 +1283,40 @@ function publicationBoundary(
         function gates(endpoint) {
           if (endpoint === "environments/npm") {
             return {
-              deployment_branch_policy: { custom_branch_policies: guard !== "environment" },
+              deployment_branch_policy: environmentPolicy ?? {
+                custom_branch_policies: guard !== "environment",
+                protected_branches: false,
+              },
             };
           } else if (endpoint === "environments/npm/deployment-branch-policies") {
-            return { branch_policies: [{ name: "main", type: "branch" }] };
+            return (
+              branchPoliciesResponse ?? {
+                total_count: 1,
+                branch_policies: [{ name: "main", type: "branch" }],
+              }
+            );
           } else if (endpoint.startsWith("actions/runs/")) {
             const attempt = Number(/\/attempts\/(\d+)\/jobs/.exec(endpoint)?.[1]);
-            return [
-              {
-                jobs: qualificationJobs
-                  ? qualificationJobs(attempt)
-                  : [
-                      {
-                        name: "Release qualification",
-                        run_id: f.environment.GITHUB_RUN_ID,
-                        run_attempt: attempt,
-                        head_sha: f.ref,
-                        status: "completed",
-                        conclusion: "success",
-                        started_at: "2026-10-31T13:54:31Z",
-                        completed_at: "2026-10-31T13:56:26Z",
-                      },
-                    ],
-              },
-            ];
+            if (qualificationPages) {
+              return qualificationPages(attempt);
+            }
+            const jobs = qualificationJobs
+              ? qualificationJobs(attempt)
+              : [
+                  {
+                    name: "Release qualification",
+                    run_id: f.environment.GITHUB_RUN_ID,
+                    run_attempt: attempt,
+                    head_sha: f.ref,
+                    status: "completed",
+                    conclusion: "success",
+                    runner_id: 77,
+                    runner_name: "GitHub Actions 77",
+                    started_at: "2026-10-31T13:54:31Z",
+                    completed_at: "2026-10-31T13:56:26Z",
+                  },
+                ];
+            return [{ total_count: jobs.length, jobs }];
           }
           throw new Error(`Unexpected gate: ${endpoint}`);
         }
@@ -1238,7 +1342,15 @@ function publicationBoundary(
 }
 
 await test("a failed-job rerun can publish only the same qualified candidate and reused successful job", async (t) => {
-  for (const mode of ["reused", "changed-candidate", "changed-job"]) {
+  for (const mode of /** @type {const} */ ([
+    "reused",
+    "changed-candidate",
+    "changed-job",
+    "changed-runner-id",
+    "changed-runner-name",
+    "missing-runner-identity",
+    "null-runner-identity",
+  ])) {
     await t.test(mode, async (subtest) => {
       const f = publicationFixture(subtest, true);
       const evidence = join(f.root, "qualification");
@@ -1259,6 +1371,22 @@ await test("a failed-job rerun can publish only the same qualified candidate and
       }
       const started = "2026-10-31T13:54:31Z";
       const completed = "2026-10-31T13:56:26Z";
+      /** @param {number} attempt */
+      const runnerFields = (attempt) => {
+        if (mode === "missing-runner-identity") {
+          return {};
+        }
+        if (mode === "null-runner-identity") {
+          return { runner_id: null, runner_name: null };
+        }
+        return {
+          runner_id: mode === "changed-runner-id" && attempt === 3 ? 88 : 77,
+          runner_name:
+            mode === "changed-runner-name" && attempt === 3
+              ? "GitHub Actions 88"
+              : "GitHub Actions 77",
+        };
+      };
       const boundary = publicationBoundary(subtest, f, {
         qualificationJobs: (attempt) => [
           {
@@ -1268,8 +1396,10 @@ await test("a failed-job rerun can publish only the same qualified candidate and
             head_sha: f.ref,
             status: "completed",
             conclusion: "success",
+            ...runnerFields(attempt),
             started_at: mode === "changed-job" && attempt === 3 ? "2026-10-31T16:19:50Z" : started,
-            completed_at: completed,
+            completed_at:
+              mode === "changed-job" && attempt === 3 ? "2026-10-31T16:21:00Z" : completed,
           },
         ],
       });
@@ -1287,10 +1417,15 @@ await test("a failed-job rerun can publish only the same qualified candidate and
           1,
         );
       } else {
-        refused(
-          result,
-          mode === "changed-candidate" ? /different tarball/ : /did not reuse the qualified job/,
-        );
+        const expectedError = {
+          "changed-candidate": /different tarball/,
+          "changed-job": /did not reuse the qualified job/,
+          "changed-runner-id": /did not reuse the qualified job/,
+          "changed-runner-name": /did not reuse the qualified job/,
+          "missing-runner-identity": /no runner identity/,
+          "null-runner-identity": /no runner identity/,
+        }[mode];
+        refused(result, expectedError);
         assert.equal(
           boundary.calls.some(({ command, args }) => command === "npm" && args[0] === "publish"),
           false,
@@ -1732,4 +1867,1129 @@ await test("owned native staging latest waits after exact publication or recover
       }
     });
   }
+});
+
+await test("CLI contract handles --help, missing/extra/unknown commands, and non-automatic channels", () => {
+  const help = spawnSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /select inspects GitHub draft releases without mutating remote state/);
+  assert.match(help.stdout, /writes any recovered candidate to --output/);
+
+  const shortHelp = spawnSync(process.execPath, [cliPath, "-h"], { encoding: "utf8" });
+  assert.equal(shortHelp.status, 0, shortHelp.stderr);
+  assert.equal(shortHelp.stdout, help.stdout);
+
+  for (const [args, repo, pattern] of /** @type {const} */ ([
+    [[], repository, /Choose plan, select, prepare, verify, qualify, or publish/],
+    [["plan", "extra"], repository, /Choose plan, select, prepare, verify, qualify, or publish/],
+    [["bogus"], repository, /Unknown command/],
+    [["plan"], "fitchmultz/pi-fitch-kit", /no enabled npm release channel/],
+  ])) {
+    const result = spawnSync(process.execPath, [cliPath, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_REPOSITORY: repo },
+    });
+    assert.equal(result.status, 1, `expected failure for ${args.join(" ")}`);
+    assert.match(result.stderr, pattern);
+  }
+});
+
+await test("plan refuses duplicate releases for the same tag and ignores prerelease drafts", async (t) => {
+  const f = versionCommit(fixture(t));
+  const duplicate = await invoke(t, f, "plan", {
+    releasePages: [
+      [
+        { tag_name: `v${f.version}`, draft: true, prerelease: false, body: "" },
+        { tag_name: `v${f.version}`, draft: true, prerelease: false, body: "" },
+      ],
+    ],
+    args: ["--source-ref", f.ref],
+  });
+  refused(duplicate, /Multiple GitHub releases found for tag/);
+
+  const data = metadata(f.version);
+  readRecord(data.versions[f.version]).dist = { integrity: "sha512-saved-candidate" };
+  const prereleaseDraft = await invoke(t, f, "plan", {
+    data,
+    releasePages: [
+      [
+        {
+          tag_name: `v${f.version}`,
+          draft: true,
+          prerelease: true,
+          body: releaseMarker(f.ref, "sha512-saved-candidate"),
+        },
+      ],
+    ],
+    args: ["--source-ref", f.ref],
+  });
+  assert.equal(prereleaseDraft.failed, false, prereleaseDraft.errors);
+  assert.equal(prereleaseDraft.outputs.release, "false");
+});
+
+await test("select covers new candidates, published-without-draft, unrelated drafts, drift, duplicates, prereleases, and invalid receipt ids", async (t) => {
+  const cases = /** @type {const} */ ([
+    "new-candidate",
+    "published-without-draft",
+    "unrelated-draft",
+    "notes-drift",
+    "integrity-mismatch",
+    "duplicate-releases",
+    "prerelease-draft",
+    "invalid-receipt-id",
+  ]);
+  for (const mode of cases) {
+    await t.test(mode, async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      const receiptName = "verification-123-1.json";
+      /** @param {string} file */
+      const digest = (file) =>
+        `sha256:${createHash("sha256").update(readFileSync(file)).digest("hex")}`;
+      const baseRelease = {
+        tag_name: `v${f.version}`,
+        draft: true,
+        prerelease: mode === "prerelease-draft",
+        body:
+          mode === "unrelated-draft"
+            ? "Manual draft without automation marker"
+            : releaseMarker(f.ref, f.candidate.integrity),
+        assets: [
+          {
+            id: mode === "invalid-receipt-id" ? 0 : 1,
+            name: receiptName,
+            digest: digest(join(f.directory, "release.json")),
+          },
+          {
+            id: 2,
+            name: f.candidate.filename,
+            digest: digest(join(f.directory, f.candidate.filename)),
+          },
+        ],
+      };
+      let releasePages = [[baseRelease]];
+      if (mode === "new-candidate" || mode === "published-without-draft") {
+        releasePages = [[]];
+      } else if (mode === "duplicate-releases") {
+        releasePages = [[baseRelease, baseRelease]];
+      }
+      if (mode === "notes-drift") {
+        const saved = readObject(join(f.directory, "release.json"));
+        saved.notes = "Different release notes.";
+        writeJson(join(f.directory, "release.json"), saved);
+        baseRelease.assets[0] = {
+          id: 1,
+          name: receiptName,
+          digest: digest(join(f.directory, "release.json")),
+        };
+      }
+      const nativeSpawnSync = childProcess.spawnSync;
+      const mock = subtest.mock.method(
+        childProcess,
+        "spawnSync",
+        (
+          /** @type {string} */ command,
+          /** @type {string[]} */ args,
+          /** @type {import("node:child_process").SpawnSyncOptionsWithStringEncoding} */ options,
+        ) => {
+          if (command === "tar") {
+            assert.ok(options.env, "tar in select must use isolatedEnvironment");
+            return nativeSpawnSync(command, args, options);
+          }
+          if (command !== "gh") {
+            return nativeSpawnSync(command, args, options);
+          }
+          assert.equal(options.timeout, args[0] === "api" ? 60_000 : 180_000);
+          if (args[0] === "api") {
+            return { status: 0, stdout: JSON.stringify(releasePages), stderr: "" };
+          }
+          const file = string(args[args.indexOf("--pattern") + 1]);
+          const destination = string(args[args.indexOf("--dir") + 1]);
+          copyFileSync(
+            join(f.directory, file === receiptName ? "release.json" : file),
+            join(destination, file),
+          );
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      );
+      syncBuiltinESMExports();
+      subtest.after(() => {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      });
+      const data = mode === "new-candidate" ? f.metadata("4.0.0") : f.metadata(f.version);
+      if (mode === "integrity-mismatch") {
+        readRecord(data.versions[f.version]).dist = { integrity: "sha512-different" };
+      }
+      const selected = join(f.root, "selected");
+      const result = await invoke(subtest, f, "select", {
+        args: ["--source-ref", f.ref, "--release-source", f.ref, "--output", selected],
+        environment: f.environment,
+        data,
+      });
+      if (mode === "new-candidate") {
+        assert.equal(result.failed, false, result.errors);
+        assert.deepEqual(result.outputs, { recovered: "false" });
+        assert.equal(existsSync(selected), false);
+      } else {
+        const patterns = {
+          "published-without-draft": /already published without a matching draft/,
+          "unrelated-draft": /not this exact automation candidate/,
+          "notes-drift": /notes differ from the exact source/,
+          "integrity-mismatch": /Published bytes differ from the saved draft/,
+          "duplicate-releases": /Multiple GitHub releases found/,
+          "prerelease-draft": /not this exact automation candidate/,
+          "invalid-receipt-id": /Invalid GitHub release receipt asset id/,
+        };
+        refused(result, patterns[mode]);
+        assert.equal(existsSync(selected), false);
+      }
+    });
+  }
+});
+
+await test("verifyArtifact rejects tampered notes, integrity, releaseSource, filenames, symlinks, and malformed host identities", async (t) => {
+  const baseFixture = fixture(t);
+  const baseArtifact = artifact(baseFixture);
+  const cases = /** @type {const} */ ([
+    "notes-mismatch",
+    "empty-notes",
+    "untrimmed-notes",
+    "sha512-mismatch",
+    "missing-release-source",
+    "invalid-release-source",
+    "wrong-release-source",
+    "filename-dash",
+    "filename-dot",
+    "filename-slash",
+    "filename-glob",
+    "filename-control",
+    "filename-reserved",
+    "filename-ext",
+    "symlink-tarball",
+    "missing-flavor",
+    "cohort-array",
+    "cohort-empty-value",
+    "typebox-non-string",
+    "provenance-non-record",
+    "observation-mismatch",
+    "official-leading-zero",
+  ]);
+  for (const kind of cases) {
+    await t.test(kind, async (subtest) => {
+      const f = baseFixture;
+      const directory = join(f.root, `tamper-${kind}`);
+      cpSync(baseArtifact.directory, directory, { recursive: true });
+      const tarball = join(directory, baseArtifact.candidate.filename);
+      const candidate = structuredClone(baseArtifact.candidate);
+      const releaseSourceArg = f.ref;
+      /** @type {Record<typeof kind, () => void>} */
+      const mutations = {
+        "notes-mismatch": () => {
+          writeFileSync(join(directory, "release-notes.md"), "Tampered notes\n");
+        },
+        "empty-notes": () => {
+          candidate.notes = "   ";
+          writeFileSync(join(directory, "release-notes.md"), "\n");
+        },
+        "untrimmed-notes": () => {
+          candidate.notes = " leading space";
+          writeFileSync(join(directory, "release-notes.md"), "leading space\n");
+        },
+        "sha512-mismatch": () => {
+          candidate.integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        },
+        "missing-release-source": () => {
+          delete (/** @type {Record<string,unknown>} */ (candidate).releaseSource);
+        },
+        "invalid-release-source": () => {
+          candidate.releaseSource = "not-a-sha";
+        },
+        "wrong-release-source": () => {
+          candidate.releaseSource = "9".repeat(40);
+        },
+        "filename-dash": () => {
+          candidate.filename = "-evil.tgz";
+        },
+        "filename-dot": () => {
+          candidate.filename = ".hidden.tgz";
+        },
+        "filename-slash": () => {
+          candidate.filename = "sub/pkg.tgz";
+        },
+        "filename-glob": () => {
+          candidate.filename = "pkg-*.tgz";
+        },
+        "filename-control": () => {
+          candidate.filename = "pkg\n.tgz";
+        },
+        "filename-reserved": () => {
+          candidate.filename = "release.json";
+        },
+        "filename-ext": () => {
+          candidate.filename = "candidate.tar.gz";
+        },
+        "symlink-tarball": () => {
+          const external = join(f.root, "external.tgz");
+          copyFileSync(tarball, external);
+          rmSync(tarball);
+          symlinkSync(external, tarball);
+        },
+        "missing-flavor": () => {
+          delete (/** @type {Record<string,unknown>} */ (candidate.hosts).fork);
+        },
+        "cohort-array": () => {
+          /** @type {Record<string,unknown>} */ (candidate.hosts.official).cohort = ["9.8.7"];
+        },
+        "cohort-empty-value": () => {
+          /** @type {Record<string,unknown>} */ (candidate.hosts.official).cohort = {
+            [codingAgent]: "",
+          };
+        },
+        "typebox-non-string": () => {
+          /** @type {Record<string,unknown>} */ (candidate.hosts.official).companions = {
+            typebox: true,
+          };
+        },
+        "provenance-non-record": () => {
+          /** @type {Record<string,unknown>} */ (candidate.hosts.official).provenance = true;
+        },
+        "observation-mismatch": () => {
+          candidate.hosts.official.observation = {
+            ...candidate.hosts.official.observation,
+            cliSha256: "0".repeat(64),
+          };
+        },
+        "official-leading-zero": () => {
+          candidate.hosts.official.version = "09.8.7";
+          candidate.hosts.official.observation = {
+            ...candidate.hosts.official.observation,
+            version: "09.8.7",
+          };
+          candidate.hosts.official.provenance = {
+            ...candidate.hosts.official.provenance,
+            version: "09.8.7",
+          };
+        },
+      };
+      mutations[kind]();
+      writeJson(join(directory, "release.json"), candidate);
+      if (kind !== "notes-mismatch" && kind !== "empty-notes" && kind !== "untrimmed-notes") {
+        writeFileSync(join(directory, "release-notes.md"), `${candidate.notes}\n`);
+      }
+      const nativeSpawnSync = childProcess.spawnSync;
+      const mock = subtest.mock.method(
+        childProcess,
+        "spawnSync",
+        (
+          /** @type {string} */ command,
+          /** @type {string[]} */ args,
+          /** @type {import("node:child_process").SpawnSyncOptionsWithStringEncoding} */ options,
+        ) => {
+          if (command === "tar") {
+            assert.ok(options.env, "verify must run tar inside isolatedEnvironment");
+            assert.equal(options.env.AWS_SECRET_ACCESS_KEY, undefined);
+          }
+          return nativeSpawnSync(command, args, options);
+        },
+      );
+      syncBuiltinESMExports();
+      subtest.after(() => {
+        mock.mock.restore();
+        syncBuiltinESMExports();
+      });
+      const result = await invoke(subtest, f, "verify", {
+        environment: { AWS_SECRET_ACCESS_KEY: "ambient-secret" },
+        args: [
+          "--artifact",
+          directory,
+          "--source-ref",
+          f.ref,
+          "--release-source",
+          releaseSourceArg,
+        ],
+      });
+      const patterns = {
+        "notes-mismatch": /Release notes differ from the candidate/,
+        "empty-notes": /Release notes are empty or untrimmed/,
+        "untrimmed-notes": /Release notes are empty or untrimmed/,
+        "sha512-mismatch": /tarball integrity changed/,
+        "missing-release-source": /missing a valid release source/,
+        "invalid-release-source": /invalid release source/,
+        "wrong-release-source": /different release source/,
+        "filename-dash": /Invalid release filename/,
+        "filename-dot": /Invalid release filename/,
+        "filename-slash": /Invalid release filename/,
+        "filename-glob": /Invalid release filename/,
+        "filename-control": /Invalid release filename/,
+        "filename-reserved": /Invalid release filename/,
+        "filename-ext": /Invalid release filename/,
+        "symlink-tarball": /must be a regular file/,
+        "missing-flavor": /Missing fork artifact verification/,
+        "cohort-array": /Missing official host identity/,
+        "cohort-empty-value": /Missing official host identity/,
+        "typebox-non-string": /Missing official host identity/,
+        "provenance-non-record": /Missing official host identity/,
+        "observation-mismatch": /consumer used a different cliSha256/,
+        "official-leading-zero": /Missing exact official host identity/,
+      };
+      refused(result, patterns[kind]);
+    });
+  }
+});
+
+await test("packedManifest rejects non-package entries, parent traversal, duplicate entries, and glob plugin paths; releaseNotes normalizes CRLF", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "npm-release-evidence-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // CRLF CHANGELOG normalization
+  const changelogDir = join(root, "crlf");
+  mkdirSync(changelogDir);
+  writeFileSync(
+    join(changelogDir, "CHANGELOG.md"),
+    "## 1.0.0\r\n\r\nFirst line.\r\nSecond line.\r\n\r\n## 0.9.0\r\n\r\nOlder.\r\n",
+  );
+  assert.equal(releaseNotes(changelogDir, "1.0.0"), "First line.\nSecond line.");
+
+  // Helper to build a raw tar archive with arbitrary member paths (including duplicates or traversal)
+  /** @param {[string, string][]} entries @param {string} outFile */
+  const writeRawTgz = (entries, outFile) => {
+    /** @type {Buffer[]} */
+    const chunks = [];
+    for (const [entryName, body] of entries) {
+      const content = Buffer.from(body, "utf8");
+      const header = Buffer.alloc(512);
+      header.write(entryName, 0, 100, "utf8");
+      header.write("0000644\0", 100, 8, "ascii");
+      header.write("0000000\0", 108, 8, "ascii");
+      header.write("0000000\0", 116, 8, "ascii");
+      header.write(`${content.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+      header.write("00000000000\0", 136, 12, "ascii");
+      header.fill(0x20, 148, 156);
+      header.write("0", 156, 1, "ascii");
+      header.write("ustar\0", 257, 6, "ascii");
+      header.write("00", 263, 2, "ascii");
+      let checksum = 0;
+      for (const byte of header) {
+        checksum += byte;
+      }
+      header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+      chunks.push(header, content);
+      const rem = content.length % 512;
+      if (rem !== 0) {
+        chunks.push(Buffer.alloc(512 - rem));
+      }
+    }
+    chunks.push(Buffer.alloc(1024));
+    writeFileSync(outFile, Buffer.concat(chunks));
+  };
+
+  const outside = join(root, "outside.tar");
+  writeRawTgz(
+    [
+      ["package/package.json", JSON.stringify({ name: "pi-oracle", version: "1.0.0" })],
+      ["evil.txt", "nope"],
+    ],
+    outside,
+  );
+  assert.throws(() => packedManifest(outside), /Unexpected archive entry outside package\//);
+
+  const traversal = join(root, "traversal.tar");
+  writeRawTgz(
+    [
+      ["package/package.json", JSON.stringify({ name: "pi-oracle", version: "1.0.0" })],
+      ["package/sub/../escape.txt", "nope"],
+    ],
+    traversal,
+  );
+  assert.throws(() => packedManifest(traversal), /parent traversal/);
+
+  const duplicate = join(root, "duplicate.tar");
+  writeRawTgz(
+    [
+      ["package/package.json", JSON.stringify({ name: "pi-oracle", version: "1.0.0" })],
+      ["package/package.json", JSON.stringify({ name: "pi-oracle", version: "9.9.9" })],
+    ],
+    duplicate,
+  );
+  assert.throws(() => packedManifest(duplicate), /Duplicate archive entry/);
+
+  const globPlugin = join(root, "glob-plugin.tar");
+  writeRawTgz(
+    [
+      [
+        "package/package.json",
+        JSON.stringify({ name: "pi-oracle", version: "1.0.0", chord: { plugins: ["plugins/*"] } }),
+      ],
+      ["package/plugins/[a]/plugin.json", JSON.stringify({ version: "1.0.0" })],
+    ],
+    globPlugin,
+  );
+  assert.throws(() => packedManifest(globPlugin), /Unsafe archive extraction path/);
+});
+
+await test("deterministicTgz streams byte-identical archives across mtime changes, strips TAR_OPTIONS, rejects unsafe members, and extracts cleanly", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "npm-release-det-tgz-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sourceDir = join(root, "src");
+  mkdirSync(join(sourceDir, "tarballs"), { recursive: true });
+  writeFileSync(join(sourceDir, "receipt.json"), '{"ref":"aaa"}\n');
+  writeFileSync(join(sourceDir, "manifest.json"), '{"packages":[]}\n');
+  writeFileSync(join(sourceDir, "tarballs/pkg.tgz"), "tarball-bytes");
+
+  const baseEnv = {
+    ...isolatedEnvironment(join(root, "isolated")),
+    PATH: gnuTarPath(),
+    TAR_OPTIONS: "--nonexistent-tar-option",
+  };
+  const firstPath = join(root, "first.tgz");
+  const secondPath = join(root, "second.tgz");
+  deterministicTgz(
+    sourceDir,
+    ["tarballs/pkg.tgz", "receipt.json", "manifest.json"],
+    firstPath,
+    baseEnv,
+  );
+  utimesSync(join(sourceDir, "receipt.json"), 1_700_000_000, 1_700_000_000);
+  utimesSync(join(sourceDir, "manifest.json"), 1_800_000_000, 1_800_000_000);
+  deterministicTgz(
+    sourceDir,
+    ["manifest.json", "receipt.json", "tarballs/pkg.tgz", "receipt.json"],
+    secondPath,
+    baseEnv,
+  );
+  assert.deepEqual(readFileSync(firstPath), readFileSync(secondPath));
+  assert.equal(await sha256File(firstPath), await sha256File(secondPath));
+
+  const listed = exec("tar", ["-tzf", firstPath], root).split("\n");
+  assert.deepEqual(listed, ["manifest.json", "receipt.json", "tarballs/pkg.tgz"]);
+  const extracted = join(root, "extracted");
+  mkdirSync(extracted);
+  exec("tar", ["-xzf", firstPath, "-C", extracted], root);
+  assert.equal(readFileSync(join(extracted, "receipt.json"), "utf8"), '{"ref":"aaa"}\n');
+  assert.equal(readFileSync(join(extracted, "manifest.json"), "utf8"), '{"packages":[]}\n');
+  assert.equal(readFileSync(join(extracted, "tarballs/pkg.tgz"), "utf8"), "tarball-bytes");
+
+  assert.throws(
+    () => deterministicTgz(sourceDir, [], join(root, "empty.tgz"), baseEnv),
+    /at least one member/,
+  );
+  for (const badMember of ["", "/etc/passwd", "-bad", "../escape", "sub/../escape", "bad\\path"]) {
+    assert.throws(
+      () => deterministicTgz(sourceDir, [badMember], join(root, "bad.tgz"), baseEnv),
+      /Unsafe archive member path/,
+      badMember,
+    );
+  }
+  symlinkSync(join(sourceDir, "receipt.json"), join(sourceDir, "link.json"));
+  assert.throws(
+    () => deterministicTgz(sourceDir, ["link.json"], join(root, "symlink.tgz"), baseEnv),
+    /must be a regular file/,
+  );
+  assert.throws(
+    () => deterministicTgz(sourceDir, ["tarballs"], join(root, "dir.tgz"), baseEnv),
+    /must be a regular file/,
+  );
+  const colonArchive = join(root, "host:archive.tgz");
+  deterministicTgz(sourceDir, ["receipt.json"], colonArchive, baseEnv);
+  assert.ok(existsSync(colonArchive));
+});
+
+await test("publish captures exact GitHub API payloads, enforces asset idempotency/tamper, annotated tag safety, and token guards", async (t) => {
+  await t.test("fresh publish payloads and markers", async (subtest) => {
+    const f = publicationFixture(subtest, true);
+    const boundary = publicationBoundary(subtest, f);
+    const result = await invoke(subtest, f, "publish", {
+      args: [...f.args, "--qualification", f.qualification],
+      environment: f.environment,
+      data: () => (boundary.published ? f.metadata() : f.metadata("4.0.0")),
+      published: f.published,
+    });
+    assert.equal(result.failed, false, result.errors);
+
+    const tagCall = boundary.calls.find(
+      ({ command, args }) => command === "gh" && args[1] === `repos/${f.repository}/git/tags`,
+    );
+    assert.ok(tagCall && typeof tagCall.input === "string");
+    assert.deepEqual(JSON.parse(tagCall.input), {
+      tag: `v${f.version}`,
+      message: `${f.name} ${f.version}`,
+      object: f.ref,
+      type: "commit",
+    });
+
+    const refCall = boundary.calls.find(
+      ({ command, args }) => command === "gh" && args[1] === `repos/${f.repository}/git/refs`,
+    );
+    assert.ok(refCall && typeof refCall.input === "string");
+    assert.deepEqual(JSON.parse(refCall.input), {
+      ref: `refs/tags/v${f.version}`,
+      sha: "c".repeat(40),
+    });
+
+    const releaseCall = boundary.calls.find(
+      ({ command, args }) => command === "gh" && args[1] === `repos/${f.repository}/releases`,
+    );
+    assert.ok(releaseCall && typeof releaseCall.input === "string");
+    const releasePayload = readRecord(JSON.parse(releaseCall.input));
+    assert.equal(releasePayload.tag_name, `v${f.version}`);
+    assert.equal(releasePayload.draft, true);
+    assert.ok(string(releasePayload.body).includes(`\n${sourceMarker(f.ref)}\n`));
+    assert.ok(
+      string(releasePayload.body).includes(`\n${releaseMarker(f.ref, f.candidate.integrity)}\n`),
+    );
+
+    const uploads = boundary.calls.filter(
+      ({ command, args }) => command === "gh" && args[0] === "release" && args[1] === "upload",
+    );
+    assert.equal(uploads.length, 4);
+    assert.ok(uploads.some(({ args }) => string(args[3]).endsWith(f.candidate.filename)));
+    assert.ok(uploads.some(({ args }) => string(args[3]).endsWith("verification-123-1.json")));
+    assert.ok(uploads.some(({ args }) => string(args[3]).endsWith("qualification-123-1.json")));
+    assert.ok(uploads.some(({ args }) => /fork-host-[a-f0-9]{64}\.tgz$/.test(string(args[3]))));
+  });
+
+  await t.test(
+    "existing asset idempotency skips matching assets and rejects tampered assets",
+    async (subtest) => {
+      for (const mode of ["matching", "tampered"]) {
+        await subtest.test(mode, async (caseTest) => {
+          const f = publicationFixture(caseTest, true);
+          const releaseSha = createHash("sha256")
+            .update(readFileSync(join(f.directory, "release.json")))
+            .digest("hex");
+          const existingAssets = [
+            {
+              name: f.candidate.filename,
+              digest:
+                mode === "matching" ? `sha256:${f.candidate.sha256}` : `sha256:${"0".repeat(64)}`,
+            },
+            {
+              name: "verification-123-1.json",
+              digest: `sha256:${releaseSha}`,
+            },
+          ];
+          const boundary = publicationBoundary(caseTest, f, {
+            recovery: true,
+            releaseListOverride: [
+              [
+                {
+                  tag_name: `v${f.version}`,
+                  draft: true,
+                  prerelease: false,
+                  body: releaseMarker(f.ref, f.candidate.integrity),
+                  assets: existingAssets,
+                },
+              ],
+            ],
+          });
+          const result = await invoke(caseTest, f, "publish", {
+            args: [...f.args, "--qualification", f.qualification],
+            environment: f.environment,
+            data: f.metadata(),
+            published: f.published,
+          });
+          if (mode === "matching") {
+            assert.equal(result.failed, false, result.errors);
+            const uploads = boundary.calls.filter(
+              ({ command, args }) =>
+                command === "gh" && args[0] === "release" && args[1] === "upload",
+            );
+            // Only fork-host-*.tgz and qualification-123-1.json should be uploaded; existing 2 skipped
+            assert.equal(uploads.length, 2);
+          } else {
+            refused(result, /Existing GitHub release asset differs/);
+          }
+        });
+      }
+    },
+  );
+
+  await t.test(
+    "annotated tag dereference succeeds for valid chains and fails closed on bad SHA, cycle, or depth > 16",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      const tagA = "1".repeat(40);
+      const tagB = "2".repeat(40);
+      await subtest.test("valid 2-hop chain", async (caseTest) => {
+        const boundary = publicationBoundary(caseTest, f, {
+          recovery: true,
+          existingRefResponse: [
+            { ref: `refs/tags/v${f.version}`, object: { type: "tag", sha: tagA } },
+          ],
+          tagObjects: {
+            [tagA]: { object: { type: "tag", sha: tagB } },
+            [tagB]: { object: { type: "commit", sha: f.ref } },
+          },
+        });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: f.environment,
+          data: f.metadata(),
+          published: f.published,
+        });
+        assert.equal(result.failed, false, result.errors);
+        assert.equal(
+          boundary.calls.some(({ args }) => args[1] === `repos/${f.repository}/git/tags`),
+          false,
+        );
+      });
+      await subtest.test("invalid tag SHA", async (caseTest) => {
+        publicationBoundary(caseTest, f, {
+          existingRefResponse: [
+            { ref: `refs/tags/v${f.version}`, object: { type: "tag", sha: "not-hex" } },
+          ],
+        });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: f.environment,
+          data: f.metadata("4.0.0"),
+        });
+        refused(result, /Invalid annotated tag object SHA/);
+      });
+      await subtest.test("tag cycle", async (caseTest) => {
+        publicationBoundary(caseTest, f, {
+          existingRefResponse: [
+            { ref: `refs/tags/v${f.version}`, object: { type: "tag", sha: tagA } },
+          ],
+          tagObjects: {
+            [tagA]: { object: { type: "tag", sha: tagB } },
+            [tagB]: { object: { type: "tag", sha: tagA } },
+          },
+        });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: f.environment,
+          data: f.metadata("4.0.0"),
+        });
+        refused(result, /depth limit or formed a cycle/);
+      });
+      await subtest.test("chain depth > 16", async (caseTest) => {
+        /** @type {Record<string,object>} */
+        const chain = {};
+        for (let i = 0; i < 18; i++) {
+          const cur = String(i).padStart(40, "0");
+          const next = String(i + 1).padStart(40, "0");
+          chain[cur] = { object: { type: "tag", sha: next } };
+        }
+        publicationBoundary(caseTest, f, {
+          existingRefResponse: [
+            {
+              ref: `refs/tags/v${f.version}`,
+              object: { type: "tag", sha: "0".repeat(40) },
+            },
+          ],
+          tagObjects: chain,
+        });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: f.environment,
+          data: f.metadata("4.0.0"),
+        });
+        refused(result, /depth limit or formed a cycle/);
+      });
+    },
+  );
+
+  await t.test(
+    "missing RELEASE_TAG_TOKEN, missing GH_TOKEN, and invalid created tag SHA fail before mutating refs",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      await subtest.test("missing RELEASE_TAG_TOKEN", async (caseTest) => {
+        const boundary = publicationBoundary(caseTest, f);
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: { ...f.environment, RELEASE_TAG_TOKEN: undefined },
+          data: f.metadata("4.0.0"),
+        });
+        refused(result, /RELEASE_TAG_TOKEN/);
+        assert.equal(
+          boundary.calls.some(({ args }) => args[1] === `repos/${f.repository}/git/tags`),
+          false,
+          "must not create orphan git tag object when RELEASE_TAG_TOKEN is missing",
+        );
+      });
+      await subtest.test("invalid created tag SHA", async (caseTest) => {
+        const boundary = publicationBoundary(caseTest, f, { createdTagSha: "not-a-sha" });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: f.environment,
+          data: f.metadata("4.0.0"),
+        });
+        refused(result, /Created tag object SHA is invalid/);
+        assert.equal(
+          boundary.calls.some(({ args }) => args[1] === `repos/${f.repository}/git/refs`),
+          false,
+        );
+      });
+      await subtest.test("missing GH_TOKEN", async (caseTest) => {
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: { ...f.environment, GH_TOKEN: undefined },
+          data: f.metadata("4.0.0"),
+        });
+        refused(result, /Publication requires GH_TOKEN/);
+      });
+    },
+  );
+
+  await t.test(
+    "NPM_BOOTSTRAP_TOKEN trims whitespace and rejects embedded newlines",
+    async (subtest) => {
+      await subtest.test("trims surrounding whitespace", async (caseTest) => {
+        const f = publicationFixture(caseTest);
+        const boundary = publicationBoundary(caseTest, f, {
+          bootstrap: true,
+          expectedBootstrapToken: "trimmed-token",
+        });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: { ...f.environment, NPM_BOOTSTRAP_TOKEN: "  trimmed-token \t " },
+          status: () => (boundary.published ? 200 : 404),
+          data: () => (boundary.published ? f.metadata() : null),
+          published: f.published,
+        });
+        assert.equal(result.failed, false, result.errors);
+      });
+      await subtest.test("rejects embedded newline", async (caseTest) => {
+        const f = publicationFixture(caseTest);
+        publicationBoundary(caseTest, f, { bootstrap: true });
+        const result = await invoke(caseTest, f, "publish", {
+          args: [...f.args, "--qualification", f.qualification],
+          environment: { ...f.environment, NPM_BOOTSTRAP_TOKEN: "line1\nline2" },
+          status: 404,
+          data: null,
+        });
+        refused(result, /must not contain newline/);
+      });
+    },
+  );
+
+  await t.test(
+    "checkRegistry rejects published version with wrong repository identity before writes",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      const boundary = publicationBoundary(subtest, f);
+      const bad = f.metadata("4.0.0");
+      bad.versions[f.version] = {
+        name: f.name,
+        version: f.version,
+        repository: { url: "https://github.com/other/pi-oracle.git" },
+        dist: { integrity: f.candidate.integrity },
+      };
+      const result = await invoke(subtest, f, "publish", {
+        args: [...f.args, "--qualification", f.qualification],
+        environment: f.environment,
+        data: bad,
+      });
+      refused(result, /repository identity/);
+      assert.equal(
+        boundary.calls.some(({ command, args }) => command === "npm" || args.includes("POST")),
+        false,
+      );
+    },
+  );
+
+  await t.test(
+    "verifyPublication retries per-attempt TimeoutError while deadline still has remaining time",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      const boundary = publicationBoundary(subtest, f);
+      let elapsed = 0;
+      subtest.mock.method(Date, "now", () => elapsed);
+      /** @type {AbortController | undefined} */
+      let activeTimeout;
+      subtest.mock.method(AbortSignal, "timeout", () => {
+        activeTimeout = new AbortController();
+        return activeTimeout.signal;
+      });
+      subtest.mock.method(
+        globalThis,
+        "setTimeout",
+        (/** @type {()=>void} */ callback, /** @type {number} */ delay) => {
+          elapsed += delay;
+          callback();
+        },
+      );
+      let exactAttempts = 0;
+      const result = await invoke(subtest, f, "publish", {
+        args: [...f.args, "--qualification", f.qualification],
+        environment: f.environment,
+        data: () => (boundary.published ? f.metadata() : f.metadata("4.0.0")),
+        published: () => {
+          exactAttempts++;
+          if (exactAttempts === 1) {
+            elapsed += 30_000;
+            const timeoutError = new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            );
+            activeTimeout?.abort(timeoutError);
+            throw timeoutError;
+          }
+          return f.published;
+        },
+      });
+      assert.equal(result.failed, false, result.errors);
+      assert.equal(exactAttempts, 2);
+      assert.ok(result.logs.some((line) => line.includes("registry request timed out")));
+    },
+  );
+});
+
+await test("verifyQualification, publicationInputs, and verifyEnvironment reject malformed receipts, jobs, and policies", async (t) => {
+  await t.test(
+    "publicationInputs rejects repo mismatch, missing OIDC, and invalid run/ref values",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      /** @type {[Record<string,string|undefined>, string[], RegExp][]} */
+      const cases = [
+        [
+          { ...f.environment, GITHUB_REPOSITORY: "fitchmultz/other" },
+          ["--repository", f.repository, ...f.args, "--qualification", f.qualification],
+          /Caller repository differs from GITHUB_REPOSITORY/,
+        ],
+        [
+          { ...f.environment, ACTIONS_ID_TOKEN_REQUEST_TOKEN: undefined },
+          [...f.args, "--qualification", f.qualification],
+          /OIDC permission is missing/,
+        ],
+        [
+          { ...f.environment, GITHUB_RUN_ID: "0" },
+          [...f.args, "--qualification", f.qualification],
+          /Missing GitHub run identity/,
+        ],
+        [
+          { ...f.environment, GITHUB_RUN_ATTEMPT: "01" },
+          [...f.args, "--qualification", f.qualification],
+          /Missing GitHub run attempt/,
+        ],
+        [
+          f.environment,
+          [
+            "--artifact",
+            f.directory,
+            "--fork",
+            f.fork,
+            "--source-ref",
+            "not-hex",
+            "--release-source",
+            f.ref,
+            "--official-version",
+            "9.8.7",
+            "--fork-ref",
+            forkRef,
+            "--qualification",
+            f.qualification,
+          ],
+          /publish requires exact --source-ref/,
+        ],
+        [
+          f.environment,
+          [
+            "--artifact",
+            f.directory,
+            "--fork",
+            f.fork,
+            "--source-ref",
+            f.ref,
+            "--release-source",
+            "not-hex",
+            "--official-version",
+            "9.8.7",
+            "--fork-ref",
+            forkRef,
+            "--qualification",
+            f.qualification,
+          ],
+          /publish requires exact --release-source/,
+        ],
+      ];
+      for (const [environment, args, pattern] of cases) {
+        const result = await invoke(subtest, f, "publish", { environment, args });
+        refused(result, pattern);
+      }
+    },
+  );
+
+  await t.test(
+    "verifyQualification negative matrix (schema, cardinality, timestamps, total_count)",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      const modes = /** @type {const} */ ([
+        "bad-schema",
+        "zero-jobs",
+        "two-jobs",
+        "bad-timestamp",
+        "reversed-timestamps",
+        "bad-total-count",
+      ]);
+      for (const mode of modes) {
+        await subtest.test(mode, async (caseTest) => {
+          let qualificationPath = f.qualification;
+          if (mode === "bad-schema") {
+            qualificationPath = join(f.root, "qualification-bad-schema.json");
+            const receipt = readObject(f.qualification);
+            receipt.schema = 2;
+            writeJson(qualificationPath, receipt);
+          }
+          const validJob = {
+            name: "Release qualification",
+            run_id: f.environment.GITHUB_RUN_ID,
+            run_attempt: 1,
+            head_sha: f.ref,
+            status: "completed",
+            conclusion: "success",
+            runner_id: 77,
+            runner_name: "GitHub Actions 77",
+            started_at: mode === "bad-timestamp" ? "1" : "2026-10-31T13:54:31Z",
+            completed_at:
+              mode === "reversed-timestamps" ? "2026-10-31T13:50:00Z" : "2026-10-31T13:56:26Z",
+          };
+          publicationBoundary(caseTest, f, {
+            qualificationPages: () => {
+              if (mode === "zero-jobs") {
+                return [{ total_count: 0, jobs: [] }];
+              }
+              if (mode === "two-jobs") {
+                return [{ total_count: 2, jobs: [validJob, validJob] }];
+              }
+              if (mode === "bad-total-count") {
+                return [
+                  { total_count: 2, jobs: [validJob] },
+                  { total_count: 3, jobs: [] },
+                ];
+              }
+              return [{ total_count: 1, jobs: [validJob] }];
+            },
+          });
+          const result = await invoke(caseTest, f, "publish", {
+            args: [...f.args, "--qualification", qualificationPath],
+            environment: f.environment,
+            data: f.metadata("4.0.0"),
+          });
+          const patterns = {
+            "bad-schema": /Unexpected release qualification schema/,
+            "zero-jobs": /Expected one Release qualification job/,
+            "two-jobs": /Expected one Release qualification job/,
+            "bad-timestamp": /invalid execution timestamps/,
+            "reversed-timestamps": /invalid execution timestamps/,
+            "bad-total-count": /count does not match total_count/,
+          };
+          refused(result, patterns[mode]);
+        });
+      }
+    },
+  );
+
+  await t.test(
+    "verifyEnvironment rejects protected_branches, total_count mismatch, and extra branches",
+    async (subtest) => {
+      const f = publicationFixture(subtest, true);
+      for (const [label, opts, pattern] of /** @type {const} */ ([
+        [
+          "protected_branches",
+          {
+            environmentPolicy: { custom_branch_policies: true, protected_branches: true },
+          },
+          /arbitrary protected branches/,
+        ],
+        [
+          "total_count mismatch",
+          {
+            branchPoliciesResponse: {
+              total_count: 2,
+              branch_policies: [{ name: "main", type: "branch" }],
+            },
+          },
+          /branch policy count differs/,
+        ],
+        [
+          "extra branch",
+          {
+            branchPoliciesResponse: {
+              total_count: 2,
+              branch_policies: [
+                { name: "main", type: "branch" },
+                { name: "release/*", type: "branch" },
+              ],
+            },
+          },
+          /unexpected branch or tag/,
+        ],
+      ])) {
+        await subtest.test(label, async (caseTest) => {
+          publicationBoundary(caseTest, f, opts);
+          const result = await invoke(caseTest, f, "publish", {
+            args: [...f.args, "--qualification", f.qualification],
+            environment: f.environment,
+            data: f.metadata("4.0.0"),
+          });
+          refused(result, pattern);
+        });
+      }
+    },
+  );
+});
+
+await test("prepare validates --recovered and exact host/source options before calling prepareHost", async (t) => {
+  const f = publicationFixture(t, true);
+  // Mismatched receipt checksum fails before any network call (prepareHost would hit fetch)
+  const badReceipt = await invoke(t, f, "prepare", {
+    args: [
+      "--source-ref",
+      f.ref,
+      "--release-source",
+      f.ref,
+      "--official-version",
+      "9.8.7",
+      "--fork-ref",
+      forkRef,
+      "--fork",
+      f.fork,
+      "--output",
+      join(f.root, "out-1"),
+      "--recovered",
+      f.directory,
+      "--recovered-sha256",
+      f.candidate.sha256,
+      "--recovered-receipt-sha256",
+      "0".repeat(64),
+    ],
+  });
+  refused(badReceipt, /Selected draft receipt changed/);
+  assert.deepEqual(badReceipt.requests, []);
+
+  // Invalid --official-version fails before any network call
+  const badOfficial = await invoke(t, f, "prepare", {
+    args: [
+      "--source-ref",
+      f.ref,
+      "--release-source",
+      f.ref,
+      "--official-version",
+      "09.8.7",
+      "--fork",
+      f.fork,
+      "--output",
+      join(f.root, "out-2"),
+    ],
+  });
+  refused(badOfficial, /stable x\.y\.z/);
+  assert.deepEqual(badOfficial.requests, []);
+
+  // Empty --source-ref fails before any network call
+  const badSourceRef = await invoke(t, f, "prepare", {
+    args: [
+      "--source-ref",
+      "",
+      "--release-source",
+      f.ref,
+      "--fork",
+      f.fork,
+      "--output",
+      join(f.root, "out-3"),
+    ],
+  });
+  refused(badSourceRef, /Invalid --source-ref/);
+  assert.deepEqual(badSourceRef.requests, []);
 });

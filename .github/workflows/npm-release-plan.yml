@@ -62,8 +62,12 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
           SOURCE_REF: ${{ github.sha }}
         run: |
-          printf 'automation-ref=%s\n' "$AUTOMATION_REF" >> "$GITHUB_OUTPUT"
           node automation/scripts/npm-release.mjs plan --source extension --source-ref "$SOURCE_REF"
+          RESOLVED_AUTOMATION_REF="$(git -C automation rev-parse HEAD)"
+          if [[ ! "$RESOLVED_AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]] || [[ "$RESOLVED_AUTOMATION_REF" == *$'\r'* ]] || [[ "$RESOLVED_AUTOMATION_REF" == *$'\n'* ]]; then
+            echo "Invalid resolved automation ref" >&2
+            exit 1
+          fi
+          printf 'automation-ref=%s\n' "$RESOLVED_AUTOMATION_REF" >> "$GITHUB_OUTPUT"

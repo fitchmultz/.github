@@ -11,13 +11,24 @@ export function registryData(value, name) {
   );
   const versions = readRecord(data.versions ?? {});
   const tag = readRecord(data["dist-tags"] ?? {}).latest;
-  const latest = typeof tag === "string" ? tag : undefined;
+  const latest = typeof tag === "string" && Object.hasOwn(versions, tag) ? tag : undefined;
   return { versions, latest };
 }
 
-/** @param {unknown} value */
+/** @param {unknown} value @returns {string | undefined} */
 export function publishedIntegrity(value) {
-  return isRecord(value) && isRecord(value.dist) ? value.dist.integrity : undefined;
+  return isRecord(value) && isRecord(value.dist) && typeof value.dist.integrity === "string"
+    ? value.dist.integrity
+    : undefined;
+}
+
+/** @param {unknown} value @param {string} field */
+function optionalBoolean(value, field) {
+  if (value === undefined) {
+    return false;
+  }
+  assert.ok(typeof value === "boolean", `GitHub release ${field} must be a boolean`);
+  return value;
 }
 
 /** @param {unknown} value */
@@ -25,8 +36,8 @@ export function githubRelease(value) {
   const release = readRecord(value);
   return {
     tag_name: string(release.tag_name),
-    draft: Boolean(release.draft),
-    prerelease: Boolean(release.prerelease),
+    draft: optionalBoolean(release.draft, "draft"),
+    prerelease: optionalBoolean(release.prerelease, "prerelease"),
     body: string(release.body ?? ""),
     assets: records(release.assets ?? []),
   };
@@ -61,6 +72,22 @@ export function newer(candidate, latest) {
   return false;
 }
 
+const forbiddenPublishKeys = new Set([
+  "provenance-file",
+  "dry-run",
+  "strict-ssl",
+  "proxy",
+  "https-proxy",
+  "http-proxy",
+  "noproxy",
+  "ca",
+  "cafile",
+  "userconfig",
+  "globalconfig",
+  "replace-registry-host",
+  "ignore-scripts",
+]);
+
 /** @param {import("./common.mjs").FleetEntry|undefined} entry @param {string} repository @param {Record<string,unknown>} manifest */
 export function identity(entry, repository, manifest) {
   assert.ok(
@@ -68,7 +95,10 @@ export function identity(entry, repository, manifest) {
     "Repository has no enabled, owned npm release channel",
   );
   assert.equal(manifest.name, entry.npmPackage, "Package name differs from the owned npm channel");
-  assert.notEqual(manifest.private, true, "Private packages cannot be released");
+  assert.ok(
+    manifest.private === undefined || manifest.private === false,
+    "Private packages cannot be released",
+  );
   versionParts(manifest.version);
   const url =
     typeof manifest.repository === "string"
@@ -89,6 +119,10 @@ export function identity(entry, repository, manifest) {
         !/auth|password|username|token|otp|certfile|keyfile/i.test(key),
         "Credential-shaped publishConfig is forbidden",
       );
+      assert.ok(
+        !forbiddenPublishKeys.has(key.toLowerCase()),
+        `Forbidden publishConfig key: ${key}`,
+      );
       if (value !== null && typeof value === "object") {
         inspect(Array.isArray(value) ? readArray(value) : readRecord(value));
       }
@@ -102,20 +136,47 @@ export function identity(entry, repository, manifest) {
     }
   }
   inspect(config);
-  assert.equal(config.tag ?? "latest", "latest", "Only the latest channel is automated");
+  assert.ok(
+    config.tag === undefined || config.tag === "latest",
+    "Only the latest channel is automated",
+  );
   assert.ok(
     config.access === undefined || config.access === "public",
     "Only public publishing is allowed",
   );
-  assert.notEqual(config.provenance, false, "Automatic releases require npm provenance");
+  assert.ok(
+    config.provenance === undefined || config.provenance === true,
+    "Automatic releases require npm provenance",
+  );
   return { name: entry.npmPackage, version: string(manifest.version) };
 }
 
 /** @param {string} source */
 export const sourceMarker = (source) => `<!-- pi-npm-source: ${source} -->`;
-/** @param {unknown} text */
+/** @param {unknown} text @returns {string | undefined} */
 export function markedSource(text) {
-  return /^<!-- pi-npm-source: ([a-f0-9]{40}) -->$/m.exec(
-    typeof text === "string" ? text : "",
-  )?.[1];
+  if (typeof text !== "string") {
+    return;
+  }
+  const sources = new Set(
+    [...text.matchAll(/^<!-- pi-npm-source: ([a-f0-9]{40}) -->\r?$/gm)].map((match) => match[1]),
+  );
+  return sources.size === 1 ? [...sources][0] : undefined;
+}
+
+/** @param {string} source @param {string} integrity */
+export const releaseMarker = (source, integrity) =>
+  `<!-- pi-npm-release: ${source} ${integrity} -->`;
+
+/** @param {unknown} text @returns {{ source: string, integrity: string } | undefined} */
+export function parseReleaseMarker(text) {
+  if (typeof text !== "string") {
+    return;
+  }
+  const matches = [...text.matchAll(/^<!-- pi-npm-release: ([a-f0-9]{40}) (sha512-\S+) -->\r?$/gm)];
+  if (matches.length !== 1) {
+    return;
+  }
+  const [, source, integrity] = matches[0] ?? [];
+  return source !== undefined && integrity !== undefined ? { source, integrity } : undefined;
 }
