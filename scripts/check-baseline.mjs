@@ -1,31 +1,13 @@
 import assert from "node:assert/strict";
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
-import {
-  basename,
-  dirname,
-  extname,
-  isAbsolute,
-  matchesGlob,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import fs from "node:fs";
+import path from "node:path";
 import { forEachChild, parse as parseShell } from "unbash";
 import { parse } from "yaml";
 import { checkQuality, inventory } from "./check-quality.mjs";
-import {
-  concurrently,
-  consoleReporter,
-  isRecord,
-  present,
-  readArray,
-  readRecord,
-  spawnCapture,
-  string,
-} from "./common.mjs";
+import * as c from "./common.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
-/** @import { Assignment, Case, Command, CompoundList, Elif, If, SyntaxNode, Word, WordPart } from "unbash" */
+/** @import { Assignment, Case, Command, Elif, If, SyntaxNode, Word, WordPart } from "unbash" */
 
 const MAX_VALUES = 64;
 const MAX_EXPANSION_PASSES = 8;
@@ -33,78 +15,64 @@ const MAX_INLINE_DEPTH = 6;
 const RUST_CLIPPY_TIMEOUT_MS = 1_800_000;
 const usage =
   "Usage: node scripts/check-baseline.mjs\n\nOptions:\n  -h, --help  Show this help message\n";
+const errMsg = (/** @type {unknown} */ e) => (e instanceof Error ? e.message : String(e));
+const envTool = (/** @type {string} */ k, /** @type {string} */ d, v = process.env[k]?.trim()) =>
+  c.present(v) ? v : d;
+const shellcheck = envTool("SHELLCHECK", "shellcheck");
+const actionlint = envTool("ACTIONLINT", "actionlint");
+const ruff = envTool("RUFF", "ruff");
 
-/** @param {string | undefined} value @param {string} fallback */
-const toolCommand = (value, fallback) => {
-  const trimmed = value?.trim() ?? "";
-  return trimmed === "" ? fallback : trimmed;
-};
-
-const shellcheck = toolCommand(process.env.SHELLCHECK, "shellcheck");
-const actionlint = toolCommand(process.env.ACTIONLINT, "actionlint");
-const ruff = toolCommand(process.env.RUFF, "ruff");
-
-/**
- * @param {Reporter} report
- * @param {string} command
- * @param {readonly string[]} args
- * @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number, env?: NodeJS.ProcessEnv }} [options]
- * @returns {Promise<string>}
- */
-async function run(report, command, args, { quiet = false, timeout = 600_000, ...options } = {}) {
-  report.log(`$ ${command} ${args.join(" ")}`);
-  const result = await spawnCapture(command, args, { timeout, ...options });
-  if (!quiet || result.status !== 0) {
-    report.write(result.stdout);
-    report.error(result.stderr);
+/** @param {Reporter} report @param {string} cmd @param {readonly string[]} args @param {{ quiet?: boolean, cwd?: string, input?: string, timeout?: number, env?: NodeJS.ProcessEnv }} [opts] */
+async function run(report, cmd, args, { quiet = false, timeout = 600_000, ...opts } = {}) {
+  report.log(`$ ${cmd} ${args.join(" ")}`);
+  const res = await c.spawnCapture(cmd, args, { timeout, ...opts });
+  if (!quiet || res.status !== 0) {
+    report.write(res.stdout);
+    report.error(res.stderr);
   }
-  if (result.error !== undefined) {
-    throw result.error;
+  if (res.error !== undefined) {
+    throw res.error;
   }
-  if (result.status !== 0) {
-    throw new Error(`${command} exited ${String(result.status)} (${result.signal ?? "no signal"})`);
+  if (res.status !== 0) {
+    throw new Error(`${cmd} exited ${String(res.status)} (${res.signal ?? "no signal"})`);
   }
-  return result.stdout;
+  return res.stdout;
 }
 
 /** @param {string} file */
 function parseYamlRecord(file) {
-  /** @type {unknown} */
-  let parsed;
   try {
-    parsed = parse(readFileSync(file, "utf8"));
+    return c.readRecord(parse(fs.readFileSync(file, "utf8")), `${file}: expected a YAML mapping`);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`${file}: invalid YAML: ${message}`, { cause: error });
+    if (error instanceof assert.AssertionError) {
+      throw error;
+    }
+    throw new Error(`${file}: invalid YAML: ${errMsg(error)}`, { cause: error });
   }
-  return readRecord(parsed, `${file}: expected a YAML mapping`);
 }
 
-/** @param {unknown} value @param {string} location */
-const readRecords = (value, location) =>
-  readArray(value, `${location}: expected a list`).map((item, index) =>
-    readRecord(item, `${location} step ${index + 1}: expected a mapping`),
-  );
+/** @param {unknown} value @param {string} loc */
+const readRecords = (value, loc) =>
+  c
+    .readArray(value, `${loc}: expected a list`)
+    .map((item, i) => c.readRecord(item, `${loc} step ${i + 1}: expected a mapping`));
 
 /** @param {string} file @param {Reporter} report */
 async function checkComposite(file, report) {
-  const action = parseYamlRecord(file);
-  const runs = readRecord(action.runs, `${file}: missing runs`);
+  const runs = c.readRecord(parseYamlRecord(file).runs, `${file}: missing runs`);
   if (runs.using !== "composite") {
     return;
   }
-  for (const [index, step] of readRecords(runs.steps, `${file}: runs.steps`).entries()) {
+  for (const [i, step] of readRecords(runs.steps, `${file}: runs.steps`).entries()) {
     if (step.run === undefined) {
       continue;
     }
-    const loc = `${file}: step ${index + 1}`;
-    const shell = string(step.shell, `${loc}: missing step shell`).trim().split(/\s+/)[0];
+    const loc = `${file}: step ${i + 1}`;
+    const shell = c.string(step.shell, `${loc}: missing step shell`).trim().split(/\s+/)[0];
     if (shell === "bash" || shell === "sh") {
       report.log(loc);
-      const input = string(step.run, `${loc}: invalid step run`).replaceAll(
-        /\$\{\{.*?\}\}/gs,
-        "EXPRESSION",
-      );
+      const raw = c.string(step.run, `${loc}: invalid step run`);
+      const input = raw.replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
       await run(report, shellcheck, ["-s", shell, "-"], { input });
     }
   }
@@ -112,117 +80,94 @@ async function checkComposite(file, report) {
 
 /** @param {string} file */
 function shellScript(file) {
-  if (extname(file) !== "") {
+  if (path.extname(file) !== "") {
     return /\.(?:sh|bash|ksh)$/.test(file);
   }
-  if (!lstatSync(file).isFile()) {
+  if (!fs.lstatSync(file).isFile()) {
     return false;
   }
-  // Extensionless commands can also be binaries. Read just the shebang.
-  const descriptor = openSync(file, "r");
+  const fd = fs.openSync(file, "r");
   try {
-    const prefix = Buffer.alloc(256);
-    const length = readSync(descriptor, prefix);
-    return /^#![^\r\n]*[ /](?:bash|dash|ksh|sh)(?:\s|$)/.test(prefix.toString("utf8", 0, length));
+    const buf = Buffer.alloc(256);
+    const head = buf.toString("utf8", 0, fs.readSync(fd, buf));
+    return /^#![^\r\n]*[ /](?:bash|dash|ksh|sh)(?:\s|$)/.test(head);
   } finally {
-    closeSync(descriptor);
+    fs.closeSync(fd);
   }
 }
 
-/** @param {unknown} runsOn @param {string} location */
-function neutralHomeRunner(runsOn, location) {
-  const labels = isRecord(runsOn) ? runsOn.labels : runsOn;
+/** @param {string} list @param {string} loc */
+function parseRunnerJson(list, loc) {
+  try {
+    return /** @type {unknown} */ (JSON.parse(list));
+  } catch (e) {
+    throw new Error(`${loc}: invalid runs-on fromJSON expression: ${errMsg(e)}`, { cause: e });
+  }
+}
+
+/** @param {unknown} runsOn @param {string} loc @returns {boolean} */
+function neutralHomeRunner(runsOn, loc) {
+  const labels = c.isRecord(runsOn) ? runsOn.labels : runsOn;
   if (typeof labels === "string") {
-    // Check each literal label set separately: a macOS ARM64 branch doesn't pin Linux.
-    for (const [, list] of labels.matchAll(/fromJSON\(\s*'(\[[^']*\])'\s*\)/gi)) {
-      if (list === undefined) {
-        continue;
-      }
-      /** @type {unknown} */
-      let parsed;
-      try {
-        parsed = JSON.parse(list);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new Error(`${location}: invalid runs-on fromJSON expression: ${message}`, {
-          cause: error,
-        });
-      }
-      if (neutralHomeRunner(parsed, location)) {
-        return true;
-      }
-    }
-    return false;
+    return [...labels.matchAll(/fromJSON\(\s*'(\[[^']*\])'\s*\)/gi)].some(
+      ([, list]) => list !== undefined && neutralHomeRunner(parseRunnerJson(list, loc), loc),
+    );
   }
   if (!Array.isArray(labels)) {
     return false;
   }
-  const names = new Set(labels.filter(present).map((label) => label.toLowerCase()));
+  const names = new Set(labels.filter(c.present).map((l) => l.toLowerCase()));
   return (
-    names.has("self-hosted") &&
-    names.has("linux") &&
-    names.has("home-linux-isolated") &&
+    ["self-hosted", "linux", "home-linux-isolated"].every((l) => names.has(l)) &&
     !names.has("x64") &&
     !names.has("arm64")
   );
 }
 
-/** @param {string} text @param {number} index */
-function skipSingleQuoted(text, index) {
-  for (let cursor = index + 1; cursor < text.length; cursor += 1) {
-    if (text[cursor] === "'") {
-      if (text[cursor + 1] !== "'") {
-        return cursor;
+/** @param {string} text @param {number} start */
+function skipSingleQuoted(text, start) {
+  for (let i = start + 1; i < text.length; i += 1) {
+    if (text[i] === "'") {
+      if (text[i + 1] !== "'") {
+        return i;
       }
-      cursor += 1;
+      i += 1;
     }
   }
   return -1;
 }
 
-/**
- * Scans a GitHub expression at parenthesis depth 0.
- * Returns top-level `&&` parts and whether outer parens wrap the whole expression,
- * or undefined if syntax is unbalanced or a top-level `||` appears.
- * @param {string} expression
- * @returns {{ parts: string[], wrapped: boolean } | undefined}
- */
-function scanConjuncts(expression) {
+/** @param {string} expr @returns {{ parts: string[], wrapped: boolean } | undefined} */
+function scanConjuncts(expr) {
   /** @type {string[]} */
   const parts = [];
   let depth = 0;
   let start = 0;
-  let wrapped = expression.startsWith("(") && expression.endsWith(")");
-  for (let index = 0; index < expression.length; index += 1) {
-    const char = expression[index];
-    if (char === "'") {
-      index = skipSingleQuoted(expression, index);
-      if (index < 0) {
+  let wrapped = expr.startsWith("(") && expr.endsWith(")");
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (ch === "'") {
+      i = skipSingleQuoted(expr, i);
+      if (i < 0) {
         return;
       }
-    } else if (char === "(") {
+    } else if (ch === "(") {
       depth += 1;
-    } else if (char === ")") {
+    } else if (ch === ")") {
       depth -= 1;
       if (depth < 0) {
         return;
       }
-      if (depth === 0 && index < expression.length - 1) {
-        wrapped = false;
-      }
-    } else if (depth === 0 && expression.startsWith("||", index)) {
+      wrapped = wrapped && (depth > 0 || i === expr.length - 1);
+    } else if (depth === 0 && expr.startsWith("||", i)) {
       return;
-    } else if (depth === 0 && expression.startsWith("&&", index)) {
-      parts.push(expression.slice(start, index).trim());
-      index += 1;
-      start = index + 1;
+    } else if (depth === 0 && expr.startsWith("&&", i)) {
+      parts.push(expr.slice(start, i).trim());
+      i += 1;
+      start = i + 1;
     }
   }
-  if (depth !== 0) {
-    return;
-  }
-  parts.push(expression.slice(start).trim());
-  return { parts, wrapped };
+  return depth === 0 ? { parts: [...parts, expr.slice(start).trim()], wrapped } : undefined;
 }
 
 const x64GuardClause = /^(?:runner\.arch\s*==\s*'X64'|'X64'\s*==\s*runner\.arch)$/i;
@@ -236,14 +181,13 @@ function isX64StepGuard(expression) {
   if (x64GuardClause.test(text)) {
     return true;
   }
-  const scanned = scanConjuncts(text);
-  if (scanned === undefined) {
+  const s = scanConjuncts(text);
+  if (s === undefined) {
     return false;
   }
-  if (scanned.wrapped) {
-    return isX64StepGuard(text.slice(1, -1));
-  }
-  return scanned.parts.length > 1 && scanned.parts.some(isX64StepGuard);
+  return s.wrapped
+    ? isX64StepGuard(text.slice(1, -1))
+    : s.parts.length > 1 && s.parts.some(isX64StepGuard);
 }
 
 /** @param {string} text */
@@ -254,41 +198,49 @@ const shellSource = (text) =>
     .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
 
 // curl -O takes no value, unlike wget -O. A short option's value may be attached.
-// https://curl.se/docs/manpage.html and https://www.gnu.org/software/wget/manual/wget.html
-/** @param {string} command @param {string} option */
-function takesDownloadOptionValue(command, option) {
-  if (option.startsWith("--")) {
-    return /^--(?:header|referer|user-agent|data(?:-[\w-]+)?|output(?:-document|-file)?|post-data|body-data|cookie|proxy|request|form|json|url-query|proxy-header|write-out|dump-header|upload-file)$/.test(
-      option,
-    );
-  }
-  const argument = command === "curl" ? /[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/ : /[aABDeilnoOPQRtTUwX]/;
-  return option.search(argument) === option.length - 1;
-}
+const longDownloadOpt =
+  /^--(?:header|referer|user-agent|data(?:-[\w-]+)?|output(?:-document|-file)?|post-data|body-data|cookie|proxy|request|form|json|url-query|proxy-header|write-out|dump-header|upload-file)$/;
 
-/** @param {string} command @param {readonly string[]} args */
-function* downloadTargets(command, args) {
+/** @param {string} cmd @param {string} opt */
+const takesDownloadOpt = (cmd, opt) =>
+  opt.startsWith("--")
+    ? longDownloadOpt.test(opt)
+    : opt.search(cmd === "curl" ? /[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/ : /[aABDeilnoOPQRtTUwX]/) ===
+      opt.length - 1;
+
+/** @param {string} cmd @param {readonly string[]} args */
+function* downloadTargets(cmd, args) {
   let options = true;
   let skip = false;
   for (const arg of args) {
+    const urlOpt = options ? /^--(expand-)?url=(.*)$/.exec(arg) : null;
     if (skip) {
       skip = false;
     } else if (!options || !arg.startsWith("-")) {
       yield arg;
     } else if (arg === "--") {
       options = false;
-    } else if (arg.startsWith("--url=")) {
-      yield arg.slice(6);
-    } else if (command === "curl" && arg.startsWith("--expand-url=")) {
-      yield arg.slice(13);
+    } else if (urlOpt?.[2] !== undefined && (urlOpt[1] === undefined || cmd === "curl")) {
+      yield urlOpt[2];
     } else {
-      skip = takesDownloadOptionValue(command, arg);
+      skip = takesDownloadOpt(cmd, arg);
     }
   }
 }
 
 /** @param {ReadonlyMap<string, Set<string>>} map */
-const cloneValues = (map) => new Map([...map.entries()].map(([name, set]) => [name, new Set(set)]));
+const cloneValues = (map) => new Map([...map.entries()].map(([k, set]) => [k, new Set(set)]));
+
+/** @param {Set<string>} target @param {Iterable<string>} items */
+function addBounded(target, items) {
+  for (const item of items) {
+    if (target.size >= MAX_VALUES) {
+      return target;
+    }
+    target.add(item);
+  }
+  return target;
+}
 
 /** @param {readonly Map<string, Set<string>>[]} branches */
 function mergeMaps(branches) {
@@ -296,13 +248,7 @@ function mergeMaps(branches) {
   const merged = new Map();
   for (const branch of branches) {
     for (const [name, possible] of branch) {
-      const target = merged.get(name) ?? new Set();
-      for (const value of possible) {
-        if (target.size < MAX_VALUES) {
-          target.add(value);
-        }
-      }
-      merged.set(name, target);
+      merged.set(name, addBounded(merged.get(name) ?? new Set(), possible));
     }
   }
   return merged;
@@ -311,155 +257,143 @@ function mergeMaps(branches) {
 /** @param {ReadonlySet<string>} left @param {ReadonlySet<string>} right */
 function cartesianConcat(left, right) {
   /** @type {Set<string>} */
-  const combined = new Set();
-  for (const prefix of left) {
-    for (const suffix of right) {
-      if (combined.size >= MAX_VALUES) {
-        return combined;
+  const out = new Set();
+  for (const a of left) {
+    for (const b of right) {
+      if (out.size >= MAX_VALUES) {
+        return out;
       }
-      combined.add(prefix + suffix);
+      out.add(a + b);
     }
   }
-  return combined;
+  return out;
 }
 
 const expansionToken = /\$\$|\$\{(\w+)(?::-([^}]*))?\}|\$(\w+)/g;
 
-/**
- * @param {RegExpExecArray} match
- * @param {ReadonlyMap<string, Set<string>>} values
- * @param {boolean} singleOnly
- * @returns {string[]}
- */
+/** @param {RegExpExecArray} match @param {ReadonlyMap<string, Set<string>>} values @param {boolean} singleOnly */
 function tokenReplacements(match, values, singleOnly) {
   if (match[0] === "$$") {
     return ["$$"];
   }
   const known = values.get(match[1] ?? match[3] ?? "");
-  const fallback = match[2];
-  if (fallback !== undefined) {
-    const resolved =
+  const fb = match[2];
+  let resolved;
+  if (fb !== undefined) {
+    resolved =
       known === undefined || known.size === 0
-        ? [fallback]
-        : [...new Set([...known].map((value) => (value === "" ? fallback : value)))];
-    return singleOnly && resolved.length !== 1 ? [match[0]] : resolved;
+        ? [fb]
+        : [...new Set([...known].map((v) => (v === "" ? fb : v)))];
+  } else if (known !== undefined && known.size > 0) {
+    resolved = [...known];
   }
-  return known === undefined || known.size === 0 || (singleOnly && known.size !== 1)
-    ? [match[0]]
-    : [...known];
+  return resolved === undefined || (singleOnly && resolved.length !== 1) ? [match[0]] : resolved;
 }
 
 /** @param {string} text @param {ReadonlyMap<string, Set<string>>} values @param {boolean} singleOnly */
 function expandPass(text, values, singleOnly) {
-  /** @type {Set<string>} */
-  let current = new Set([""]);
+  let cur = new Set([""]);
   let cursor = 0;
-  for (const match of text.matchAll(expansionToken)) {
-    if (match.index > cursor) {
-      current = cartesianConcat(current, new Set([text.slice(cursor, match.index)]));
+  for (const m of text.matchAll(expansionToken)) {
+    if (m.index > cursor) {
+      cur = cartesianConcat(cur, new Set([text.slice(cursor, m.index)]));
     }
-    current = cartesianConcat(current, new Set(tokenReplacements(match, values, singleOnly)));
-    cursor = match.index + match[0].length;
+    cur = cartesianConcat(cur, new Set(tokenReplacements(m, values, singleOnly)));
+    cursor = m.index + m[0].length;
   }
-  return cursor < text.length ? cartesianConcat(current, new Set([text.slice(cursor)])) : current;
+  return cursor < text.length ? cartesianConcat(cur, new Set([text.slice(cursor)])) : cur;
 }
 
 /** @param {string} text @param {ReadonlyMap<string, Set<string>>} values @param {boolean} singleOnly */
 function expandValues(text, values, singleOnly) {
-  /** @type {Set<string>} */
-  let current = new Set([text]);
+  let cur = new Set([text]);
   for (let pass = 0; pass < MAX_EXPANSION_PASSES; pass += 1) {
     /** @type {Set<string>} */
     const next = new Set();
-    for (const candidate of current) {
-      for (const expanded of expandPass(candidate, values, singleOnly)) {
-        if (next.size < MAX_VALUES) {
-          next.add(expanded);
-        }
-      }
+    for (const item of cur) {
+      addBounded(next, expandPass(item, values, singleOnly));
     }
-    if (next.size === current.size && [...next].every((item) => current.has(item))) {
+    if (next.size === cur.size && [...next].every((item) => cur.has(item))) {
       break;
     }
-    current = next;
+    cur = next;
   }
-  return current;
+  return cur;
 }
 
 /** @param {string} text @param {ReadonlyMap<string, Set<string>>} values */
 const expandSingle = (text, values) => [...expandValues(text, values, true)][0] ?? text;
 
+/** @param {string} text */
+const escapeGlob = (text) => text.replaceAll(/[*?[\]{}()!]/g, (ch) => `[${ch}]`);
+
 /** @param {WordPart} part @param {(text: string) => Set<string>} evalText */
 function expandWordPart(part, evalText) {
   if (part.type === "DoubleQuoted" || part.type === "LocaleString") {
     return part.parts.reduce(
-      (acc, child) =>
-        cartesianConcat(
-          acc,
-          child.type === "Literal" ? new Set([child.value]) : evalText(child.text),
-        ),
+      (acc, ch) =>
+        cartesianConcat(acc, ch.type === "Literal" ? new Set([ch.value]) : evalText(ch.text)),
       new Set([""]),
     );
   }
-  if (part.type === "SimpleExpansion" || part.type === "ParameterExpansion") {
-    return evalText(part.text);
-  }
-  return new Set(["value" in part ? part.value : part.text]);
+  return part.type === "SimpleExpansion" || part.type === "ParameterExpansion"
+    ? evalText(part.text)
+    : new Set(["value" in part ? part.value : part.text]);
 }
 
-/**
- * Evaluates a parsed Word without expanding variables inside single-quoted segments.
- * @param {Word} word
- * @param {ReadonlyMap<string, Set<string>>} values
- * @param {boolean} multi
- */
-function expandWord(word, values, multi) {
-  if (word.parts === undefined) {
-    return new Set([word.value]);
-  }
-  /** @param {string} text */
-  const evalText = (text) => expandValues(text, values, !multi);
-  return word.parts.reduce(
-    (acc, part) => cartesianConcat(acc, expandWordPart(part, evalText)),
-    new Set([""]),
-  );
-}
-
-/** @param {string} text */
-const escapeGlob = (text) => text.replaceAll(/[*?[\]{}()!]/g, (char) => `[${char}]`);
+/** @param {Word} word @param {ReadonlyMap<string, Set<string>>} values @param {boolean} multi */
+const expandWord = (word, values, multi) =>
+  word.parts === undefined
+    ? new Set([word.value])
+    : word.parts.reduce(
+        (acc, p) =>
+          cartesianConcat(
+            acc,
+            expandWordPart(p, (t) => expandValues(t, values, !multi)),
+          ),
+        new Set([""]),
+      );
 
 /** @param {Word} word @param {(text: string) => string} expand */
-function caseGlobPattern(word, expand) {
-  if (word.parts === undefined) {
-    return escapeGlob(word.value);
-  }
-  return word.parts
-    .map((part) => {
-      if (part.type === "Glob") {
-        return part.text;
-      }
-      if (part.type === "DoubleQuoted" || part.type === "LocaleString") {
-        return part.parts
-          .map((child) => escapeGlob(child.type === "Literal" ? child.value : expand(child.text)))
-          .join("");
-      }
-      if (part.type === "SimpleExpansion" || part.type === "ParameterExpansion") {
-        return expand(part.text);
-      }
-      return escapeGlob("value" in part ? part.value : part.text);
-    })
-    .join("");
-}
+const caseGlobPattern = (word, expand) =>
+  word.parts === undefined
+    ? escapeGlob(word.value)
+    : word.parts
+        .map((p) => {
+          if (p.type === "Glob") {
+            return p.text;
+          }
+          if (p.type === "DoubleQuoted" || p.type === "LocaleString") {
+            return p.parts
+              .map((ch) => escapeGlob(ch.type === "Literal" ? ch.value : expand(ch.text)))
+              .join("");
+          }
+          return p.type === "SimpleExpansion" || p.type === "ParameterExpansion"
+            ? expand(p.text)
+            : escapeGlob("value" in p ? p.value : p.text);
+        })
+        .join("");
 
 /** @param {Word} word */
 const isWildcardPattern = (word) =>
   word.parts?.length === 1 && word.parts[0]?.type === "Glob" && word.parts[0].kind === "star";
 
-const sudoOptionWithValue =
+const sudoOptWithVal =
   /^-(?:[ugCDhprtTU]|-(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user))$/;
-const envOptionWithValue =
-  /^-(?:[uCS]|-(?:unset|chdir|split-string|block-signal|default-signal|ignore-signal|argv0))$/;
+const envOptWithVal =
+  /^-(?:[uC]|-(?:unset|chdir|block-signal|default-signal|ignore-signal|argv0))$/;
 const assignmentToken = /^([A-Za-z_]\w*)=(.*)$/s;
+
+/** Splits a GNU `env -S` / `--split-string` value into tokens. @param {string} text */
+const splitEnvString = (text) =>
+  [...text.matchAll(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"])+/g)].map(([token]) =>
+    token.replaceAll(/'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g, (_, sq, dq, esc) => {
+      if (typeof sq === "string") {
+        return sq;
+      }
+      return typeof dq === "string" ? dq.replaceAll(/\\(.)/g, "$1") : String(esc ?? "");
+    }),
+  );
 
 /** @param {string} arg @param {string | undefined} next @param {Map<string, Set<string>>} scoped */
 function applyEnvOption(arg, next, scoped) {
@@ -472,97 +406,104 @@ function applyEnvOption(arg, next, scoped) {
   }
 }
 
-/**
- * Unwraps option+assignment wrappers (`sudo`, `env`).
- * @param {readonly string[]} args
- * @param {Map<string, Set<string>>} scopedValues
- * @param {RegExp} optionWithValue
- * @param {((arg: string, next: string | undefined, scoped: Map<string, Set<string>>) => void) | undefined} handleOption
- */
-function unwrapOptionWrapper(args, scopedValues, optionWithValue, handleOption) {
-  let index = 0;
-  let parsingOptions = true;
-  while (index < args.length) {
-    const arg = args[index] ?? "";
-    if (parsingOptions && arg === "--") {
-      parsingOptions = false;
-      index += 1;
+/** @param {readonly string[]} args @param {number} i */
+function envSplitArg(args, i) {
+  const arg = args[i] ?? "";
+  if ((arg === "-S" || arg === "--split-string") && args[i + 1] !== undefined) {
+    return { text: args[i + 1] ?? "", consumed: 2 };
+  }
+  const inline = /^(?:-S|--split-string=)(.+)$/.exec(arg);
+  return inline?.[1] !== undefined ? { text: inline[1], consumed: 1 } : undefined;
+}
+
+/** @param {readonly string[]} rawArgs @param {Map<string, Set<string>>} scoped @param {RegExp} optWithVal @param {boolean} isEnv */
+function unwrapOptionWrapper(rawArgs, scoped, optWithVal, isEnv) {
+  let args = [...rawArgs];
+  let i = 0;
+  let parsing = true;
+  let splits = 0;
+  while (i < args.length) {
+    const arg = args[i] ?? "";
+    if (parsing && arg === "--") {
+      parsing = false;
+      i += 1;
       continue;
     }
-    if (parsingOptions && arg.startsWith("-")) {
-      handleOption?.(arg, args[index + 1], scopedValues);
-      index += optionWithValue.test(arg) ? 2 : 1;
+    if (parsing && arg.startsWith("-")) {
+      const split = isEnv && splits < 4 ? envSplitArg(args, i) : undefined;
+      if (split !== undefined) {
+        args = [...splitEnvString(split.text), ...args.slice(i + split.consumed)];
+        i = 0;
+        splits += 1;
+        continue;
+      }
+      if (isEnv) {
+        applyEnvOption(arg, args[i + 1], scoped);
+      }
+      i += optWithVal.test(arg) ? 2 : 1;
       continue;
     }
     const assign = assignmentToken.exec(arg);
     if (assign?.[1] !== undefined && assign[2] !== undefined) {
-      scopedValues.set(assign[1], new Set([assign[2]]));
-      index += 1;
+      scoped.set(assign[1], new Set([assign[2]]));
+      i += 1;
       continue;
     }
-    return { command: basename(arg), args: args.slice(index + 1) };
+    return { command: path.basename(arg), args: args.slice(i + 1) };
   }
   return;
 }
 
 /** @param {readonly string[]} args */
 function unwrapCommandBuiltin(args) {
-  let index = 0;
-  while (index < args.length) {
-    const arg = args[index] ?? "";
+  let i = 0;
+  while (i < args.length && (args[i] ?? "").startsWith("-") && args[i] !== "-") {
+    const arg = args[i] ?? "";
+    i += 1;
     if (arg === "--") {
-      index += 1;
-      break;
-    }
-    if (!arg.startsWith("-") || arg === "-") {
       break;
     }
     if (/[vV]/.test(arg)) {
       return;
     }
-    index += 1;
   }
-  const next = args[index];
-  return next === undefined ? undefined : { command: basename(next), args: args.slice(index + 1) };
+  const next = args[i];
+  return next === undefined ? undefined : { command: path.basename(next), args: args.slice(i + 1) };
 }
 
-/**
- * Unwraps nested `sudo`, `command`, and `env` execution wrappers.
- * @param {string} initialCommand
- * @param {readonly string[]} initialArgs
- * @param {Map<string, Set<string>>} scopedValues
- */
-function unwrapExecution(initialCommand, initialArgs, scopedValues) {
-  let command = initialCommand;
-  let args = initialArgs;
+/** @type {Record<string, (args: readonly string[], scoped: Map<string, Set<string>>) => { command: string, args: readonly string[] } | undefined>} */
+const executionUnwrappers = {
+  sudo: (args, scoped) => unwrapOptionWrapper(args, scoped, sudoOptWithVal, false),
+  env: (args, scoped) => unwrapOptionWrapper(args, scoped, envOptWithVal, true),
+  command: (args) => unwrapCommandBuiltin(args),
+};
+
+/** @param {string} command @param {readonly string[]} args @param {Map<string, Set<string>>} scoped */
+function unwrapExecution(command, args, scoped) {
+  let cur = { command, args };
   for (let depth = 0; depth < 8; depth += 1) {
-    /** @type {{ command: string, args: readonly string[] } | undefined} */
-    let next;
-    if (command === "sudo") {
-      next = unwrapOptionWrapper(args, scopedValues, sudoOptionWithValue, undefined);
-    } else if (command === "command") {
-      next = unwrapCommandBuiltin(args);
-    } else if (command === "env") {
-      next = unwrapOptionWrapper(args, scopedValues, envOptionWithValue, applyEnvOption);
-    } else {
-      return { command, args };
+    const unwrap = executionUnwrappers[cur.command];
+    if (unwrap === undefined) {
+      return cur;
     }
+    const next = unwrap(cur.args, scoped);
     if (next === undefined) {
       return;
     }
-    command = next.command;
-    args = next.args;
+    cur = next;
   }
-  return { command, args };
+  return cur;
 }
+
+const bashOptionWithValue = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 
 /** @param {readonly string[]} args */
 function extractInlineShellScript(args) {
   let sawC = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? "";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
     if (arg === "--") {
-      return sawC ? args[index + 1] : undefined;
+      return sawC ? args[i + 1] : undefined;
     }
     if (!arg.startsWith("-") && !arg.startsWith("+")) {
       return sawC ? arg : undefined;
@@ -570,8 +511,8 @@ function extractInlineShellScript(args) {
     if (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("c")) {
       sawC = true;
     }
-    if (/^[-+][A-Za-z]*o$/.test(arg)) {
-      index += 1;
+    if (bashOptionWithValue.test(arg)) {
+      i += 1;
     }
   }
   return;
@@ -581,102 +522,167 @@ const probe =
   /^(?:\$\(\s*(?:uname\s+-m|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
 const x86UrlPattern =
   /^https?:\/\/[^/\s"'?#]+[/?#][^\s"']*(?<![a-z0-9])(?:x86_64|x86-64|amd64|x64)(?![a-z0-9])/i;
-const declarationBuiltins = new Set(["export", "local", "declare", "typeset", "readonly"]);
+const localBuiltins = new Set(["local", "declare", "typeset"]);
+const persistentPrefixBuiltins = new Set(["export", "readonly"]);
+const isPositionalParam = (/** @type {string} */ key) => /^(?:[1-9]\d*|@|\*)$/.test(key);
+const validIdentifier = /^[A-Za-z_]\w*$/;
 
-/** @param {string} selector */
-const arm64For = (selector) => {
-  const linuxArch = selector.includes("uname") ? "aarch64" : "arm64";
-  return selector.includes("RUNNER_ARCH") ? "ARM64" : linuxArch;
-};
+/** @param {string} s */
+function arm64For(s) {
+  if (s.includes("RUNNER_ARCH")) {
+    return "ARM64";
+  }
+  return s.includes("uname") ? "aarch64" : "arm64";
+}
 
 /** @param {If | Elif} node @param {string} source @param {(text: string) => string} expand */
 function architectureTest(node, source, expand) {
   if (node.type === "If" && node.else === undefined && node.elif.length === 0) {
     return;
   }
-  const condition = expand(source.slice(node.clause.pos, node.clause.end)).trim();
-  const match =
-    /^(!\s+)?(?:\[{1,2}|test)\s+(!\s+)?["']?(.+?)["']?\s+(==?|!=)\s+["']?(.+?)["']?(?:\s+\]{1,2})?$/.exec(
-      condition,
-    );
+  const cond = expand(source.slice(node.clause.pos, node.clause.end)).trim();
+  const re =
+    /^(!\s+)?(?:\[{1,2}|test)\s+(!\s+)?["']?(.+?)["']?\s+(==?|!=)\s+["']?(.+?)["']?(?:\s+\]{1,2})?$/;
+  const match = re.exec(cond);
   if (match === null) {
     return;
   }
-  const [, outerNot, innerNot, left = "", operator, right = ""] = match;
-  /** @type {boolean} */
-  let equalsArm64;
-  if (probe.test(left)) {
-    equalsArm64 = right === arm64For(left);
-  } else if (probe.test(right)) {
-    equalsArm64 = left === arm64For(right);
-  } else {
+  const [, outerNot, innerNot, left = "", op, right = ""] = match;
+  if (!probe.test(left) && !probe.test(right)) {
     return;
   }
+  const eq = probe.test(left) ? right === arm64For(left) : left === arm64For(right);
   const flips =
-    Number(operator === "!=") + Number(outerNot !== undefined) + Number(innerNot !== undefined);
-  return flips % 2 === 1 ? !equalsArm64 : equalsArm64;
+    Number(op === "!=") + Number(outerNot !== undefined) + Number(innerNot !== undefined);
+  return flips % 2 === 1 ? !eq : eq;
 }
 
-/**
- * @param {readonly string[]} args
- * @param {(text: string) => ReadonlySet<string>} possibilities
- */
+/** @param {readonly string[]} args @param {(text: string) => ReadonlySet<string>} possibilities */
 function hasAmd64DockerPlatform(args, possibilities) {
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? "";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
     if (arg === "--") {
       return false;
     }
-    for (const candidate of possibilities(arg)) {
-      const next = args[index + 1];
-      if (
-        candidate === "--platform=linux/amd64" ||
-        (candidate === "--platform" &&
-          next !== undefined &&
-          [...possibilities(next)].includes("linux/amd64"))
-      ) {
-        return true;
-      }
+    const next = args[i + 1];
+    const hit = [...possibilities(arg)].some(
+      (v) =>
+        v === "--platform=linux/amd64" ||
+        (v === "--platform" && next !== undefined && possibilities(next).has("linux/amd64")),
+    );
+    if (hit) {
+      return true;
     }
   }
   return false;
 }
 
-/** @param {string} source @param {string} location */
-function parseShellChecked(source, location) {
+/** @param {string} source @param {string} loc */
+function parseShellChecked(source, loc) {
   try {
     const parsed = parseShell(source);
     if (parsed.errors !== undefined && parsed.errors.length > 0) {
-      throw new Error(`${location}: shell parse error: ${parsed.errors[0]?.message ?? "invalid"}`);
+      throw new Error(`${loc}: shell parse error: ${parsed.errors[0]?.message ?? "invalid"}`);
     }
     return parsed;
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(`${location}:`)) {
+    if (error instanceof Error && error.message.startsWith(`${loc}:`)) {
       throw error;
     }
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`${location}: failed to parse shell script: ${message}`, { cause: error });
+    throw new Error(`${loc}: failed to parse shell script: ${errMsg(error)}`, { cause: error });
   }
 }
 
-/**
- * @param {string} script
- * @param {Map<string, Set<string>>} initialValues
- * @param {string} location
- * @param {number} [depth]
- */
-function analyzeShell(script, initialValues, location, depth = 0) {
+/** @param {Map<string, Set<string>>} target @param {ReadonlyMap<string, Set<string> | undefined>} saved */
+function restoreBindings(target, saved) {
+  for (const [key, prev] of saved) {
+    if (prev === undefined) {
+      target.delete(key);
+    } else {
+      target.set(key, prev);
+    }
+  }
+}
+
+/** @param {Map<string, Set<string>>} values */
+function takePositionalBindings(values) {
+  /** @type {Map<string, Set<string> | undefined>} */
+  const saved = new Map();
+  for (const [key, val] of values) {
+    if (isPositionalParam(key)) {
+      saved.set(key, val);
+      values.delete(key);
+    }
+  }
+  return saved;
+}
+
+/** @param {Map<string, Set<string>>} target @param {Assignment} assignment */
+function applyAssignmentTo(target, assignment) {
+  if (assignment.value.type !== "Word") {
+    return;
+  }
+  const rhs = expandWord(assignment.value, target, true);
+  const next =
+    assignment.append === true
+      ? cartesianConcat(target.get(assignment.name) ?? new Set([""]), rhs)
+      : rhs;
+  target.set(assignment.name, next);
+}
+
+/** @param {readonly string[]} args @param {Map<string, Set<string>>} values @param {Map<string, SyntaxNode>} functions */
+function handleUnset(args, values, functions) {
+  let mode = "";
+  let parsing = true;
+  for (const arg of args) {
+    if (parsing && arg === "--") {
+      parsing = false;
+    } else if (parsing && arg.startsWith("-") && arg.length > 1) {
+      if (arg.includes("f")) {
+        mode = "f";
+      } else if (arg.includes("v")) {
+        mode = "v";
+      }
+    } else if (mode === "f") {
+      functions.delete(arg);
+    } else if (mode === "v" || values.has(arg)) {
+      values.delete(arg);
+    } else {
+      functions.delete(arg);
+    }
+  }
+}
+
+/** @param {readonly string[]} args @param {(text: string) => ReadonlySet<string>} possibilities */
+function joinEvalCandidates(args, possibilities) {
+  let joined = new Set([""]);
+  for (const [i, arg] of args.entries()) {
+    const piece =
+      i === 0 ? possibilities(arg) : cartesianConcat(new Set([" "]), possibilities(arg));
+    joined = cartesianConcat(joined, piece);
+  }
+  return [...joined].filter((val) => val.trim() !== "");
+}
+
+/** @param {string} script @param {Map<string, Set<string>>} initialValues @param {string} loc @param {number} [depth] @param {ReadonlyMap<string, SyntaxNode>} [initialFunctions] @returns {Map<string, Set<string>>} */
+function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
   const source = shellSource(script);
   let values = cloneValues(initialValues);
   /** @type {Map<string, SyntaxNode>} */
-  const functions = new Map();
+  const functions = new Map(initialFunctions ?? []);
   /** @type {Set<string>} */
   const callStack = new Set();
+  /** @type {Map<string, Set<string> | undefined>[]} */
+  const localFrames = [];
 
-  /** @param {string} text */
-  const expand = (text) => expandSingle(text, values);
-  /** @param {string} text */
-  const possibilities = (text) => expandValues(text, values, false);
+  const expand = (/** @type {string} */ text) => expandSingle(text, values);
+  const possibilities = (/** @type {string} */ text) => expandValues(text, values, false);
+  /** @param {Map<string, Set<string> | undefined> | undefined} map @param {string} key */
+  const saveSlot = (map, key) => {
+    if (map !== undefined && !map.has(key)) {
+      map.set(key, values.get(key));
+    }
+  };
 
   /** @param {() => void} callback */
   function isolated(callback) {
@@ -684,101 +690,98 @@ function analyzeShell(script, initialValues, location, depth = 0) {
     values = cloneValues(before);
     try {
       callback();
+      return values;
     } finally {
       values = before;
     }
   }
 
-  /** @param {CompoundList} branch */
-  function branchValues(branch) {
-    const before = values;
-    values = cloneValues(before);
-    visit(branch);
-    const after = values;
-    values = before;
-    return after;
-  }
-
-  /** @param {Map<string, Set<string>>} target @param {Assignment} assignment */
-  function applyAssignment(target, assignment) {
-    if (assignment.value.type !== "Word") {
-      return;
-    }
-    const rhs = expandWord(assignment.value, values, true);
-    target.set(
-      assignment.name,
-      assignment.append === true
-        ? cartesianConcat(target.get(assignment.name) ?? new Set([""]), rhs)
-        : rhs,
-    );
-  }
-
-  /** @param {string} name @param {readonly string[]} callArgs @param {Map<string, Set<string>> | undefined} scoped */
-  function callFunction(name, callArgs, scoped) {
+  /** @param {string} name @param {readonly string[]} callArgs @param {readonly Assignment[]} prefixes */
+  function callFunction(name, callArgs, prefixes) {
     const body = functions.get(name);
     if (body === undefined || callStack.has(name)) {
       return;
     }
     callStack.add(name);
-    const before = values;
-    /** @type {[string, Set<string> | undefined][]} */
-    const savedPositional = callArgs.map((_, i) => [String(i + 1), before.get(String(i + 1))]);
-    if (scoped !== undefined) {
-      values = scoped;
+    const savedPos = takePositionalBindings(values);
+    for (const [i, arg] of callArgs.entries()) {
+      values.set(String(i + 1), possibilities(arg));
     }
-    for (const [index, arg] of callArgs.entries()) {
-      values.set(String(index + 1), possibilities(arg));
+    /** @type {Map<string, Set<string> | undefined>} */
+    const savedPrefix = new Map();
+    for (const a of prefixes) {
+      saveSlot(savedPrefix, a.name);
+      applyAssignmentTo(values, a);
     }
+    /** @type {Map<string, Set<string> | undefined>} */
+    const localFrame = new Map();
+    localFrames.push(localFrame);
     try {
       visit(body);
     } finally {
-      if (scoped !== undefined) {
-        values = before;
-      } else {
-        restorePositional(values, savedPositional);
-      }
+      localFrames.pop();
+      restoreBindings(values, localFrame);
+      restoreBindings(values, savedPrefix);
+      takePositionalBindings(values);
+      restoreBindings(values, savedPos);
       callStack.delete(name);
     }
   }
 
-  /** @param {readonly string[]} rawNames @param {readonly string[]} callArgs @param {Map<string, Set<string>> | undefined} scoped */
-  function dispatchFunctions(rawNames, callArgs, scoped) {
-    for (const rawName of rawNames) {
-      if (rawName === "eval" || rawName.includes("$")) {
-        const before = values;
-        const branches = [...functions.keys()].map((name) => {
-          const branchScope = cloneValues(scoped ?? before);
-          callFunction(name, callArgs, branchScope);
-          return branchScope;
-        });
-        if (scoped === undefined && branches.length > 0) {
-          values = mergeMaps([before, ...branches]);
-        }
-      } else if (functions.has(rawName)) {
-        callFunction(rawName, callArgs, scoped);
+  /** @param {string} cmd @param {readonly string[]} args @param {Map<string, Set<string>>} scoped @param {boolean} hasPrefix */
+  function checkExternalCommand(cmd, args, scoped, hasPrefix) {
+    if (cmd === "eval") {
+      if (depth >= MAX_INLINE_DEPTH) {
+        return;
       }
+      const cands = joinEvalCandidates(args, (t) => expandValues(t, scoped, false));
+      const branches = cands.map((s) => analyzeShell(s, scoped, loc, depth + 1, functions));
+      if (!hasPrefix && branches.length > 0) {
+        values = mergeMaps(branches);
+      }
+      return;
     }
-  }
-
-  /** @param {string} command @param {readonly string[]} args @param {Map<string, Set<string>>} scopedValues */
-  function checkExternalCommand(command, args, scopedValues) {
-    if (command === "bash" || command === "sh") {
+    if (cmd === "bash" || cmd === "sh") {
       const inline = extractInlineShellScript(args);
       if (inline !== undefined && depth < MAX_INLINE_DEPTH) {
-        analyzeShell(inline, scopedValues, location, depth + 1);
+        analyzeShell(inline, scoped, loc, depth + 1);
       }
       return;
     }
     const download =
-      (command === "curl" || command === "wget") &&
-      [...downloadTargets(command, args)].some((arg) =>
-        [...possibilities(arg)].some((url) => x86UrlPattern.test(url)),
+      (cmd === "curl" || cmd === "wget") &&
+      [...downloadTargets(cmd, args)].some((arg) =>
+        [...possibilities(arg)].some((u) => x86UrlPattern.test(u)),
       );
-    const docker = command === "docker" && hasAmd64DockerPlatform(args, possibilities);
+    const docker = cmd === "docker" && hasAmd64DockerPlatform(args, possibilities);
     if (download || docker) {
+      const kind = download ? "download" : "Docker platform";
       throw new Error(
-        `${location}: home-linux-isolated can run on ARM64. Select the ${download ? "download" : "Docker platform"} by architecture or pin X64 in runs-on.`,
+        `${loc}: home-linux-isolated can run on ARM64. Select the ${kind} by architecture or pin X64 in runs-on.`,
       );
+    }
+  }
+
+  /** @param {Command} node */
+  function visitLocalBuiltin(node) {
+    const isGlobal = node.args.some(
+      (a) => a.type === "Word" && /^-[A-Za-z]*g[A-Za-z]*$/.test(a.value),
+    );
+    const frame = isGlobal ? undefined : localFrames[localFrames.length - 1];
+    for (const item of node.suffix) {
+      if (item.type === "Assignment") {
+        saveSlot(frame, item.name);
+        applyAssignmentTo(values, item);
+        forEachChild(item, visit);
+      } else if (item.type === "Word") {
+        forEachChild(item, visit);
+        if (frame !== undefined && validIdentifier.test(item.value)) {
+          saveSlot(frame, item.value);
+          values.delete(item.value);
+        }
+      } else {
+        visit(item);
+      }
     }
   }
 
@@ -788,49 +791,63 @@ function analyzeShell(script, initialValues, location, depth = 0) {
       return;
     }
     const rawNames = [...expandWord(node.name, values, true)];
-    const rawArgs = node.args.map((arg) =>
-      arg.type === "Word" ? ([...expandWord(arg, values, false)][0] ?? arg.value) : arg.text,
+    const rawArgs = node.args.map((a) =>
+      a.type === "Word" ? ([...expandWord(a, values, false)][0] ?? a.value) : a.text,
     );
-    const prefixAssignments = node.prefix.filter((item) => item.type === "Assignment");
-    const scopedValues = cloneValues(values);
-    for (const assignment of prefixAssignments) {
-      applyAssignment(scopedValues, assignment);
+    if (rawNames.length === 1 && rawNames[0] === "unset") {
+      handleUnset(rawArgs, values, functions);
+      return;
     }
-    dispatchFunctions(rawNames, rawArgs, prefixAssignments.length > 0 ? scopedValues : undefined);
+    const prefixes = node.prefix.filter((item) => item.type === "Assignment");
+    const scoped = cloneValues(values);
+    for (const a of prefixes) {
+      applyAssignmentTo(scoped, a);
+    }
     for (const rawName of rawNames) {
-      const commandScope = cloneValues(scopedValues);
-      const unwrapped = unwrapExecution(basename(rawName), rawArgs, commandScope);
+      if (rawName.includes("$")) {
+        const branches = [...functions.keys()].map((n) =>
+          isolated(() => callFunction(n, rawArgs, prefixes)),
+        );
+        if (branches.length > 0) {
+          values = mergeMaps([values, ...branches]);
+        }
+      } else if (functions.has(rawName)) {
+        callFunction(rawName, rawArgs, prefixes);
+      }
+      const cmdScope = cloneValues(scoped);
+      const unwrapped = unwrapExecution(path.basename(rawName), rawArgs, cmdScope);
       if (unwrapped !== undefined) {
-        checkExternalCommand(unwrapped.command, unwrapped.args, commandScope);
+        checkExternalCommand(unwrapped.command, unwrapped.args, cmdScope, prefixes.length > 0);
       }
     }
   }
 
   /** @param {Command} node */
   function visitCommand(node) {
-    if (node.name === undefined) {
-      for (const item of [...node.prefix, ...node.suffix]) {
-        visit(item);
+    const persist = node.name === undefined || persistentPrefixBuiltins.has(node.name.value);
+    const visitItems = (/** @type {readonly SyntaxNode[]} */ items) => {
+      for (const item of items) {
+        if (item.type === "Assignment" && !persist) {
+          forEachChild(item, visit);
+        } else {
+          visit(item);
+        }
       }
+    };
+    visitItems(node.prefix);
+    if (node.name === undefined) {
+      visitItems(node.suffix);
       return;
     }
-    for (const item of node.prefix) {
-      if (item.type === "Assignment") {
-        forEachChild(item, visit);
-      } else {
-        visit(item);
-      }
-    }
     forEachChild(node.name, visit);
-    const keepAssignments = declarationBuiltins.has(node.name.value);
-    for (const item of node.suffix) {
-      if (item.type === "Assignment" && !keepAssignments) {
-        forEachChild(item, visit);
-      } else {
-        visit(item);
-      }
+    if (localBuiltins.has(node.name.value)) {
+      visitLocalBuiltin(node);
+      return;
     }
-    checkCommandInvocation(node);
+    visitItems(node.suffix);
+    if (!persist) {
+      checkCommandInvocation(node);
+    }
   }
 
   /** @param {Case} node @param {string} arch */
@@ -838,10 +855,8 @@ function analyzeShell(script, initialValues, location, depth = 0) {
     let matched = false;
     let fallthrough = false;
     for (const item of node.items) {
-      if (
-        !fallthrough &&
-        !item.pattern.some((word) => matchesGlob(arch, caseGlobPattern(word, expand)))
-      ) {
+      const hit = item.pattern.some((w) => path.matchesGlob(arch, caseGlobPattern(w, expand)));
+      if (!fallthrough && !hit) {
         continue;
       }
       matched = true;
@@ -857,6 +872,8 @@ function analyzeShell(script, initialValues, location, depth = 0) {
   /** @param {Case} node */
   function visitCase(node) {
     const selector = [...expandWord(node.word, values, false)][0] ?? expand(node.word.value);
+    // Intentional invariant (PR #235 / cca2616): when an arch probe has no ARM64-matching arm,
+    // fall through so x86_64-only `case` statements without ARM64 handling are rejected.
     if (probe.test(selector) && visitKnownCase(node, arm64For(selector))) {
       return;
     }
@@ -887,7 +904,7 @@ function analyzeShell(script, initialValues, location, depth = 0) {
       visit(clause.clause);
       const target = architectureTest(clause, source, expand);
       if (target !== false) {
-        branches.push(branchValues(clause.then));
+        branches.push(isolated(() => visit(clause.then)));
       }
       if (target === true) {
         values = mergeMaps(branches);
@@ -906,15 +923,9 @@ function analyzeShell(script, initialValues, location, depth = 0) {
       functions.set(node.name.value, node.body);
     } else if (node.type === "Subshell") {
       isolated(() => visit(node.body));
-    } else if (
-      node.type === "CommandExpansion" ||
-      node.type === "ArithmeticCommandExpansion" ||
-      node.type === "ProcessSubstitution"
-    ) {
+    } else if ("script" in node && node.script !== undefined) {
       const inner = node.script;
-      if (inner !== undefined) {
-        isolated(() => visit(inner));
-      }
+      isolated(() => visit(inner));
     } else if (node.type === "Pipeline" && node.operators.length > 0) {
       for (const stage of node.commands) {
         isolated(() => visit(stage));
@@ -924,7 +935,7 @@ function analyzeShell(script, initialValues, location, depth = 0) {
     } else if (node.type === "If") {
       visitIf(node);
     } else if (node.type === "Assignment") {
-      applyAssignment(values, node);
+      applyAssignmentTo(values, node);
       forEachChild(node, visit);
     } else if (node.type === "Command") {
       visitCommand(node);
@@ -933,90 +944,67 @@ function analyzeShell(script, initialValues, location, depth = 0) {
     }
   }
 
-  visit(parseShellChecked(source, location));
+  visit(parseShellChecked(source, loc));
+  return values;
 }
 
-/**
- * @param {Map<string, Set<string>>} target
- * @param {readonly [string, Set<string> | undefined][]} saved
- */
-function restorePositional(target, saved) {
-  for (const [key, previous] of saved) {
-    if (previous === undefined) {
-      target.delete(key);
-    } else {
-      target.set(key, previous);
-    }
-  }
-}
-
-/** @param {string} script @param {Map<string, unknown>} env @param {string} location */
-function checkHomeCommands(script, env, location) {
-  /** @type {Map<string, Set<string>>} */
-  const initialValues = new Map();
-  for (const [name, value] of env) {
-    if (typeof value === "string") {
-      initialValues.set(name, new Set([shellSource(value)]));
-    }
-  }
-  analyzeShell(script, initialValues, location);
-}
-
-/** @param {string} uses */
-function resolveLocalAction(uses) {
-  if (!uses.startsWith("./")) {
+/** @param {string} uses @param {Map<string, unknown>} env @param {string} loc @param {Set<string>} visited */
+function checkLocalAction(uses, env, loc, visited) {
+  const dir = path.resolve(uses);
+  const rel = path.relative("", dir);
+  if (
+    !uses.startsWith("./") ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
     return;
   }
-  const cwd = process.cwd();
-  const dir = resolve(cwd, uses);
-  const rel = relative(cwd, dir);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  const found = ["action.yml", "action.yaml"].map((n) => path.resolve(dir, n)).find(fs.existsSync);
+  const actionFile = found === undefined ? undefined : path.relative("", found);
+  if (actionFile === undefined || visited.has(actionFile)) {
     return;
   }
-  for (const name of ["action.yml", "action.yaml"]) {
-    const candidate = resolve(dir, name);
-    if (existsSync(candidate)) {
-      return relative(cwd, candidate);
+  visited.add(actionFile);
+  try {
+    const runs = c.readRecord(parseYamlRecord(actionFile).runs, `${actionFile}: missing runs`);
+    if (runs.using === "composite") {
+      checkStepsArchitecture(
+        readRecords(runs.steps, `${actionFile}: runs.steps`),
+        env,
+        `${loc} -> ${actionFile}`,
+        true,
+        visited,
+      );
     }
+  } finally {
+    visited.delete(actionFile);
   }
-  return;
 }
 
-/**
- * @param {readonly Record<string, unknown>[]} steps
- * @param {Map<string, unknown>} baseEnv
- * @param {string} parentLocation
- * @param {boolean} requireBashShell
- * @param {Set<string>} visitedActions
- */
-function checkStepsArchitecture(steps, baseEnv, parentLocation, requireBashShell, visitedActions) {
-  for (const [index, step] of steps.entries()) {
+/** @param {Map<string, unknown>} env */
+const envToValues = (env) =>
+  new Map(
+    [...env.entries()]
+      .filter((entry) => typeof entry[1] === "string")
+      .map(([k, v]) => [k, new Set([shellSource(String(v))])]),
+  );
+
+/** @param {readonly Record<string, unknown>[]} steps @param {Map<string, unknown>} baseEnv @param {string} parentLoc @param {boolean} requireBash @param {Set<string>} visited */
+function checkStepsArchitecture(steps, baseEnv, parentLoc, requireBash, visited) {
+  for (const [i, step] of steps.entries()) {
     if (typeof step.if === "string" && isX64StepGuard(step.if)) {
       continue;
     }
-    const env = new Map([...baseEnv, ...(isRecord(step.env) ? Object.entries(step.env) : [])]);
-    const location = `${parentLocation} step ${index + 1}`;
+    const env = new Map([...baseEnv, ...(c.isRecord(step.env) ? Object.entries(step.env) : [])]);
+    const loc = `${parentLoc} step ${i + 1}`;
     if (typeof step.run === "string") {
       const shell = typeof step.shell === "string" ? step.shell.trim().split(/\s+/)[0] : undefined;
-      if (!requireBashShell || shell === "bash" || shell === "sh") {
-        checkHomeCommands(step.run, env, location);
+      if (!requireBash || shell === "bash" || shell === "sh") {
+        analyzeShell(step.run, envToValues(env), loc);
       }
     } else if (typeof step.uses === "string") {
-      const actionFile = resolveLocalAction(step.uses);
-      if (actionFile !== undefined && !visitedActions.has(actionFile)) {
-        visitedActions.add(actionFile);
-        const action = parseYamlRecord(actionFile);
-        const runs = readRecord(action.runs, `${actionFile}: missing runs`);
-        if (runs.using === "composite") {
-          checkStepsArchitecture(
-            readRecords(runs.steps, `${actionFile}: runs.steps`),
-            env,
-            `${location} -> ${actionFile}`,
-            true,
-            visitedActions,
-          );
-        }
-      }
+      checkLocalAction(step.uses, env, loc, visited);
     }
   }
 }
@@ -1024,33 +1012,18 @@ function checkStepsArchitecture(steps, baseEnv, parentLocation, requireBashShell
 /** @param {string} file */
 function checkRunnerArchitecture(file) {
   const workflow = parseYamlRecord(file);
-  for (const [id, job] of Object.entries(readRecord(workflow.jobs, `${file}: missing jobs`))) {
-    const jobLocation = `${file}: ${id}`;
-    if (!isRecord(job) || !neutralHomeRunner(job["runs-on"], jobLocation)) {
+  for (const [id, job] of Object.entries(c.readRecord(workflow.jobs, `${file}: missing jobs`))) {
+    const jobLoc = `${file}: ${id}`;
+    if (!c.isRecord(job) || !neutralHomeRunner(job["runs-on"], jobLoc)) {
       continue;
     }
-    const env = new Map(
-      [workflow.env, job.env].filter(isRecord).flatMap((vars) => Object.entries(vars)),
-    );
-    checkStepsArchitecture(
-      readRecords(job.steps, `${jobLocation}: steps`),
-      env,
-      jobLocation,
-      false,
-      new Set(),
-    );
+    const env = new Map([workflow.env, job.env].filter(c.isRecord).flatMap(Object.entries));
+    const steps = readRecords(job.steps, `${jobLoc}: steps`);
+    checkStepsArchitecture(steps, env, jobLoc, false, new Set());
   }
 }
 
 // actionlint 1.7.12 cannot validate queue: https://github.com/rhysd/actionlint/issues/657
-// Validate each allowed workflow's concurrency.queue explicitly so the file-scoped
-// actionlint ignore can never mask an invalid or unintended queue key elsewhere.
-/** @param {unknown} section */
-const validQueueMax = (section) =>
-  isRecord(section) &&
-  section.queue === "max" &&
-  (section["cancel-in-progress"] ?? false) === false;
-
 /** @param {string} file */
 function validatedQueue(file) {
   if (file !== ".github/workflows/npm-version.yml" && file !== ".github/workflows/pi-canary.yml") {
@@ -1058,9 +1031,11 @@ function validatedQueue(file) {
   }
   const { concurrency, jobs } = parseYamlRecord(file);
   return (
-    validQueueMax(concurrency) &&
-    !Object.values(readRecord(jobs, `${file}: missing jobs`)).some(
-      (job) => isRecord(job) && isRecord(job.concurrency) && "queue" in job.concurrency,
+    c.isRecord(concurrency) &&
+    concurrency.queue === "max" &&
+    (concurrency["cancel-in-progress"] ?? false) === false &&
+    !Object.values(c.readRecord(jobs, `${file}: missing jobs`)).some(
+      (job) => c.isRecord(job) && c.isRecord(job.concurrency) && "queue" in job.concurrency,
     )
   );
 }
@@ -1068,46 +1043,35 @@ function validatedQueue(file) {
 /** @param {readonly string[]} files @param {Reporter} report */
 async function checkShell(files, report) {
   const scripts = files.filter(shellScript);
-  /** @type {((output: Reporter) => Promise<unknown>)[]} */
-  const tasks = [];
+  const actions = files.filter((p) => /(?:^|\/)action\.ya?ml$/.test(p));
+  /** @type {((o: Reporter) => Promise<unknown>)[]} */
+  const tasks = actions.map((f) => (o) => checkComposite(f, o));
   if (scripts.length > 0) {
-    tasks.push((output) => run(output, shellcheck, ["--", ...scripts]));
+    tasks.push((o) => run(o, shellcheck, ["--", ...scripts]));
   }
-  for (const file of files.filter((path) => /(?:^|\/)action\.ya?ml$/.test(path))) {
-    tasks.push((output) => checkComposite(file, output));
-  }
-  const workflows = files.filter((file) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file));
+  const workflows = files.filter((f) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f));
   if (workflows.length > 0) {
-    tasks.push(async (output) => {
-      for (const file of workflows) {
-        checkRunnerArchitecture(file);
-      }
-      // actionlint silently skips its shell integration if the executable is missing.
-      await run(output, shellcheck, ["--version"]);
-      const args = [
+    tasks.push(async (o) => {
+      workflows.forEach(checkRunnerArchitecture);
+      await run(o, shellcheck, ["--version"]);
+      const base = [
         "-shellcheck",
         shellcheck,
-        // actionlint 1.7.12: https://github.com/rhysd/actionlint/issues/757
         "-ignore",
         'property "workflow_(sha|repository)" is not defined',
       ];
       const queued = workflows.filter(validatedQueue);
-      const queuedSet = new Set(queued);
-      const strict = workflows.filter((file) => !queuedSet.has(file));
+      const strict = workflows.filter((f) => !queued.includes(f));
       if (strict.length > 0) {
-        await run(output, actionlint, [...args, ...strict]);
+        await run(o, actionlint, [...base, ...strict]);
       }
       if (queued.length > 0) {
-        await run(output, actionlint, [
-          ...args,
-          "-ignore",
-          'unexpected key "queue" for "concurrency" section',
-          ...queued,
-        ]);
+        const q = ["-ignore", 'unexpected key "queue" for "concurrency" section'];
+        await run(o, actionlint, [...base, ...q, ...queued]);
       }
     });
   }
-  await concurrently(report, tasks);
+  await c.concurrently(report, tasks);
 }
 
 /** @param {readonly string[]} files @param {Reporter} report */
@@ -1115,28 +1079,18 @@ async function checkRust(files, report) {
   const env = { ...process.env, CARGO_BUILD_WARNINGS: "deny" };
   /** @type {Set<string>} */
   const workspaces = new Set();
-  for (const file of files.filter((path) => basename(path) === "Cargo.toml")) {
-    const locateArgs = ["locate-project", "--workspace", "--message-format", "plain"];
-    const manifest = (
-      await run(report, "cargo", locateArgs, { cwd: dirname(file), env, quiet: true })
-    ).trim();
-    workspaces.add(dirname(manifest));
+  for (const file of files.filter((p) => path.basename(p) === "Cargo.toml")) {
+    const args = ["locate-project", "--workspace", "--message-format", "plain"];
+    const out = await run(report, "cargo", args, { cwd: path.dirname(file), env, quiet: true });
+    workspaces.add(path.dirname(out.trim()));
   }
-  const clippyArgs = ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"];
+  const clippy = ["clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"];
   for (const cwd of workspaces) {
-    await concurrently(report, [
-      (output) => run(output, "cargo", ["fmt", "--all", "--check"], { cwd, env }),
-      (output) => run(output, "cargo", clippyArgs, { cwd, env, timeout: RUST_CLIPPY_TIMEOUT_MS }),
+    await c.concurrently(report, [
+      (o) => run(o, "cargo", ["fmt", "--all", "--check"], { cwd, env }),
+      (o) => run(o, "cargo", clippy, { cwd, env, timeout: RUST_CLIPPY_TIMEOUT_MS }),
     ]);
   }
-}
-
-/** @param {readonly string[]} python @param {Reporter} report */
-async function checkPython(python, report) {
-  await concurrently(report, [
-    (output) => run(output, ruff, ["check", "--", ...python]),
-    (output) => run(output, ruff, ["format", "--check", "--", ...python]),
-  ]);
 }
 
 /** @param {readonly string[]} args */
@@ -1145,11 +1099,11 @@ async function main(args) {
     process.stdout.write(usage);
     return;
   }
+  const msg =
+    args[0]?.startsWith("-") === true
+      ? `Unknown option: ${args[0]}`
+      : `Unexpected arguments: ${args.join(" ")}`;
   if (args.length > 0) {
-    const msg =
-      args[0]?.startsWith("-") === true
-        ? `Unknown option: ${args[0]}`
-        : `Unexpected arguments: ${args.join(" ")}`;
     process.stderr.write(`${msg}\n${usage}`);
     process.exitCode = 1;
     return;
@@ -1159,27 +1113,29 @@ async function main(args) {
   const baselineUrl = /https:\/\/fitchhub\.com\/standards\/agent-baseline\.md(?=$|[\s)>])/;
   assert.ok(
     ["AGENTS.md", "AGENTS.override.md"].some(
-      (file) =>
-        files.includes(file) && existsSync(file) && baselineUrl.test(readFileSync(file, "utf8")),
+      (f) => files.includes(f) && fs.existsSync(f) && baselineUrl.test(fs.readFileSync(f, "utf8")),
     ),
     "Link https://fitchhub.com/standards/agent-baseline.md in AGENTS.md or AGENTS.override.md",
   );
-  const python = files.filter((file) => /\.pyi?$/.test(file));
   const quality = { passed: true };
-  /** @type {((report: Reporter) => Promise<unknown>)[]} */
+  /** @type {((r: Reporter) => Promise<unknown>)[]} */
   const tasks = [
-    (report) => checkShell(files, report),
-    async (report) => {
-      quality.passed = await checkQuality(scope, "all", report);
+    (r) => checkShell(files, r),
+    async (r) => {
+      quality.passed = await checkQuality(scope, "all", r);
     },
-    (report) => checkRust(files, report),
-    ...(python.length > 0 ? [(/** @type {Reporter} */ report) => checkPython(python, report)] : []),
+    (r) => checkRust(files, r),
   ];
+  const python = files.filter((f) => /\.pyi?$/.test(f));
+  if (python.length > 0) {
+    const ruffRun = (/** @type {readonly string[]} */ a) => (/** @type {Reporter} */ o) =>
+      run(o, ruff, [...a, "--", ...python]);
+    tasks.push((r) => c.concurrently(r, [ruffRun(["check"]), ruffRun(["format", "--check"])]));
+  }
   try {
-    await concurrently(consoleReporter, tasks);
-  } catch (error) {
-    const failure = error instanceof Error ? error : new Error(String(error));
-    process.stderr.write(`${failure.stack ?? failure.message}\n`);
+    await c.concurrently(c.consoleReporter, tasks);
+  } catch (e) {
+    process.stderr.write(`${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`);
     process.exitCode = 1;
   }
   if (!quality.passed) {

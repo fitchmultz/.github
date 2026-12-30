@@ -748,3 +748,52 @@ await test(
     assert.equal(result.status, 0, result.stdout + result.stderr);
   },
 );
+
+await test(
+  "escapesDirectory catches symlinked output dirs and checkProgram omits undefined rootDir for cross-dir sources",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { cwd, track, run } = externalRepoFixture(t);
+    const outsideDir = mkdtempSync(join(tmpdir(), "pi-quality-symlink-escape-"));
+    t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+
+    // 1) Tracked symlink pkg/dist -> outsideDir must be canonicalized and redirected into temp dir.
+    mkdirSync(join(cwd, "pkg"), { recursive: true });
+    symlinkSync(outsideDir, join(cwd, "pkg/dist"), "dir");
+    execFileSync("git", ["add", "pkg/dist"], { cwd });
+    track(
+      "pkg/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          ...baseCompilerOptions,
+          composite: true,
+          outDir: "./dist",
+          tsBuildInfoFile: "./dist/pkg.tsbuildinfo",
+        },
+        files: ["index.ts"],
+      }),
+    );
+    track("pkg/index.ts", "export const escaped: number = 1;\n");
+
+    // 2) Cross-dir tsconfig without explicit rootDir (or outDir) referencing ../shared/a.ts must NOT fail TS6059.
+    track("shared/a.ts", "export const sharedValue: number = 42;\n");
+    track(
+      "app/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          ...baseCompilerOptions,
+          noEmit: true,
+        },
+        include: ["src", "../shared"],
+      }),
+    );
+    track(
+      "app/src/index.ts",
+      'import { sharedValue } from "../../shared/a";\nexport const appValue: number = sharedValue;\n',
+    );
+
+    const result = run(["check"]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(readdirSync(outsideDir).length, 0);
+  },
+);

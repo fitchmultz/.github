@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   constants,
   cpSync,
@@ -10,6 +11,7 @@ import {
   readlinkSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -214,12 +216,42 @@ function baselinePolicy(files, output) {
 /** @param {string} project */
 const projectArg = (project) => (project.startsWith("-") ? `./${project}` : project);
 
+/**
+ * Canonicalizes the longest existing ancestor (following dangling symlinks too)
+ * so symlinked output paths cannot escape the temp tree.
+ * @param {string} target
+ */
+function canonicalPath(target) {
+  /** @type {string[]} */
+  const parts = [];
+  let cursor = resolve(target);
+  for (let depth = 0; depth < 32; depth += 1) {
+    if (existsSync(cursor)) {
+      return join(realpathSync.native(cursor), ...parts);
+    }
+    const stat = lstatSync(cursor, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink() === true) {
+      cursor = resolve(dirname(cursor), readlinkSync(cursor));
+      continue;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    parts.unshift(basename(cursor));
+    cursor = parent;
+  }
+  return resolve(target);
+}
+
 /** @param {string} base @param {string} projectDir @param {string} configuredPath */
 function escapesDirectory(base, projectDir, configuredPath) {
   if (isAbsolute(configuredPath)) {
     return true;
   }
-  const rel = relative(base, resolve(projectDir, configuredPath));
+  const canonicalBase = realpathSync.native(base);
+  const resolved = canonicalPath(resolve(projectDir, configuredPath));
+  const rel = relative(canonicalBase, resolved);
   return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
 }
 
@@ -253,24 +285,25 @@ function sandboxCompilerOverrides(base, projectDir, options, sandboxDir, key) {
 
 /**
  * TypeScript's include globs don't read Git ignores. Select roots from Git while still
- * following imports. Keep the temporary project local so TypeScript can resolve @types/node.
+ * following imports. Keep the temporary config alongside the original project so TypeScript
+ * preserves @types resolution and default rootDir semantics without writing into the checkout.
  * @param {string} project
  * @param {Record<string, unknown>} options
  * @param {readonly string[]} files
  * @param {Reporter} output
  */
 async function checkProgram(project, options, files, output) {
-  using directory = mkdtempDisposableSync(join(dirname(join(root, project)), ".quality-"));
+  using directory = mkdtempDisposableSync(join(tmpdir(), "quality-program-"));
   const compilerInfo = join(directory.path, "compiler.tsbuildinfo");
   const membershipInfo = join(directory.path, "membership.tsbuildinfo");
   const projectDir = dirname(join(root, project));
   const overrides = sandboxCompilerOverrides(root, projectDir, options, directory.path, "compiler");
-  if (overrides.outDir !== undefined || overrides.declarationDir !== undefined) {
-    overrides.rootDir =
-      typeof options.rootDir === "string" ? resolve(projectDir, options.rootDir) : projectDir;
+  if (typeof options.rootDir === "string") {
+    overrides.rootDir = resolve(projectDir, options.rootDir);
   }
+  const tempConfig = join(projectDir, `.quality-${randomBytes(6).toString("hex")}.tsconfig.json`);
   writeFileSync(
-    join(directory.path, "tsconfig.json"),
+    tempConfig,
     JSON.stringify({
       extends: join(root, project),
       compilerOptions: overrides,
@@ -278,32 +311,36 @@ async function checkProgram(project, options, files, output) {
       files: files.map((file) => join(root, file)),
     }),
   );
-  const compiler = await check(output, "compiler", tsc, [
-    "-p",
-    directory.path,
-    "--noEmit",
-    "--tsBuildInfoFile",
-    compilerInfo,
-  ]);
-  const membership = await check(
-    output,
-    "compiler membership",
-    tsc,
-    [
+  try {
+    const compiler = await check(output, "compiler", tsc, [
       "-p",
-      directory.path,
-      "--listFilesOnly",
+      tempConfig,
       "--noEmit",
       "--tsBuildInfoFile",
-      membershipInfo,
-      ...listingOptions,
-    ],
-    { quiet: true },
-  );
-  return {
-    passed: compiler.passed && membership.passed,
-    program: programFiles(root, membership.passed ? membership.stdout : ""),
-  };
+      compilerInfo,
+    ]);
+    const membership = await check(
+      output,
+      "compiler membership",
+      tsc,
+      [
+        "-p",
+        tempConfig,
+        "--listFilesOnly",
+        "--noEmit",
+        "--tsBuildInfoFile",
+        membershipInfo,
+        ...listingOptions,
+      ],
+      { quiet: true },
+    );
+    return {
+      passed: compiler.passed && membership.passed,
+      program: programFiles(root, membership.passed ? membership.stdout : ""),
+    };
+  } finally {
+    rmSync(tempConfig, { force: true });
+  }
 }
 
 /** @param {string} base @param {string} listing */

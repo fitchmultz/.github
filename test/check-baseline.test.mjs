@@ -1058,3 +1058,177 @@ process.exitCode = 1;
     assert.ok(result.stderr.indexOf("RUFF-STDERR-TAIL") < result.stderr.indexOf("ruff exited 1"));
   },
 );
+
+await test(
+  "home runner analyzer handles repeated composite actions, eval, env -S, bash options, prefix/local/positional scoping, and unset",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
+    const labels = "[self-hosted, Linux, home-linux-isolated]";
+    const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
+    const x86 = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
+
+    /** @param {readonly Record<string, unknown>[]} steps */
+    function writeWorkflow(steps) {
+      const yaml = steps
+        .map((step) => {
+          const lines = [];
+          if (typeof step.uses === "string") {
+            lines.push(`      - uses: ${step.uses}`);
+          }
+          if (typeof step.run === "string") {
+            lines.push(
+              `      - run: |\n${step.run
+                .split("\n")
+                .map((line) => `          ${line}`)
+                .join("\n")}`,
+            );
+          }
+          if (typeof step.env === "object" && step.env !== null) {
+            lines.push("        env:");
+            for (const [k, v] of Object.entries(step.env)) {
+              lines.push(`          ${k}: ${JSON.stringify(v)}`);
+            }
+          }
+          return lines.join("\n");
+        })
+        .join("\n");
+      track(
+        ".github/workflows/review.yml",
+        `on: push\njobs:\n  build:\n    runs-on: ${labels}\n    steps:\n${yaml}\n`,
+      );
+    }
+
+    // Fix #3: calling the same local composite action twice with different env inspects BOTH calls.
+    track(
+      ".github/actions/fetch-arch/action.yml",
+      [
+        "name: fetch-arch",
+        "description: fetch tool by architecture",
+        "runs:",
+        "  using: composite",
+        "  steps:",
+        "    - shell: bash",
+        '      run: curl -fsSL "https://example.org/tool-${ARCH}.tar.gz"',
+        "",
+      ].join("\n"),
+    );
+    writeWorkflow([
+      { uses: "./.github/actions/fetch-arch", env: { ARCH: "arm64" } },
+      { uses: "./.github/actions/fetch-arch", env: { ARCH: "amd64" } },
+    ]);
+    assert.match(run(1), /fetch-arch\/action\.yml step 1:.*home-linux-isolated/);
+
+    // Self-recursive composite action still terminates cleanly without infinite recursion.
+    track(
+      ".github/actions/loop/action.yml",
+      [
+        "name: loop",
+        "description: self-recursive composite action",
+        "runs:",
+        "  using: composite",
+        "  steps:",
+        "    - uses: ./.github/actions/loop",
+        "",
+      ].join("\n"),
+    );
+    writeWorkflow([{ uses: "./.github/actions/loop" }]);
+    run(0);
+
+    // Unsafe patterns that MUST fail:
+    const unsafeSteps = [
+      // Fix #4: eval direct, expanded, and eval variable mutation propagating to enclosing scope.
+      { run: `eval "${x86}"` },
+      { run: 'u="https://example.org/tool-amd64.tar.gz"\neval curl \'"$u"\'' },
+      { run: "eval 'url=https://example.org/tool-amd64.tar.gz'\ncurl -fsSL \"$url\"" },
+      // Fix #5: env -S / --split-string.
+      {
+        run: "env -S 'ARCH=amd64 sh -c \"curl -fsSL https://example.org/tool-$ARCH.tar.gz\"'",
+      },
+      { run: `env --split-string='${x86}'` },
+      // Fix #6: bash -O/+O/--rcfile/--init-file before -c.
+      { run: `bash -O extglob -c '${x86}'` },
+      { run: `bash +O extglob -c '${x86}'` },
+      { run: `bash --rcfile /dev/null -c '${x86}'` },
+      { run: `bash --init-file /dev/null -c '${x86}'` },
+      // Fix #7: sequential prefix assignments expand through the prefix target map.
+      { run: 'A=amd64 B="https://example.org/tool-$A.tar.gz" sh -c \'curl -fsSL "$B"\'' },
+      // Fix #9: non-prefixed global mutation inside prefixed function call persists after return.
+      {
+        run: 'set_url() { url="https://example.org/tool-${ARCH}.tar.gz"; }\nARCH=amd64 set_url\ncurl -fsSL "$url"',
+      },
+      // Fix #10: local inside function does not overwrite caller's amd64 variable; declare -g DOES leak globally.
+      {
+        run: 'f() { local url=https://example.org/tool-arm64.tar.gz; }\nurl=https://example.org/tool-amd64.tar.gz\nf\ncurl -fsSL "$url"',
+      },
+      {
+        run: 'f() { declare -g url=https://example.org/tool-amd64.tar.gz; }\nurl=https://example.org/tool-arm64.tar.gz\nf\ncurl -fsSL "$url"',
+      },
+      // Fix #11: export / readonly persist prefix assignments in enclosing scope.
+      { run: 'ARCH=amd64 export FOO=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' },
+      { run: 'ARCH=amd64 readonly BAR=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' },
+    ];
+    for (const step of unsafeSteps) {
+      writeWorkflow([step]);
+      assert.match(run(1), /review\.yml: build step 1:.*home-linux-isolated/, JSON.stringify(step));
+    }
+
+    // Safe patterns that MUST pass:
+    writeWorkflow([
+      // Fix #3: repeated composite action calls both safe.
+      { uses: "./.github/actions/fetch-arch", env: { ARCH: "arm64" } },
+      { uses: "./.github/actions/fetch-arch", env: { ARCH: "aarch64" } },
+      // Fix #4: safe eval.
+      { run: `eval "${arm}"` },
+      // Fix #5: safe env -S.
+      { run: `env -S '${arm}'` },
+      // Fix #8: outer $2 does NOT leak into inner function called with only 1 arg.
+      {
+        run: [
+          'inner() { curl -fsSL "https://example.org/tool-${2:-arm64}.tar.gz"; }',
+          "outer() { inner arm64; }",
+          "outer a amd64",
+        ].join("\n"),
+      },
+      // Fix #9: prefix assignment on function call restores caller binding after return.
+      {
+        run: [
+          'log_arch() { echo "$ARCH"; }',
+          "ARCH=arm64",
+          "ARCH=amd64 log_arch",
+          'curl -fsSL "https://example.org/tool-${ARCH}.tar.gz"',
+        ].join("\n"),
+      },
+      // Fix #10: declare/typeset inside function stays local and does not leak amd64 to caller.
+      {
+        run: [
+          'f() { declare url=https://example.org/tool-amd64.tar.gz; echo "$url"; }',
+          "url=https://example.org/tool-arm64.tar.gz",
+          "f",
+          'curl -fsSL "$url"',
+        ].join("\n"),
+      },
+      {
+        run: [
+          'f() { typeset url=https://example.org/tool-amd64.tar.gz; echo "$url"; }',
+          "url=https://example.org/tool-arm64.tar.gz",
+          "f",
+          'curl -fsSL "$url"',
+        ].join("\n"),
+      },
+      // Fix #12: unset, unset -v, and unset -f remove prior bindings/functions.
+      {
+        run: 'url=https://example.org/tool-amd64.tar.gz\nunset url\ncurl -fsSL "${url:-https://example.org/tool-arm64.tar.gz}"',
+      },
+      {
+        run: 'url=https://example.org/tool-amd64.tar.gz\nunset -v url\ncurl -fsSL "${url:-https://example.org/tool-arm64.tar.gz}"',
+      },
+      {
+        run: `dl() { ${x86}; }\nif [ "$(uname -m)" = x86_64 ]; then dl; else echo arm; fi\nunset -f dl\ndl`,
+      },
+    ]);
+    run(0);
+  },
+);
