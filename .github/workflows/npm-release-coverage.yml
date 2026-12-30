@@ -61,6 +61,7 @@ jobs:
     steps:
       - name: Validate checkout refs
         env:
+          LC_ALL: C
           SOURCE_REF: ${{ inputs.source-ref }}
           AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
         shell: bash

@@ -180,8 +180,8 @@ jobs:
           npm ci --ignore-scripts --no-audit
           npm --prefix packages/ai run hydrate-model-data -- --from-snapshot
           npm run build:offline
-          git diff --exit-code
           node "$GITHUB_WORKSPACE/$SCRIPTS_ROOT/scripts/pack-fork.mjs" . "$RUNNER_TEMP/fork-package" "$FORK_REF"
+          git diff --exit-code
       - name: Use the package's reviewed build npm
         run: |
           PM="$(node -p 'const ext = require("./extension/package.json"); const pm = Object.hasOwn(ext, "packageManager") ? ext.packageManager : require("./automation/package.json").packageManager; typeof pm === "string" ? pm : ""')"
