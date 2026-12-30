@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -22,6 +23,8 @@ const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const qualityScript = join(repoRoot, "scripts/check-quality.mjs");
 const hasToolchain =
   existsSync(join(repoRoot, "node_modules/jsonc-parser/package.json")) &&
+  existsSync(join(repoRoot, "node_modules/oxc-parser/package.json")) &&
+  existsSync(join(repoRoot, "node_modules/@oxlint/plugins/package.json")) &&
   existsSync(join(repoRoot, "node_modules/oxlint/bin/oxlint")) &&
   existsSync(join(repoRoot, "node_modules/oxfmt/bin/oxfmt")) &&
   existsSync(join(repoRoot, "node_modules/typescript/bin/tsc"));
@@ -191,8 +194,9 @@ await test(
   "oxlint-ts-comments enforces 10-char boundary, line separators, suffixes, and exact offsets",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   async () => {
-    const { tsCommentViolation, tsCommentViolations } =
-      await import("../scripts/oxlint-ts-comments.mjs");
+    const { tsCommentViolations } = await import("../scripts/oxlint-ts-comments.mjs");
+    /** @param {string} file @param {string} value */
+    const firstViolation = (file, value) => tsCommentViolations(file, value)[0]?.message;
     for (const suffix of [
       "a.test-d.ts",
       "a.test-d.mts",
@@ -201,26 +205,23 @@ await test(
       "a.spec-d.mts",
       "a.spec-d.cts",
     ]) {
-      assert.equal(tsCommentViolation(suffix, " @ts-expect-error 1234567890 "), undefined, suffix);
+      assert.equal(firstViolation(suffix, " @ts-expect-error 1234567890 "), undefined, suffix);
       assert.equal(
-        tsCommentViolation(suffix, " @ts-expect-error 123456789"),
+        firstViolation(suffix, " @ts-expect-error 123456789"),
         "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
         `${suffix} 9-char boundary`,
       );
       assert.equal(
-        tsCommentViolation(suffix, " @ts-expect-error   123456789   "),
+        firstViolation(suffix, " @ts-expect-error   123456789   "),
         "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
         `${suffix} trimmed 9-char boundary`,
       );
       // 10 Unicode code points (each emoji is 1 code point with /u).
-      assert.equal(tsCommentViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀😀"), undefined);
-      assert.notEqual(
-        tsCommentViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀"),
-        undefined,
-      );
-      assert.notEqual(tsCommentViolation(suffix, " @ts-ignore long description here"), undefined);
-      assert.notEqual(tsCommentViolation(suffix, " @ts-nocheck long description here"), undefined);
-      assert.notEqual(tsCommentViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
+      assert.equal(firstViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀😀"), undefined);
+      assert.notEqual(firstViolation(suffix, " @ts-expect-error 😀😀😀😀😀😀😀😀😀"), undefined);
+      assert.notEqual(firstViolation(suffix, " @ts-ignore long description here"), undefined);
+      assert.notEqual(firstViolation(suffix, " @ts-nocheck long description here"), undefined);
+      assert.notEqual(firstViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
     }
     for (const rejectedFile of [
       "a.test.ts",
@@ -231,19 +232,31 @@ await test(
       "a.mjs",
     ]) {
       assert.notEqual(
-        tsCommentViolation(rejectedFile, " @ts-expect-error valid ten plus chars"),
+        firstViolation(rejectedFile, " @ts-expect-error valid ten plus chars"),
         undefined,
         rejectedFile,
       );
     }
-    assert.equal(tsCommentViolation("a.ts", " @ts-check"), undefined);
-    // CRLF and Unicode line separators count as single line breaks for exact line offsets.
+    assert.equal(firstViolation("a.ts", " @ts-check"), undefined);
+    // CRLF and Unicode line separators count as single line breaks for exact line/column offsets.
     const crlf = tsCommentViolations("a.ts", " line 0\r\n * @ts-ignore\r\n * line 2");
     assert.equal(crlf.length, 1);
-    assert.equal(crlf[0]?.lineOffset, 1);
+    assert.deepEqual(crlf[0], {
+      lineOffset: 1,
+      columnOffset: 3,
+      length: 10,
+      message:
+        "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
+    });
     const ls = tsCommentViolations("a.ts", " line 0\u2028 * line 1\u2029 * @ts-nocheck");
     assert.equal(ls.length, 1);
-    assert.equal(ls[0]?.lineOffset, 2);
+    assert.deepEqual(ls[0], {
+      lineOffset: 2,
+      columnOffset: 3,
+      length: 11,
+      message:
+        "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.",
+    });
   },
 );
 
@@ -369,7 +382,20 @@ await test(
     assert.equal(uncheckedJs.status, 1, uncheckedJs.stdout);
     assert.match(uncheckedJs.stdout, /tsconfig\.json skips type checking: helper\.mjs/);
 
+    track(
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { ...baseCompilerOptions, allowJs: false, checkJs: true },
+        files: ["index.ts", "helper.mjs"],
+      }),
+    );
+    const disallowedJs = run(["check"]);
+    assert.equal(disallowedJs.status, 1, disallowedJs.stdout);
+    assert.match(disallowedJs.stdout, /tsconfig\.json skips type checking: helper\.mjs/);
+
     track("types.d.ts", "export declare const value: number;\n");
+    track("types.d.mts", "export declare const mtsValue: number;\n");
+    track("types.d.cts", "export declare const ctsValue: number;\n");
     track(
       "tsconfig.json",
       JSON.stringify({
@@ -379,12 +405,15 @@ await test(
           checkJs: true,
           skipLibCheck: true,
         },
-        files: ["index.ts", "helper.mjs", "types.d.ts"],
+        files: ["index.ts", "helper.mjs", "types.d.ts", "types.d.mts", "types.d.cts"],
       }),
     );
     const skipLib = run(["check"]);
     assert.equal(skipLib.status, 1, skipLib.stdout);
-    assert.match(skipLib.stdout, /tsconfig\.json skips type checking: types\.d\.ts/);
+    assert.match(
+      skipLib.stdout,
+      /tsconfig\.json skips type checking: types\.d\.cts types\.d\.mts types\.d\.ts/,
+    );
   },
 );
 
@@ -456,17 +485,19 @@ await test(
     );
     writeFileSync(
       join(root, "example.spec-d.ts"),
-      '// @TS-NOCHECK\n// @ts-expect-error Too short\nMath.abs("bad");\n/* @ts-expect-error Not number\n * @ts-ignore */\n',
+      '// @TS-NOCHECK\n// @ts-expect-error Too short\nMath.abs("bad");\n/* @ts-expect-error Not number\n * @ts-ignore */\n  /* @ts-ignore\n   */\n',
     );
     const rejected = runQuality(originalCommon);
     assert.equal(rejected.status, 1, rejected.stdout);
     assert.equal(
       rejected.stdout.match(/repo-policy\(ban-ts-comment\)/g)?.length,
-      4,
+      5,
       rejected.stdout,
     );
-    // Multiline block comment starts on line 4, offending @ts-ignore is on line 5.
-    assert.match(rejected.stdout, /example\.spec-d\.ts:5:/, rejected.stdout);
+    // Multiline block comment starts on line 4, offending @ts-ignore is on line 5 col 4.
+    assert.match(rejected.stdout, /example\.spec-d\.ts:5:4:/, rejected.stdout);
+    // Indented multiline block comment with offending @ts-ignore on line 6 (lineOffset === 0) col 6.
+    assert.match(rejected.stdout, /example\.spec-d\.ts:6:6:/, rejected.stdout);
   },
 );
 
@@ -518,6 +549,11 @@ await test(
       assert.match(result.stdout, /^lint: exit 1$/m, `${name} must fail lint\n${result.stdout}`);
       assert.match(
         result.stdout,
+        /^directives: exit 0$/m,
+        `${name} fixture must have no disable directives\n${result.stdout}`,
+      );
+      assert.match(
+        result.stdout,
         /^format: exit 0$/m,
         `${name} fixture must stay formatted\n${result.stdout}`,
       );
@@ -527,6 +563,7 @@ await test(
       `// oxlint-disable-next-line repo-policy/ban-ts-comment\n// @ts-nocheck\n${originalCommon}`,
     );
     assert.equal(bypassedDirective.status, 1, bypassedDirective.stdout);
+    assert.match(bypassedDirective.stdout, /^lint: exit 0$/m, bypassedDirective.stdout);
     assert.match(bypassedDirective.stdout, /^directives: exit 1$/m, bypassedDirective.stdout);
     writeFileSync(observerPath, `// @TS-NOCHECK\n${readFileSync(observerPath, "utf8")}`);
     const observer = runQuality(originalCommon);
@@ -554,6 +591,14 @@ await test(
     const unknownFlag = run(["--bogus"]);
     assert.equal(unknownFlag.status, 1);
     assert.match(unknownFlag.stderr, /Unknown option: --bogus/);
+
+    const unknownFlagExtra = run(["--bogus", "extra"]);
+    assert.equal(unknownFlagExtra.status, 1);
+    assert.match(unknownFlagExtra.stderr, /Unknown option: --bogus/);
+
+    const helpExtra = run(["--help", "extra"]);
+    assert.equal(helpExtra.status, 1);
+    assert.match(helpExtra.stderr, /Unexpected arguments: extra/);
 
     const extraArg = run(["check", "extra"]);
     assert.equal(extraArg.status, 1);
@@ -671,20 +716,59 @@ await test(
   "typecheckSolution skips extends-only base tsconfigs while keeping missing-roots enforcement",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
-    const { track, run } = externalRepoFixture(t);
+    const { cwd, track, run } = externalRepoFixture(t);
     track(
       "tsconfig.base.json",
       `{\n  // Shared strict base without files/include/references\n  "compilerOptions": ${JSON.stringify(baseCompilerOptions)},\n}\n`,
     );
+    track("dir-base/tsconfig.json", JSON.stringify({ compilerOptions: { noEmit: true } }));
+    // A directory named tsconfig.json inside a base folder must not be misclassified as a tsconfig file.
+    mkdirSync(join(cwd, "tsconfig.fallback/tsconfig.json"), { recursive: true });
+    track(
+      "tsconfig.fallback.json",
+      JSON.stringify({ compilerOptions: { forceConsistentCasingInFileNames: true } }),
+    );
+    // Base with its own `files` must NOT be skipped by extendsOnlyBases.
+    track(
+      "tsconfig.owned.json",
+      JSON.stringify({
+        extends: "./tsconfig.base",
+        compilerOptions: { noEmit: true },
+        files: ["owned.ts"],
+      }),
+    );
+    track("owned.ts", "export const owned: number = 1;\n");
     track(
       "pkg/tsconfig.json",
-      JSON.stringify({ extends: "../tsconfig.base.json", files: ["index.ts"] }),
+      JSON.stringify({
+        extends: ["../tsconfig.base", "../dir-base/tsconfig", "../tsconfig.fallback"],
+        files: ["index.ts"],
+      }),
     );
     track("pkg/index.ts", "export const ok: number = 1;\n");
+    track(
+      "sub/tsconfig.json",
+      JSON.stringify({ extends: "../tsconfig.owned.json", files: ["sub.ts"] }),
+    );
+    track("sub/sub.ts", "export const sub: number = 2;\n");
+    // Non-tsconfig* referenced project file discovered via root references.
+    track(
+      "tsconfig.json",
+      JSON.stringify({ files: [], references: [{ path: "./ref-pkg/project.json" }] }),
+    );
+    track(
+      "ref-pkg/project.json",
+      JSON.stringify({
+        extends: "../tsconfig.base",
+        compilerOptions: { composite: true, outDir: "build" },
+        files: ["ref.ts"],
+      }),
+    );
+    track("ref-pkg/ref.ts", "export const refVal: number = 3;\n");
     const pass = run(["check"]);
     assert.equal(pass.status, 0, pass.stdout + pass.stderr);
 
-    // An unrooted source file outside pkg/tsconfig.json must still fail missing roots.
+    // An unrooted source file outside all project roots must still fail missing roots.
     track("orphan.ts", "export const orphan: number = 2;\n");
     const fail = run(["check"]);
     assert.equal(fail.status, 1, fail.stdout + fail.stderr);
@@ -693,27 +777,31 @@ await test(
 );
 
 await test(
-  "inventory excludes nested git dirs and handles dangling symlinks; baselinePolicy handles CJS return and multiline lines",
+  "inventory excludes nested git dirs and handles dangling/dir symlinks; baselinePolicy handles CJS .js/.jsx and multiline lines",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
-    const { cwd, write, track, run } = externalRepoFixture(t);
+    const { cwd, track, run } = externalRepoFixture(t);
     track(
       "tsconfig.json",
       JSON.stringify({
-        compilerOptions: { ...baseCompilerOptions, allowJs: true, checkJs: true },
-        files: ["cjs.js", "block.ts"],
+        compilerOptions: { ...baseCompilerOptions, allowJs: true, checkJs: true, jsx: "preserve" },
+        files: ["cjs.js", "cjs.jsx", "block.ts"],
       }),
     );
     // Untracked nested git repo directory must be excluded from inventory.
     const nested = join(cwd, "nested-repo");
     mkdirSync(nested);
     execFileSync("git", ["init", "--quiet"], { cwd: nested });
-    writeFileSync(join(nested, "bad.ts"), "export const x: number = 'bad';\n");
+    writeFileSync(join(nested, "bad.ts"), "// @ts-ignore\nexport const x: number = 'bad';\n");
 
-    // CommonJS .js file with top-level return + @ts-comment in a string (no directive) parses cleanly.
+    // CommonJS .js and .jsx files with top-level return + @ts-comment in a string parse cleanly.
     track(
       "cjs.js",
       'const note = "@ts-ignore in string";\nif (note.length === 0) {\n  return;\n}\n',
+    );
+    track(
+      "cjs.jsx",
+      'const note = "@ts-ignore in string";\nif (note.length === 0) {\n  return <div />;\n}\n',
     );
     // Multiline block comment with offending @ts-ignore on line 4.
     track(
@@ -723,7 +811,9 @@ await test(
     const blockResult = run(["lint"]);
     assert.equal(blockResult.status, 1, blockResult.stdout + blockResult.stderr);
     assert.match(blockResult.stderr, /block\.ts:4: repo-policy\/ban-ts-comment:/);
-    assert.doesNotMatch(blockResult.stderr, /cjs\.js/);
+    assert.doesNotMatch(blockResult.stderr, /cjs\.jsx?/);
+    assert.doesNotMatch(blockResult.stderr, /nested-repo/);
+    assert.doesNotMatch(blockResult.stdout, /nested-repo/);
 
     // .mjs file with top-level return does NOT retry as commonjs and fails parse.
     track("block.ts", "export const a: number = 1;\n");
@@ -731,8 +821,8 @@ await test(
     track(
       "tsconfig.json",
       JSON.stringify({
-        compilerOptions: { ...baseCompilerOptions, allowJs: true, checkJs: true },
-        files: ["cjs.js", "block.ts", "bad.mjs"],
+        compilerOptions: { ...baseCompilerOptions, allowJs: true, checkJs: true, jsx: "preserve" },
+        files: ["cjs.js", "cjs.jsx", "block.ts", "bad.mjs"],
       }),
     );
     const mjsResult = run(["lint"]);
@@ -742,6 +832,8 @@ await test(
     // Dangling tracked non-source symlink is handled consistently without crashing.
     rmSync(join(cwd, "bad.mjs"));
     execFileSync("git", ["rm", "--quiet", "bad.mjs"], { cwd });
+    rmSync(join(cwd, "cjs.jsx"));
+    execFileSync("git", ["rm", "--quiet", "cjs.jsx"], { cwd });
     track("cjs.js", "export const ok = 1;\n");
     track(
       "tsconfig.json",
@@ -754,12 +846,50 @@ await test(
     execFileSync("git", ["add", "--force", "dangling-link"], { cwd });
     const withDangling = run(["check"]);
     assert.equal(withDangling.status, 0, withDangling.stdout + withDangling.stderr);
-    write("dangling-ts-note.txt", "ok\n");
+
+    // Tracked dangling .ts symlink reports missing symlink target cleanly during lint.
+    symlinkSync("./missing-target.ts", join(cwd, "dangling.ts"));
+    execFileSync("git", ["add", "--force", "dangling.ts"], { cwd });
+    const danglingLint = run(["lint"]);
+    assert.equal(danglingLint.status, 1, danglingLint.stdout + danglingLint.stderr);
+    assert.match(danglingLint.stderr, /dangling\.ts: missing symlink target/);
+    rmSync(join(cwd, "dangling.ts"));
+    execFileSync("git", ["rm", "--quiet", "dangling.ts"], { cwd });
+
+    // Tracked directory-target .ts symlink reports expected a regular file without EISDIR crash.
+    mkdirSync(join(cwd, "dir-target"));
+    symlinkSync("./dir-target", join(cwd, "dir-link.ts"), "dir");
+    execFileSync("git", ["add", "--force", "dir-link.ts"], { cwd });
+    const dirLinkLint = run(["lint"]);
+    assert.equal(dirLinkLint.status, 1, dirLinkLint.stdout + dirLinkLint.stderr);
+    assert.match(dirLinkLint.stderr, /dir-link\.ts: expected a regular file/);
+    assert.doesNotMatch(dirLinkLint.stderr, /EISDIR/);
   },
 );
 
 await test(
-  "buildGraph preserves gitignored workspace symlinks and relative symlinks pointing outside root",
+  "programFiles preserves tracked symlinked source filenames without false outside-program errors",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { cwd, track, run } = externalRepoFixture(t);
+    track("real.ts", "export const realValue: number = 1;\n");
+    symlinkSync("./real.ts", join(cwd, "link.ts"));
+    execFileSync("git", ["add", "--force", "link.ts"], { cwd });
+    track(
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { ...baseCompilerOptions, noEmit: true },
+        files: ["real.ts", "link.ts"],
+      }),
+    );
+    const result = run(["check"]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.doesNotMatch(result.stdout, /outside the compiler program/);
+  },
+);
+
+await test(
+  "buildGraph preserves gitignored/outside symlinks, @scope/pkg, pnpm .pnpm links, and hoisted node_modules",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
     const { cwd, track, run } = externalRepoFixture(t);
@@ -770,6 +900,7 @@ await test(
       '{"name":"outside-dep","types":"index.d.ts"}\n',
     );
     writeFileSync(join(outsidePkg, "index.d.ts"), "export declare const outsideValue: number;\n");
+    writeFileSync(join(outsidePkg, "shared-source.ts"), "export const externalSrc: number = 7;\n");
 
     track(".gitignore", "node_modules/\ngenerated/\n");
     mkdirSync(join(cwd, "generated/gen-pkg"), { recursive: true });
@@ -781,6 +912,10 @@ await test(
       join(cwd, "generated/gen-pkg/index.d.ts"),
       "export declare const genValue: number;\n",
     );
+    writeFileSync(
+      join(cwd, "generated/gen-helper.d.ts"),
+      "export declare const genHelper: number;\n",
+    );
 
     const project = {
       compilerOptions: { ...baseCompilerOptions, composite: true, rootDir: ".", outDir: "build" },
@@ -790,13 +925,67 @@ await test(
     track("lib/tsconfig.json", JSON.stringify(project));
     track("lib/package.json", '{"name":"ws-lib","types":"build/index.d.ts"}\n');
     track("lib/index.ts", "export const libValue: number = 1;\n");
-    track("app/tsconfig.json", JSON.stringify({ ...project, references: [{ path: "../lib" }] }));
+    track(
+      "app/tsconfig.json",
+      JSON.stringify({
+        ...project,
+        files: ["index.ts", "outside-src.ts", "gen-helper.d.ts"],
+        references: [{ path: "../lib" }],
+      }),
+    );
+    // Tracked relative source symlinks targeting outside root and a gitignored file.
+    mkdirSync(join(cwd, "app"), { recursive: true });
+    symlinkSync(
+      relative(join(cwd, "app"), join(outsidePkg, "shared-source.ts")),
+      join(cwd, "app/outside-src.ts"),
+    );
+    symlinkSync("../generated/gen-helper.d.ts", join(cwd, "app/gen-helper.d.ts"));
+    execFileSync("git", ["add", "--force", "app/outside-src.ts", "app/gen-helper.d.ts"], { cwd });
     track(
       "app/index.ts",
-      'import { libValue } from "ws-lib";\nimport { genValue } from "gen-pkg";\nimport { outsideValue } from "outside-dep";\nexport const total: number = libValue + genValue + outsideValue;\n',
+      [
+        'import { libValue } from "ws-lib";',
+        'import { genValue } from "gen-pkg";',
+        'import { outsideValue } from "outside-dep";',
+        'import { scopedValue } from "@scope/dep";',
+        'import { peerValue } from "peer-dep";',
+        'import { externalSrc } from "./outside-src";',
+        'import { genHelper } from "./gen-helper";',
+        "export const total: number =",
+        "  libValue + genValue + outsideValue + scopedValue + peerValue + externalSrc + genHelper;",
+        "",
+      ].join("\n"),
     );
 
-    mkdirSync(join(cwd, "node_modules"), { recursive: true });
+    mkdirSync(join(cwd, "node_modules/@scope/dep"), { recursive: true });
+    writeFileSync(
+      join(cwd, "node_modules/@scope/dep/package.json"),
+      '{"name":"@scope/dep","types":"index.d.ts"}\n',
+    );
+    writeFileSync(
+      join(cwd, "node_modules/@scope/dep/index.d.ts"),
+      "export declare const scopedValue: number;\n",
+    );
+
+    // pnpm-style .pnpm store layout where peer-dep imports workspace peer ws-lib.
+    const pnpmPkg = join(cwd, "node_modules/.pnpm/peer-dep@1.0.0/node_modules/peer-dep");
+    mkdirSync(pnpmPkg, { recursive: true });
+    writeFileSync(join(pnpmPkg, "package.json"), '{"name":"peer-dep","types":"index.d.ts"}\n');
+    writeFileSync(
+      join(pnpmPkg, "index.d.ts"),
+      'import { libValue } from "ws-lib";\nexport declare const peerValue: typeof libValue;\n',
+    );
+    symlinkSync(
+      "../../../../lib",
+      join(cwd, "node_modules/.pnpm/peer-dep@1.0.0/node_modules/ws-lib"),
+      "dir",
+    );
+    symlinkSync(
+      ".pnpm/peer-dep@1.0.0/node_modules/peer-dep",
+      join(cwd, "node_modules/peer-dep"),
+      "dir",
+    );
+
     // Tracked workspace link (redirects into staged tree -> sets hasWorkspaces = true).
     symlinkSync("../lib", join(cwd, "node_modules/ws-lib"), "dir");
     // Gitignored workspace dir link (target absent in staged tree -> preserves working target).
@@ -811,14 +1000,50 @@ await test(
 );
 
 await test(
-  "escapesDirectory catches symlinked output dirs and checkProgram omits undefined rootDir for cross-dir sources",
+  "buildGraph stages hoisted ancestor node_modules for nested packages",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const { cwd, track, run } = externalRepoFixture(t);
+    track(".gitignore", "packages/node_modules/\n");
+    track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./packages/app" }] }));
+    track(
+      "packages/app/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { ...baseCompilerOptions, composite: true, rootDir: "src", outDir: "out" },
+        files: ["src/index.ts"],
+      }),
+    );
+    track(
+      "packages/app/src/index.ts",
+      'import { hoisted } from "hoisted-dep";\nexport const value: number = hoisted;\n',
+    );
+    // No tracked files exist directly in packages/; node_modules is hoisted there.
+    mkdirSync(join(cwd, "packages/node_modules/hoisted-dep"), { recursive: true });
+    writeFileSync(
+      join(cwd, "packages/node_modules/hoisted-dep/package.json"),
+      '{"name":"hoisted-dep","types":"index.d.ts"}\n',
+    );
+    writeFileSync(
+      join(cwd, "packages/node_modules/hoisted-dep/index.d.ts"),
+      "export declare const hoisted: number;\n",
+    );
+
+    const result = run(["check"]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  },
+);
+
+await test(
+  "escapesDirectory catches symlinked output dirs and checkProgram handles explicit and omitted rootDir",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   (t) => {
     const { cwd, track, run } = externalRepoFixture(t);
     const outsideDir = mkdtempSync(join(tmpdir(), "pi-quality-symlink-escape-"));
     t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+    const canonicalTmp = realpathSync.native(tmpdir());
 
-    // 1) Tracked symlink pkg/dist -> outsideDir must be canonicalized and redirected into temp dir.
+    // 1) Root solution referencing ./pkg forces buildGraph emit; tracked symlink pkg/dist -> outsideDir must be redirected.
+    track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./pkg" }] }));
     mkdirSync(join(cwd, "pkg"), { recursive: true });
     symlinkSync(outsideDir, join(cwd, "pkg/dist"), "dir");
     execFileSync("git", ["add", "pkg/dist"], { cwd });
@@ -853,9 +1078,168 @@ await test(
       'import { sharedValue } from "../../shared/a";\nexport const appValue: number = sharedValue;\n',
     );
 
-    const result = run(["check"]);
+    // 3) Single-project checkProgram with explicit relative rootDir.
+    track(
+      "relroot/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          ...baseCompilerOptions,
+          noEmit: true,
+          rootDir: "./src",
+        },
+        files: ["src/index.ts"],
+      }),
+    );
+    track("relroot/src/index.ts", "export const relRootValue: number = 99;\n");
+
+    const result = run(["check"], { TMPDIR: canonicalTmp });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(readdirSync(outsideDir).length, 0);
+  },
+);
+
+await test(
+  "buildGraph handles >32-segment symlink outDir, link/.. escape, regular-file dist (ENOTDIR), and symlink cycle (ELOOP)",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    const canonicalTmp = realpathSync.native(tmpdir());
+
+    // 1) >32-segment symlink outDir and link/.. symlink escape under canonical TMPDIR.
+    {
+      const { cwd, track, run } = externalRepoFixture(t);
+      const outsideDir = mkdtempSync(join(tmpdir(), "pi-quality-deep-escape-"));
+      t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+      const outsideSub = join(outsideDir, "sub");
+      mkdirSync(outsideSub);
+      const deepSegments = Array.from({ length: 35 }, (_, i) => `s${String(i).padStart(2, "0")}`);
+
+      track(
+        "tsconfig.json",
+        JSON.stringify({
+          files: [],
+          references: [{ path: "./pkg" }, { path: "./dotdot" }],
+        }),
+      );
+      mkdirSync(join(cwd, "pkg"), { recursive: true });
+      symlinkSync(outsideDir, join(cwd, "pkg/dist"), "dir");
+      execFileSync("git", ["add", "pkg/dist"], { cwd });
+      track(
+        "pkg/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: {
+            ...baseCompilerOptions,
+            composite: true,
+            outDir: `./dist/${deepSegments.join("/")}`,
+          },
+          files: ["index.ts"],
+        }),
+      );
+      track("pkg/index.ts", "export const deepValue: number = 1;\n");
+
+      // Symlink target with `inner/..` where `inner` points to outsideDir/sub must not lexically collapse before following `inner`.
+      mkdirSync(join(cwd, "dotdot"), { recursive: true });
+      symlinkSync(outsideSub, join(cwd, "dotdot/inner"), "dir");
+      symlinkSync("./inner/../escaped", join(cwd, "dotdot/out"), "dir");
+      execFileSync("git", ["add", "dotdot/inner", "dotdot/out"], { cwd });
+      track(
+        "dotdot/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { ...baseCompilerOptions, composite: true, outDir: "./out" },
+          files: ["index.ts"],
+        }),
+      );
+      track("dotdot/index.ts", "export const dotdotValue: number = 2;\n");
+
+      const result = run(["check"], { TMPDIR: canonicalTmp });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.deepEqual(readdirSync(outsideDir), ["sub"]);
+      assert.deepEqual(readdirSync(outsideSub), []);
+    }
+
+    // 2) Regular-file dist (ENOTDIR) does not crash canonicalPath.
+    {
+      const { track, run } = externalRepoFixture(t);
+      track("dist", "not a directory\n");
+      track(
+        "tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { outDir: "./dist/sub" },
+          files: [],
+          references: [{ path: "./pkg" }],
+        }),
+      );
+      track(
+        "pkg/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { ...baseCompilerOptions, composite: true, outDir: "./build" },
+          files: ["index.ts"],
+        }),
+      );
+      track("pkg/index.ts", "export const ok: number = 1;\n");
+
+      const result = run(["check"], { TMPDIR: canonicalTmp });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    }
+
+    // 3) Symlink cycle (ELOOP) in outDir is detected and sandboxed without hanging or crashing.
+    {
+      const { cwd, track, run } = externalRepoFixture(t);
+      track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./pkg" }] }));
+      mkdirSync(join(cwd, "pkg"), { recursive: true });
+      symlinkSync("./loop", join(cwd, "pkg/dist"), "dir");
+      symlinkSync("./dist", join(cwd, "pkg/loop"), "dir");
+      execFileSync("git", ["add", "pkg/dist", "pkg/loop"], { cwd });
+      track(
+        "pkg/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { ...baseCompilerOptions, composite: true, outDir: "./dist" },
+          files: ["index.ts"],
+        }),
+      );
+      track("pkg/index.ts", "export const cycled: number = 1;\n");
+
+      const result = run(["check"], { TMPDIR: canonicalTmp });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    }
+  },
+);
+
+await test(
+  "failing buildGraph and broken configs report real errors without cascading scope or lib .d.ts noise",
+  { skip: !hasToolchain && "Requires npm ci devDependencies" },
+  (t) => {
+    // 1) Type error in buildGraph shows TS2322 without bogus outside-program or lib .d.ts listing noise.
+    {
+      const { track, run } = externalRepoFixture(t);
+      track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./pkg" }] }));
+      track(
+        "pkg/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { ...baseCompilerOptions, composite: true, outDir: "build" },
+          files: ["index.ts"],
+        }),
+      );
+      track("pkg/index.ts", 'export const broken: number = "wrong";\n');
+
+      const result = run(["check"]);
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.match(result.stderr, /TS2322/);
+      assert.doesNotMatch(result.stdout + result.stderr, /outside the compiler program/);
+      assert.doesNotMatch(result.stderr, /lib\.es\d+\.d\.ts/);
+    }
+
+    // 2) Broken project config does not cascade into missing project roots or compiler graph failure.
+    {
+      const { track, run } = externalRepoFixture(t);
+      track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./pkg" }] }));
+      track("pkg/tsconfig.json", "{ broken json\n");
+      track("pkg/index.ts", "export const ok: number = 1;\n");
+
+      const result = run(["check"]);
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.doesNotMatch(result.stderr, /missing project roots/);
+      assert.doesNotMatch(result.stdout, /compiler graph:/);
+    }
   },
 );
 

@@ -17,13 +17,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { fileURLToPath } from "node:url";
 import { getNodeValue, parseTree } from "jsonc-parser";
 import { parseSync } from "oxc-parser";
 import {
   concurrently,
   consoleReporter,
+  errorMessage,
   isRecord,
   readArray,
   readRecord,
@@ -33,6 +44,7 @@ import {
 } from "./common.mjs";
 import { tsCommentViolations } from "./oxlint-ts-comments.mjs";
 
+/** @import { CopySyncOptions, Stats } from "node:fs" */
 /** @import { Reporter } from "./common.mjs" */
 /** @import { ParseError } from "jsonc-parser" */
 
@@ -142,8 +154,8 @@ async function check(
 /**
  * Lints `files` with every rule off, so Oxlint reports each directive it would honor as unused.
  * The strict scope has no recorded quality exception that could authorize a directive.
- * @param {Reporter} output
  * @param {readonly string[]} files
+ * @param {Reporter} output
  * @returns {Promise<boolean>}
  */
 async function directivesAbsent(files, output) {
@@ -163,7 +175,7 @@ async function directivesAbsent(files, output) {
 
 /** @param {string} file @param {string} source */
 function parseForPolicy(file, source) {
-  if (!file.endsWith("js")) {
+  if (!file.endsWith("js") && !file.endsWith(".jsx")) {
     return parseSync(file, source);
   }
   // Oxlint accepts JSX in JavaScript files, including CommonJS.
@@ -171,7 +183,7 @@ function parseForPolicy(file, source) {
     lang: "jsx",
     sourceType: file.endsWith(".cjs") ? "commonjs" : "unambiguous",
   });
-  if (file.endsWith(".js") && initial.errors.length > 0) {
+  if ((file.endsWith(".js") || file.endsWith(".jsx")) && initial.errors.length > 0) {
     const commonjs = parseSync(file, source, { lang: "jsx", sourceType: "commonjs" });
     if (commonjs.errors.length === 0) {
       return commonjs;
@@ -190,8 +202,14 @@ function baselinePolicy(files, output) {
   let passed = true;
   for (const file of files) {
     const fullPath = join(root, file);
-    if (!existsSync(fullPath)) {
+    const stat = statSync(fullPath, { throwIfNoEntry: false });
+    if (stat === undefined) {
       output.errorLine(`${file}: missing symlink target`);
+      passed = false;
+      continue;
+    }
+    if (!stat.isFile()) {
+      output.errorLine(`${file}: expected a regular file`);
       passed = false;
       continue;
     }
@@ -219,32 +237,89 @@ function baselinePolicy(files, output) {
 /** @param {string} project */
 const projectArg = (project) => (project.startsWith("-") ? `./${project}` : project);
 
+/** @param {string} path @returns {Stats | undefined} */
+function lstatOrUndefined(path) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOTDIR") {
+      return;
+    }
+    throw error;
+  }
+}
+
+/** @param {string} value */
+function pathSegments(value) {
+  return value
+    .split(/[\\/]+/)
+    .filter((part) => part !== "" && part !== ".")
+    .reverse();
+}
+
+/** @param {string} link */
+function symlinkFrame(link) {
+  const raw = readlinkSync(link);
+  const rawRoot = isAbsolute(raw) ? parse(raw).root : "";
+  return { rawRoot, frame: { link, parts: pathSegments(raw.slice(rawRoot.length)) } };
+}
+
 /**
- * Canonicalizes the longest existing ancestor (following dangling symlinks too)
- * so symlinked output paths cannot escape the temp tree.
+ * Canonicalizes `target` component-by-component without lexically collapsing `link/..`
+ * before following `link`, falling back to the longest existing ancestor on `ENOENT`/`ENOTDIR`,
+ * and returning `undefined` on a symlink cycle.
  * @param {string} target
+ * @returns {string | undefined}
  */
 function canonicalPath(target) {
-  /** @type {string[]} */
-  const parts = [];
-  let cursor = resolve(target);
-  for (let depth = 0; depth < 32; depth += 1) {
-    if (existsSync(cursor)) {
-      return join(realpathSync.native(cursor), ...parts);
-    }
-    const stat = lstatSync(cursor, { throwIfNoEntry: false });
-    if (stat?.isSymbolicLink() === true) {
-      cursor = resolve(dirname(cursor), readlinkSync(cursor));
+  const input = isAbsolute(target) ? target : `${process.cwd()}${sep}${target}`;
+  const rootDir = parse(input).root;
+  /** @type {{ link: string | undefined, parts: string[] }[]} */
+  const frames = [{ link: undefined, parts: pathSegments(input.slice(rootDir.length)) }];
+  /** @type {Set<string>} */
+  const active = new Set();
+  let current = rootDir;
+  /** @type {boolean} */
+  let existing = true;
+  while (frames.length > 0) {
+    const frame = frames.at(-1);
+    const part = frame?.parts.pop();
+    if (part === undefined) {
+      if (frame?.link !== undefined) {
+        active.delete(frame.link);
+      }
+      frames.pop();
       continue;
     }
-    const parent = dirname(cursor);
-    if (parent === cursor) {
-      break;
+    if (part === "..") {
+      current = dirname(current);
+      existing = existing || lstatOrUndefined(current)?.isDirectory() === true;
+      continue;
     }
-    parts.unshift(basename(cursor));
-    cursor = parent;
+    const candidate = join(current, part);
+    /** @type {Stats | undefined} */
+    const stat = existing ? lstatOrUndefined(candidate) : undefined;
+    if (stat === undefined) {
+      current = candidate;
+      existing = false;
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      if (active.has(candidate)) {
+        return;
+      }
+      active.add(candidate);
+      const next = symlinkFrame(candidate);
+      if (next.rawRoot !== "") {
+        current = next.rawRoot;
+      }
+      frames.push(next.frame);
+      continue;
+    }
+    current = candidate;
+    existing = stat.isDirectory();
   }
-  return resolve(target);
+  return current;
 }
 
 /** @param {string} base @param {string} projectDir @param {string} configuredPath */
@@ -253,7 +328,10 @@ function escapesDirectory(base, projectDir, configuredPath) {
     return true;
   }
   const canonicalBase = realpathSync.native(base);
-  const resolved = canonicalPath(resolve(projectDir, configuredPath));
+  const resolved = canonicalPath(`${projectDir}${sep}${configuredPath}`);
+  if (resolved === undefined) {
+    return true;
+  }
   const rel = relative(canonicalBase, resolved);
   return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
 }
@@ -280,16 +358,14 @@ function sandboxCompilerOverrides(base, projectDir, options, sandboxDir, key) {
   ) {
     overrides.declarationDir = join(sandboxDir, `${key}-decl`);
   }
-  if (typeof options.outFile === "string" && escapesDirectory(base, projectDir, options.outFile)) {
-    overrides.outFile = join(sandboxDir, `${key}-out.js`);
-  }
   return overrides;
 }
 
 /**
  * TypeScript's include globs don't read Git ignores. Select roots from Git while still
- * following imports. Keep the temporary config alongside the original project so TypeScript
- * preserves @types resolution and default rootDir semantics without writing into the checkout.
+ * following imports. Keep the temporary config alongside the original project (and remove it
+ * in `finally`) so TypeScript preserves @types resolution and default rootDir semantics while
+ * keeping compiler outputs out of the checkout.
  * @param {string} project
  * @param {Record<string, unknown>} options
  * @param {readonly string[]} files
@@ -297,7 +373,6 @@ function sandboxCompilerOverrides(base, projectDir, options, sandboxDir, key) {
  */
 async function checkProgram(project, options, files, output) {
   using directory = mkdtempDisposableSync(join(tmpdir(), "quality-program-"));
-  const compilerInfo = join(directory.path, "compiler.tsbuildinfo");
   const membershipInfo = join(directory.path, "membership.tsbuildinfo");
   const projectDir = dirname(join(root, project));
   const overrides = sandboxCompilerOverrides(root, projectDir, options, directory.path, "compiler");
@@ -305,23 +380,20 @@ async function checkProgram(project, options, files, output) {
     overrides.rootDir = resolve(projectDir, options.rootDir);
   }
   const tempConfig = join(projectDir, `.quality-${randomBytes(6).toString("hex")}.tsconfig.json`);
-  writeFileSync(
-    tempConfig,
-    JSON.stringify({
-      extends: join(root, project),
-      compilerOptions: overrides,
-      include: [],
-      files: files.map((file) => join(root, file)),
-    }),
-  );
   try {
-    const compiler = await check(output, "compiler", tsc, [
-      "-p",
+    writeFileSync(
       tempConfig,
-      "--noEmit",
-      "--tsBuildInfoFile",
-      compilerInfo,
-    ]);
+      JSON.stringify({
+        extends: join(root, project),
+        compilerOptions: overrides,
+        include: [],
+        files: files.map((file) => join(root, file)),
+      }),
+    );
+    const compiler = await check(output, "compiler", tsc, ["-p", tempConfig, "--noEmit"]);
+    if (!compiler.passed) {
+      return { passed: false, program: new Set() };
+    }
     const membership = await check(
       output,
       "compiler membership",
@@ -338,7 +410,7 @@ async function checkProgram(project, options, files, output) {
       { quiet: true },
     );
     return {
-      passed: compiler.passed && membership.passed,
+      passed: membership.passed,
       program: programFiles(root, membership.passed ? membership.stdout : ""),
     };
   } finally {
@@ -352,7 +424,10 @@ function programFiles(base, listing) {
     listing
       .split(/\r?\n/)
       .filter(Boolean)
-      .map((file) => relative(base, realpathSync.native(file))),
+      .map((file) => {
+        const absolute = resolve(file);
+        return relative(base, join(realpathSync.native(dirname(absolute)), basename(absolute)));
+      }),
   );
 }
 
@@ -378,11 +453,13 @@ function needsDirectSymlink(staged, source) {
   if (lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
     return false;
   }
-  const raw = readlinkSync(source);
-  if (isAbsolute(raw)) {
+  if (isAbsolute(readlinkSync(source))) {
     return false;
   }
-  const resolved = existsSync(source) ? realpathSync.native(source) : resolve(dirname(source), raw);
+  const resolved = canonicalPath(source);
+  if (resolved === undefined) {
+    return false;
+  }
   const rel = relative(root, resolved);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     return true;
@@ -458,6 +535,57 @@ function sandboxStagedProjects(staged, sandbox, projects) {
 }
 
 /**
+ * Copies regular source files into `staged` first, then stages tracked symlinks so relative
+ * symlinks targeting outside `root` or gitignored files stay valid.
+ * @param {string} staged
+ * @param {readonly string[]} sourceFiles
+ * @param {CopySyncOptions} copy
+ */
+function stageSourceFiles(staged, sourceFiles, copy) {
+  /** @type {string[]} */
+  const sourceLinks = [];
+  for (const file of sourceFiles) {
+    const src = join(root, file);
+    if (lstatSync(src, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+      sourceLinks.push(file);
+    } else {
+      cpSync(src, join(staged, file), copy);
+    }
+  }
+  for (const file of sourceLinks) {
+    const src = join(root, file);
+    const dest = join(staged, file);
+    if (needsDirectSymlink(staged, src)) {
+      mkdirSync(dirname(dest), { recursive: true });
+      symlinkSync(src, dest);
+    } else {
+      cpSync(src, dest, copy);
+    }
+  }
+}
+
+/**
+ * Collects every ancestor directory (up to `.`) of `files` so hoisted `node_modules` are staged.
+ * @param {readonly string[]} files
+ */
+function ancestorDirectories(files) {
+  /** @type {Set<string>} */
+  const parents = new Set();
+  for (const file of files) {
+    let parent = dirname(file);
+    while (!parents.has(parent)) {
+      parents.add(parent);
+      const next = dirname(parent);
+      if (next === parent) {
+        break;
+      }
+      parent = next;
+    }
+  }
+  return [...parents];
+}
+
+/**
  * References are not inherited through extends. Build the original configs together:
  * --noEmit breaks composite imports (TS6310) and still writes build info.
  * @param {readonly string[]} files
@@ -472,18 +600,16 @@ async function buildGraph(files, projects, output) {
   mkdirSync(sandbox);
   const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
   const sourceFiles = files.filter((file) => !file.split("/").includes("node_modules"));
-  for (const file of sourceFiles) {
-    cpSync(join(root, file), join(staged, file), copy);
-  }
+  stageSourceFiles(staged, sourceFiles, copy);
   sandboxStagedProjects(staged, sandbox, projects);
   const outputs = projects.flatMap(({ project, options }) =>
-    [options.tsBuildInfoFile, options.outDir, options.declarationDir, options.outFile]
+    [options.tsBuildInfoFile, options.outDir, options.declarationDir]
       .filter((path) => typeof path === "string")
       .map((path) => resolve(root, dirname(project), path)),
   );
-  const dependencies = [...new Set(sourceFiles.map(dirname))].flatMap((parent) => {
+  const dependencies = ancestorDirectories(sourceFiles).flatMap((parent) => {
     const modules = join(parent, "node_modules");
-    return existsSync(modules) ? dependencyEntries(staged, modules, outputs) : [];
+    return existsSync(join(root, modules)) ? dependencyEntries(staged, modules, outputs) : [];
   });
   // TypeScript realpaths imported declarations. A linked dependency importing a workspace
   // peer would otherwise read stale declarations from the checkout instead of this build.
@@ -512,12 +638,38 @@ async function buildGraph(files, projects, output) {
     { quiet: true, cwd: staged },
   );
   if (!build.passed) {
-    output.errorLine(build.stdout);
+    const diagnostics = build.stdout
+      .split(/\r?\n/)
+      .filter((line) => !(isAbsolute(line) && existsSync(line)))
+      .join("\n")
+      .trim();
+    if (diagnostics !== "") {
+      output.errorLine(diagnostics);
+    }
   }
   return {
     passed: build.passed,
     program: programFiles(realpathSync.native(staged), build.passed ? build.stdout : ""),
   };
+}
+
+/** @param {string} fromFile @param {string} referencePath */
+function resolveReferencePath(fromFile, referencePath) {
+  const target = resolve(root, dirname(fromFile), referencePath);
+  const directory = statSync(target, { throwIfNoEntry: false })?.isDirectory() === true;
+  return relative(root, directory ? join(target, "tsconfig.json") : target);
+}
+
+/** @param {string} project @param {string} stdout */
+function parseShowConfig(project, stdout) {
+  try {
+    return readRecord(JSON.parse(stdout), configMessage);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`${project}: ${configMessage}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 /** @param {string} project @param {Reporter} output */
@@ -532,19 +684,16 @@ async function effectiveProject(project, output) {
   if (!shown.passed) {
     output.errorLine(`${project} ${shown.stdout}`);
   }
-  const effective = shown.passed ? readRecord(JSON.parse(shown.stdout), configMessage) : {};
+  const effective = shown.passed ? parseShowConfig(project, shown.stdout) : {};
   const roots = new Set(
     readArray(effective.files ?? [], configMessage).map((file) =>
-      typeof file === "string" ? relative(root, resolve(root, dirname(project), file)) : "",
+      relative(root, resolve(root, dirname(project), string(file, configMessage))),
     ),
   );
   const options = readRecord(effective.compilerOptions ?? {}, configMessage);
-  const references = readArray(effective.references ?? [], configMessage).map((reference) => {
-    const path = string(readRecord(reference, configMessage).path, configMessage);
-    const target = resolve(root, dirname(project), path);
-    const directory = statSync(target, { throwIfNoEntry: false })?.isDirectory() === true;
-    return relative(root, directory ? join(target, "tsconfig.json") : target);
-  });
+  const references = readArray(effective.references ?? [], configMessage).map((reference) =>
+    resolveReferencePath(project, string(readRecord(reference, configMessage).path, configMessage)),
+  );
   return { project, roots, options, references, passed: shown.passed };
 }
 
@@ -574,10 +723,13 @@ function resolveLocalExtend(fromFile, specifier) {
   if (stat?.isFile() === true) {
     return relative(root, candidate);
   }
-  if (stat?.isDirectory() === true && existsSync(join(candidate, "tsconfig.json"))) {
+  if (
+    stat?.isDirectory() === true &&
+    statSync(join(candidate, "tsconfig.json"), { throwIfNoEntry: false })?.isFile() === true
+  ) {
     return relative(root, join(candidate, "tsconfig.json"));
   }
-  if (existsSync(`${candidate}.json`)) {
+  if (statSync(`${candidate}.json`, { throwIfNoEntry: false })?.isFile() === true) {
     return relative(root, `${candidate}.json`);
   }
   return;
@@ -600,9 +752,7 @@ function rawReferencePaths(file, raw) {
   const targets = [];
   for (const reference of raw.references) {
     if (isRecord(reference) && typeof reference.path === "string") {
-      const target = resolve(root, dirname(file), reference.path);
-      const dir = statSync(target, { throwIfNoEntry: false })?.isDirectory() === true;
-      targets.push(relative(root, dir ? join(target, "tsconfig.json") : target));
+      targets.push(resolveReferencePath(file, reference.path));
     }
   }
   return targets;
@@ -659,7 +809,9 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
   }
   const compiler = graph ?? (await checkProgram(project, options, expected, output));
   output.log(`${project}: ${expected.length} maintained sources: ${expected.join(" ")}`);
-  const missingEntrypoints = expected.filter((file) => !compiler.program.has(file));
+  const missingEntrypoints = compiler.passed
+    ? expected.filter((file) => !compiler.program.has(file))
+    : [];
   for (const file of missingEntrypoints) {
     output.log(`scope: ${file} is outside the compiler program`);
   }
@@ -748,7 +900,10 @@ async function typecheckSolution({ files, configs, sources }, output) {
       paths.add(reference);
     }
   }
-  const missing = sources.filter((file) => !projects.some(({ roots }) => roots.has(file)));
+  const configsPassed = projects.every(({ passed }) => passed);
+  const missing = configsPassed
+    ? sources.filter((file) => !projects.some(({ roots }) => roots.has(file)))
+    : [];
   if (missing.length > 0) {
     output.errorLine(`tsconfig: missing project roots: ${missing.join(" ")}`);
   }
@@ -758,7 +913,7 @@ async function typecheckSolution({ files, configs, sources }, output) {
     ),
   );
   const build =
-    graph.size > 0
+    configsPassed && graph.size > 0
       ? await buildGraph(
           files,
           projects.filter(({ project }) => graph.has(project)),
@@ -767,6 +922,9 @@ async function typecheckSolution({ files, configs, sources }, output) {
       : undefined;
   const results = [];
   for (const project of projects) {
+    if (!configsPassed && graph.has(project.project)) {
+      continue;
+    }
     results.push(
       await verifyProject(
         project,
@@ -776,7 +934,12 @@ async function typecheckSolution({ files, configs, sources }, output) {
       ),
     );
   }
-  return missing.length === 0 && build?.passed !== false && results.every((result) => result);
+  return (
+    configsPassed &&
+    missing.length === 0 &&
+    build?.passed !== false &&
+    results.every((result) => result)
+  );
 }
 
 /** @param {ReturnType<typeof inventory>} scope @param {Reporter} output */
@@ -793,8 +956,8 @@ async function lintSources(sources, output) {
   const lintFiles = await check(output, "lint scope", oxlint, ["--debug=files", ...lintArgs], {
     quiet: true,
   });
-  const linted = new Set(lintFiles.stdout.trimEnd().split(/\r?\n/));
-  const unlinted = sources.filter((file) => !linted.has(file));
+  const linted = new Set(lintFiles.stdout.split(/\r?\n/).filter(Boolean));
+  const unlinted = lintFiles.passed ? sources.filter((file) => !linted.has(file)) : [];
   for (const file of unlinted) {
     output.log(`scope: ${file} is outside the lint selection`);
   }
@@ -858,13 +1021,13 @@ async function runCli(args) {
     process.stdout.write(usage);
     return;
   }
-  if (args.length > 1) {
-    process.stderr.write(`Unexpected arguments: ${args.slice(1).join(" ")}\n${usage}`);
+  if (args[0]?.startsWith("-") === true && args[0] !== "--help" && args[0] !== "-h") {
+    process.stderr.write(`Unknown option: ${args[0]}\n${usage}`);
     process.exitCode = 1;
     return;
   }
-  if (args[0]?.startsWith("-") === true) {
-    process.stderr.write(`Unknown option: ${args[0]}\n${usage}`);
+  if (args.length > 1) {
+    process.stderr.write(`Unexpected arguments: ${args.slice(1).join(" ")}\n${usage}`);
     process.exitCode = 1;
     return;
   }
@@ -877,8 +1040,7 @@ if (import.meta.main) {
   try {
     await runCli(process.argv.slice(2));
   } catch (error) {
-    const failure = error instanceof Error ? error : new Error(String(error));
-    process.stderr.write(`${failure.stack ?? failure.message}\n`);
+    process.stderr.write(`${errorMessage(error)}\n`);
     process.exitCode = 1;
   }
 }
