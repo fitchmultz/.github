@@ -234,7 +234,7 @@ async function main() {
     }
     report.host = host;
     phase = "development-host-selection";
-    const selected = await selectDevelopmentHost(development, host, env);
+    const selected = await selectDevelopmentHost(development, host, env, { signal });
     report.developmentHost = selected;
     phase = "package-contracts";
     await runAsync("npm", ["run", contract], {
@@ -276,6 +276,7 @@ async function main() {
     /** @param {string} npmPackage */
     async function checkPackedConsumer(npmPackage) {
       phase = "npm-pack";
+      await runAsync("npm", ["run", "build", "--if-present"], { cwd: development, env, signal });
       const packedDir = join(root, "packed");
       mkdirSync(packedDir, { recursive: true });
       const packed = packPackage(development, packedDir, env);
