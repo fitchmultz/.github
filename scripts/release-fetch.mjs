@@ -29,6 +29,17 @@ const LONG_WEEKDAYS = [
 ];
 
 const nativeFetch = globalThis.fetch;
+// Node configures fetch's proxy dispatcher at startup. CLI options override NODE_OPTIONS and
+// NODE_USE_ENV_PROXY. Unlike the proxy URLs, NO_PROXY is reread by the dispatcher on each hop.
+const envOptions = process.env.NODE_OPTIONS?.match(/(?:[^ "]+|"(?:[^"\\]|\\.)*")+/g) ?? [];
+const proxyFlag = [
+  ...envOptions.map((option) => option.replace(/^"(.*)"$/, "$1")),
+  ...process.execArgv,
+].findLast((option) => /^--(?:no[-_])?use[-_]env[-_]proxy(?:=.*)?$/.test(option));
+const useEnvProxy =
+  proxyFlag === undefined ? process.env.NODE_USE_ENV_PROXY === "1" : !/^--no[-_]/.test(proxyFlag);
+const httpProxy = Boolean(process.env.http_proxy ?? process.env.HTTP_PROXY);
+const httpsProxy = Boolean(process.env.https_proxy ?? process.env.HTTPS_PROXY) || httpProxy;
 const localAddresses = new BlockList();
 localAddresses.addSubnet("0.0.0.0", 8, "ipv4");
 localAddresses.addSubnet("127.0.0.0", 8, "ipv4");
@@ -66,6 +77,39 @@ function requestUrl(service, input, base) {
 
 /** @param {URL} url */
 const addressHostname = (url) => url.hostname.replace(/^\[|\]$/g, "");
+
+/** @param {URL} url */
+function usesEnvProxy(url) {
+  const secure = url.protocol === "https:";
+  if (!useEnvProxy || !(secure ? httpsProxy : httpProxy)) {
+    return false;
+  }
+  // Match the EnvHttpProxyAgent bundled with Node fetch (not node:http's NO_PROXY rules).
+  const hostname = addressHostname(url).replace(/^(.+)\.$/, "$1");
+  const defaultPort = secure ? 443 : 80;
+  const urlPort = Number(url.port);
+  const port = urlPort === 0 ? defaultPort : urlPort;
+  const noProxy = process.env.no_proxy ?? process.env.NO_PROXY ?? "";
+  return !noProxy.split(/[,\s]+/).some((entry) => {
+    if (entry === "") {
+      return false;
+    }
+    const hostAndPort = /^\[(.+)\](?::(\d+))?$/.exec(entry) ?? /^([^:]+):(\d+)$/.exec(entry);
+    const excludedPort = Number(hostAndPort?.[2] ?? 0);
+    if (excludedPort !== 0 && excludedPort !== port) {
+      return false;
+    }
+    const excludedHost = (hostAndPort?.[1] ?? entry)
+      .replace(/^\*?\./, "")
+      .replace(/^(.+)\.$/, "$1")
+      .toLowerCase();
+    return (
+      excludedHost === "*" ||
+      (!entry.startsWith("*") && hostname === excludedHost) ||
+      hostname.endsWith(`.${excludedHost}`)
+    );
+  });
+}
 
 /** @param {string} hostname */
 function isLocalAddress(hostname) {
@@ -438,10 +482,7 @@ async function fetchRedirects(request, options) {
   const pinRedirects = publicOrigin && fetchImpl === nativeFetch && fetchImpl === globalThis.fetch;
   let init = { ...options, redirect: /** @type {const} */ ("manual") };
   for (let hops = 0; ; hops++) {
-    const response =
-      pinRedirects && hops > 0
-        ? await fetchPinnedRedirect(request, url, init)
-        : await fetchImpl(url.href, init);
+    const response = await fetchRedirectHop(request, url, init, pinRedirects && hops > 0);
     if (!REDIRECT_STATUSES.has(response.status)) {
       return response;
     }
@@ -473,6 +514,17 @@ async function fetchRedirects(request, options) {
     };
     url = target;
   }
+}
+
+/** @param {ReleaseRequest} request @param {URL} url @param {FetchOptions} options @param {boolean} pinDirect */
+function fetchRedirectHop(request, url, options, pinDirect) {
+  if (
+    pinDirect &&
+    (request.lookup !== undefined || "dispatcher" in options || !usesEnvProxy(url))
+  ) {
+    return fetchPinnedRedirect(request, url, options);
+  }
+  return request.fetchImpl(url.href, options);
 }
 
 /** @param {URL} url @param {FetchOptions} options */
