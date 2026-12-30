@@ -189,6 +189,7 @@ const shellSource = (text) =>
 // Linux execve() rejects single arguments over MAX_ARG_STRLEN (32 * 4 KiB = 128 KiB,
 // include/uapi/linux/binfmts.h), so stop materializing definite values past that kernel bound.
 const MAX_ARG_STRLEN = 128 * 1024;
+const PLATFORM_PREFIX = "--platform=";
 const BRANCHED = Symbol("branched");
 const BRANCHED_PLATFORM = Symbol("branched-platform");
 /** @typedef {string | typeof BRANCHED | typeof BRANCHED_PLATFORM} Value */
@@ -239,6 +240,15 @@ function expandPart(part, values) {
   return bound === "" ? (ref.fallback ?? bound) : bound;
 }
 
+/** @param {string | null} prefix @param {string} piece */
+function nextPlatformPrefix(prefix, piece) {
+  if (prefix === null || prefix === PLATFORM_PREFIX) {
+    return prefix;
+  }
+  const next = (prefix + piece.slice(0, PLATFORM_PREFIX.length)).slice(0, PLATFORM_PREFIX.length);
+  return PLATFORM_PREFIX.startsWith(next) ? next : null;
+}
+
 /** @param {Word} word @param {Values} values @returns {Value} */
 function expandWord(word, values) {
   if (word.parts === undefined) {
@@ -248,8 +258,8 @@ function expandWord(word, values) {
   const text = [];
   let length = 0;
   let branched = false;
-  let platformHint = false;
-  let tail = "";
+  /** @type {string | null} */
+  let platformPrefix = "";
   for (const part of word.parts.flatMap(unquote)) {
     const piece = expandPart(part, values);
     if (piece === BRANCHED_PLATFORM) {
@@ -257,13 +267,9 @@ function expandWord(word, values) {
     }
     if (piece === BRANCHED) {
       branched = true;
-      tail = "";
       continue;
     }
-    if (piece.includes("--platform") || (tail + piece.slice(0, 10)).includes("--platform")) {
-      platformHint = true;
-    }
-    tail = (tail + piece.slice(-10)).slice(-10);
+    platformPrefix = nextPlatformPrefix(platformPrefix, piece);
     if (!branched) {
       length += piece.length;
       if (length > MAX_ARG_STRLEN) {
@@ -276,7 +282,9 @@ function expandWord(word, values) {
   if (!branched) {
     return text.join("");
   }
-  return platformHint ? BRANCHED_PLATFORM : BRANCHED;
+  return platformPrefix === PLATFORM_PREFIX || platformPrefix === "--platform"
+    ? BRANCHED_PLATFORM
+    : BRANCHED;
 }
 
 /** @param {string} text */

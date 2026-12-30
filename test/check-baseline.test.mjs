@@ -955,7 +955,7 @@ await test(
         run: 'if [ -f flag ]; then out=one.tar.gz; else out=two.tar.gz; fi; curl -o "$out" https://example.org/tool-arm64.tar.gz',
       },
       {
-        run: 'if [ -f flag ]; then tag=preview; image=worker; else tag=stable; image=api; fi; docker build -t "$tag" .; docker run "$image"',
+        run: 'if [ -f flag ]; then tag=preview; image=worker; else tag=stable; image=api; fi; docker build -t "$tag" -t "app:ci--platform-$tag" -t "--platform-tag-$tag" .; docker run "$image"',
       },
       ...[
         { probe: '"$(uname -m)"', x64: "x86_64", arm64: "aarch64" },
