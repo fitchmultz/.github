@@ -831,7 +831,7 @@ function validateStagedSymlinks(root) {
     const directory = directories.pop();
     assert.ok(directory !== undefined);
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.name === ".git") {
+      if (directory === root && entry.name === ".git" && entry.isDirectory()) {
         continue;
       }
       const path = join(directory, entry.name);

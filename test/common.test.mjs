@@ -781,6 +781,38 @@ await test("stageSource rejects symlinks that escape the checkout or form a reso
   }
 });
 
+await test("stageSource rejects a nested repository's .git symlink that escapes the checkout", (t) => {
+  const root = temporaryDirectory(t, "pi-stage-nested-git-");
+  const source = join(root, "source");
+  const nested = join(source, "sub");
+  const target = join(root, "target");
+  mkdirSync(nested, { recursive: true });
+  const commit = [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "Nested repository fixture",
+  ];
+  git(source, ["init", "--quiet"]);
+  git(nested, ["init", "--quiet", "--separate-git-dir", join(root, "outside")]);
+  git(nested, commit);
+  rmSync(join(nested, ".git"));
+  symlinkSync("../../outside", join(nested, ".git"));
+  git(source, ["add", "sub"]);
+  git(source, commit);
+
+  assert.match(git(source, ["ls-files", "--stage", "sub"]), /^160000 /);
+  assert.throws(
+    () => stageSource(source, target),
+    /Staged symlink sub\/\.git escapes the staged checkout/,
+  );
+});
+
 await test("stageSource preserves valid internal symlinks and dangling links after validating chains", (t) => {
   const links = /** @type {const} */ ([
     ["docs/link", "missing.md"],
