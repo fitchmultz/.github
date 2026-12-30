@@ -7,7 +7,7 @@ export const actionFilePattern = /(?:^|\/)action\.ya?ml$/;
 
 const firstPartyWorkflow = /^fitchmultz\/\.github\/\.github\/workflows\/[^/@\s]+\.ya?ml@main$/;
 const workflowPinRule = "agent-baseline/workflow-pin";
-const equivalentWorkflowPinRule = /^agent-baseline\/.*(?:workflow|sha-?pin)/i;
+const workflowPinRules = new Set([workflowPinRule, "agent-baseline/github-actions-sha-pin"]);
 
 /** Reads matching scopes after the unconditional waiver gate has validated them and run probes. @param {string} root */
 export function workflowPinWaiverScopes(root) {
@@ -15,9 +15,7 @@ export function workflowPinWaiverScopes(root) {
     (waiver) => {
       const rule = waiver["rule"];
       const scope = waiver["scope"];
-      return typeof rule === "string" &&
-        (rule === workflowPinRule || equivalentWorkflowPinRule.test(rule)) &&
-        typeof scope === "string"
+      return typeof rule === "string" && workflowPinRules.has(rule) && typeof scope === "string"
         ? [scope.replace(/\/+$/, "")]
         : [];
     },

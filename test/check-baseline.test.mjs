@@ -726,20 +726,23 @@ await test(
       run(0);
     }
     caller({}, { permissions: { "id-token": "write" } });
-    track(
-      recordFile,
-      standardsRecord([{ ...waiver, scope: ".", rule: "oxlint-oxfmt/skip-lib-check" }]),
-    );
-    assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
+    for (const unrelatedRule of [
+      "oxlint-oxfmt/skip-lib-check",
+      "agent-baseline/workflow-runner-architecture",
+    ]) {
+      track(recordFile, standardsRecord([{ ...waiver, scope: ".", rule: unrelatedRule }]));
+      assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
+    }
     track(recordFile, standardsRecord([waiver]));
     assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
 
     caller({ secrets: "inherit" }, { permissions: { "id-token": "write" } });
-    for (const scope of [file, ".github/workflows", "."]) {
-      track(
-        recordFile,
-        standardsRecord([{ ...waiver, scope, rule: "agent-baseline/github-actions-sha-pin" }]),
-      );
+    for (const [scope, rule] of [
+      [file, "agent-baseline/workflow-pin"],
+      [".github/workflows", "agent-baseline/github-actions-sha-pin"],
+      [".", "agent-baseline/workflow-pin"],
+    ]) {
+      track(recordFile, standardsRecord([{ ...waiver, scope, rule }]));
       run(0);
     }
     track(recordFile, standardsRecord([{ ...waiver, scope: file, expiresOn: "2000-01-01" }]));
