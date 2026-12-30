@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { drainStream, writeTool } from "./shell-test-helpers.mjs";
 
 const script = fileURLToPath(new URL("../scripts/install-baseline-tools.sh", import.meta.url));
 
@@ -77,16 +78,6 @@ function readArgvLog(file) {
     .map((line) => line.split("\t"));
 }
 
-/** @param {import("node:stream").Readable} stream */
-async function drainStream(stream) {
-  let text = "";
-  stream.setEncoding("utf8");
-  for await (const chunk of stream) {
-    text += String(chunk);
-  }
-  return text;
-}
-
 /**
  * @param {import("node:test").TestContext} t
  * @param {{
@@ -126,14 +117,8 @@ function harness(
     writeFileSync(githubPath, "");
   }
 
-  /** @param {string} name @param {string} body */
-  const writeTool = (name, body) => {
-    const target = join(bin, name);
-    writeFileSync(target, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`);
-    chmodSync(target, 0o755);
-  };
-
   writeTool(
+    bin,
     "uname",
     `printf '%s\\n' "$*" >> "${unameLog}"
 printf '%s\\n' "${arch}"`,
@@ -141,6 +126,7 @@ printf '%s\\n' "${arch}"`,
 
   if (blockCurl) {
     writeTool(
+      bin,
       "curl",
       `printf '%s\\n' "$$" > "${curlReadyFile}.tmp"
 mv -f "${curlReadyFile}.tmp" "${curlReadyFile}"
@@ -148,6 +134,7 @@ exec sleep 60`,
     );
   } else {
     writeTool(
+      bin,
       "curl",
       `IFS=$'\\t'
 printf '%s\\n' "$*" >> "${curlLog}"
@@ -166,6 +153,7 @@ printf 'archive:%s\\n' "$out" > "$out"`,
   }
 
   writeTool(
+    bin,
     "sha256sum",
     `[ "$#" -eq 2 ] && [ "$1" = "-c" ] && [ "$2" = "-" ]
 line="$(cat)"
@@ -179,6 +167,7 @@ fi`,
   );
 
   writeTool(
+    bin,
     "tar",
     `IFS=$'\\t'
 printf '%s\\n' "$*" >> "${tarLog}"
@@ -206,6 +195,7 @@ chmod 0755 "$member"`,
 
   return {
     root,
+    bin,
     runnerTemp,
     githubEnv,
     githubPath,
@@ -363,6 +353,11 @@ await test("validates RUNNER_TEMP, GITHUB_ENV, and GITHUB_PATH upfront before mk
       envOverrides: { GITHUB_ENV: join(scratch, "no-parent/env") },
       stderr: /GITHUB_ENV/,
     },
+    {
+      label: "newline GITHUB_ENV",
+      envOverrides: { GITHUB_ENV: join(scratch, "env\nline2") },
+      stderr: /GITHUB_ENV/,
+    },
     { label: "unset GITHUB_PATH", envOverrides: { GITHUB_PATH: undefined }, stderr: /GITHUB_PATH/ },
     { label: "empty GITHUB_PATH", envOverrides: { GITHUB_PATH: "" }, stderr: /GITHUB_PATH/ },
     { label: "relative GITHUB_PATH", envOverrides: { GITHUB_PATH: "path" }, stderr: /GITHUB_PATH/ },
@@ -374,6 +369,11 @@ await test("validates RUNNER_TEMP, GITHUB_ENV, and GITHUB_PATH upfront before mk
     {
       label: "missing parent GITHUB_PATH",
       envOverrides: { GITHUB_PATH: join(scratch, "no-parent/path") },
+      stderr: /GITHUB_PATH/,
+    },
+    {
+      label: "newline GITHUB_PATH",
+      envOverrides: { GITHUB_PATH: join(scratch, "path\nline2") },
       stderr: /GITHUB_PATH/,
     },
     ...(nonRoot
@@ -480,15 +480,79 @@ for (const [signal, expectedCode] of /** @type {const} */ ([
     assert.equal(exit.signal, null, stderr);
     assert.equal(exit.code, expectedCode, stderr);
 
-    let childAlive = true;
-    try {
-      process.kill(downloadPid, 0);
-    } catch {
-      childAlive = false;
-    }
-    assert.equal(childAlive, false, `background download pid ${downloadPid} was not reaped`);
+    assert.throws(() => process.kill(downloadPid, 0), { code: "ESRCH" });
     assert.deepEqual(readdirSync(h.runnerTemp), []);
     assert.equal(readFileSync(h.githubEnv, "utf8"), "");
     assert.equal(readFileSync(h.githubPath, "utf8"), "");
   });
 }
+
+await test("preserves pre-seeded GITHUB_ENV and GITHUB_PATH entries when appending", (t) => {
+  const h = harness(t);
+  writeFileSync(h.githubEnv, "EXISTING=1\n");
+  writeFileSync(h.githubPath, "/existing/bin\n");
+
+  const result = h.run();
+  assert.equal(result.status, 0, result.stderr);
+  const dirs = readdirSync(h.runnerTemp);
+  assert.equal(dirs.length, 1);
+  const installDirName = dirs[0];
+  assert.ok(installDirName !== undefined);
+  const binDir = join(h.runnerTemp, installDirName, "bin");
+  assert.equal(
+    readFileSync(h.githubEnv, "utf8"),
+    `EXISTING=1\nSHELLCHECK=${binDir}/shellcheck\nACTIONLINT=${binDir}/actionlint\nRUFF=${binDir}/ruff\n`,
+  );
+  assert.equal(readFileSync(h.githubPath, "utf8"), `/existing/bin\n${binDir}\n`);
+});
+
+await test("does not call kill on a reaped PID and cleans staging dir when curl exits non-zero", (t) => {
+  const h = harness(t);
+  writeTool(
+    h.bin,
+    "curl",
+    `out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [ "$out" = "actionlint.tar.gz" ]; then
+  printf 'curl: simulated download failure\\n' >&2
+  exit 22
+fi
+printf 'archive:%s\\n' "$out" > "$out"`,
+  );
+
+  const result = spawnSync("bash", ["-x", script], {
+    encoding: "utf8",
+    env: h.env,
+    cwd: h.root,
+  });
+  assert.equal(result.status, 22, result.stderr);
+  assert.match(result.stderr, /curl: simulated download failure/);
+  assert.doesNotMatch(result.stderr, /^\++ kill /m);
+  assert.deepEqual(readdirSync(h.runnerTemp), []);
+  assert.equal(readFileSync(h.githubEnv, "utf8"), "");
+  assert.equal(readFileSync(h.githubPath, "utf8"), "");
+});
+
+await test("cleans staging dir and leaves GITHUB_ENV/GITHUB_PATH untouched when tar extraction fails", (t) => {
+  const h = harness(t);
+  writeTool(
+    h.bin,
+    "tar",
+    `printf 'tar: simulated corrupt archive\\n' >&2
+exit 2`,
+  );
+
+  const result = h.run();
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /tar: simulated corrupt archive/);
+  assert.deepEqual(readdirSync(h.runnerTemp), []);
+  assert.equal(readFileSync(h.githubEnv, "utf8"), "");
+  assert.equal(readFileSync(h.githubPath, "utf8"), "");
+});

@@ -32,13 +32,20 @@ runs:
     - name: Use the reviewed publishing npm
       shell: bash
       run: |
-        PM="$(node -p 'const pm = require("./automation/package.json").packageManager; typeof pm === "string" ? pm : ""')"
+        PM="$(node -p 'const pm = require(require("node:path").resolve(process.argv[1])).packageManager; typeof pm === "string" ? pm : ""' -- "${GITHUB_ACTION_PATH:?}/../../../package.json")"
         if [[ ! "$PM" =~ ^npm@(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]]; then
           echo "Invalid packageManager: $PM" >&2
           exit 1
         fi
-        if [ "$(npm --version)" != "${PM#npm@}" ]; then
+        expected_npm="${PM#npm@}"
+        if [ "$(npm --version)" != "$expected_npm" ]; then
           npm_config_ignore_scripts=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
+          hash -r
+          actual_npm="$(npm --version)"
+          if [ "$actual_npm" != "$expected_npm" ]; then
+            printf 'Expected npm %s on PATH after install, got %s (%s)\n' "$expected_npm" "$actual_npm" "$(command -v npm)" >&2
+            exit 1
+          fi
         fi
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
@@ -68,7 +75,7 @@ runs:
         args=()
         case "$QUALIFIED" in
           true)
-            args+=(--qualification "$RUNNER_TEMP/npm-qualification/qualification.json")
+            args+=(--qualification "${RUNNER_TEMP:?}/npm-qualification/qualification.json")
             ;;
           false)
             ;;
@@ -77,7 +84,7 @@ runs:
             exit 1
             ;;
         esac
-        node automation/scripts/npm-release.mjs publish \
-          --artifact "$RUNNER_TEMP/npm-candidate" --fork "$RUNNER_TEMP/fork-package" \
+        node "${GITHUB_ACTION_PATH:?}/../../../scripts/npm-release.mjs" publish \
+          --artifact "${RUNNER_TEMP:?}/npm-candidate" --fork "${RUNNER_TEMP:?}/fork-package" \
           --source-ref "$SOURCE_REF" --release-source "$RELEASE_SOURCE" \
           --official-version "$OFFICIAL_VERSION" --fork-ref "$FORK_REF" "${args[@]}"

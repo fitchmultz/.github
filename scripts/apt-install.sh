@@ -59,6 +59,7 @@ fi
 # Wait in the kernel (F_SETLKW F_WRLCK, matching Debian/apt apt-pkg/contrib/fileutl.cc GetLock)
 # for any active apt or dpkg process to release all locks; step timeout-minutes bounds total wait.
 sudo python3 - "$lock_root" <<'PY'
+import errno
 import fcntl
 import os
 import sys
@@ -80,7 +81,9 @@ try:
         fds.append(fd)
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
             sys.stderr.write(f"Waiting for APT/dpkg lock: {path}\n")
             sys.stderr.flush()
             fcntl.lockf(fd, fcntl.LOCK_EX)
@@ -89,7 +92,7 @@ finally:
         os.close(fd)
 PY
 
-sudo rm -f "${lock_root}/etc/apt/sources.list.d/google-chrome.sources"
+sudo rm -f -- "${lock_root}/etc/apt/sources.list.d/google-chrome.sources"
 sources_dir="${lock_root}/etc/apt/sources.list.d"
 sources="${sources_dir}/ubuntu.sources"
 # Affected GitHub-hosted images update only the Microsoft feed when their Ubuntu source is empty.
@@ -145,7 +148,7 @@ if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && ( ! -f "$sources" || ! -s 
   trap 'exit 130' INT
   trap 'exit 143' TERM
   sudo install -d -m 0755 -- "$sources_dir"
-  tmp_sources="$(sudo mktemp "${sources_dir}/ubuntu.sources.XXXXXX")"
+  tmp_sources="$(sudo mktemp -- "${sources_dir}/ubuntu.sources.XXXXXX")"
   sudo tee -- "$tmp_sources" >/dev/null <<EOF
 Types: deb
 URIs: https://archive.ubuntu.com/ubuntu/
