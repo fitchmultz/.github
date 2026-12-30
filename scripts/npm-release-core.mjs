@@ -1,4 +1,12 @@
-import { readArray, readRecord, records, isRecord, string } from "./common.mjs";
+import {
+  isRecord,
+  normalizeRepoUrl,
+  NPM_REGISTRY,
+  readArray,
+  readRecord,
+  records,
+  string,
+} from "./common.mjs";
 import assert from "node:assert/strict";
 
 /** @param {unknown} value @param {string} name */
@@ -43,19 +51,29 @@ export function githubRelease(value) {
   };
 }
 
-export const registry = "https://registry.npmjs.org/";
+export const registry = NPM_REGISTRY;
+
+const stableVersionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+/** @param {unknown} value @returns {value is string} */
+export function isStableVersion(value) {
+  return (
+    typeof value === "string" &&
+    stableVersionPattern.test(value) &&
+    value.split(".").every((part) => Number.isSafeInteger(Number(part)))
+  );
+}
 
 /** @param {unknown} version @returns {[number,number,number]} */
 export function versionParts(version) {
-  assert.ok(typeof version === "string", "Automatic releases require a stable x.y.z version");
-  assert.match(
-    version,
-    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/,
-    "Automatic releases require a stable x.y.z version",
-  );
-  const parts = version.split(".").map(Number);
-  assert.ok(parts.every(Number.isSafeInteger), "Version components exceed the safe integer range");
-  const [major, minor, patch] = parts;
+  if (!isStableVersion(version)) {
+    assert.fail(
+      typeof version === "string" && stableVersionPattern.test(version)
+        ? "Version components exceed the safe integer range"
+        : "Automatic releases require a stable x.y.z version",
+    );
+  }
+  const [major, minor, patch] = version.split(".").map(Number);
   assert.ok(major !== undefined && minor !== undefined && patch !== undefined);
   return [major, minor, patch];
 }
@@ -82,6 +100,8 @@ const forbiddenPublishKeys = new Set([
   "noproxy",
   "ca",
   "cafile",
+  "cert",
+  "key",
   "userconfig",
   "globalconfig",
   "replace-registry-host",
@@ -105,10 +125,8 @@ export function identity(entry, repository, manifest) {
       ? manifest.repository
       : readRecord(manifest.repository ?? {}).url;
   assert.ok(
-    string(url, "Package repository identity differs from its caller")
-      .replace(/^git\+/, "")
-      .replace(/\.git\/?$/, "")
-      .replace(/\/$/, "") === `https://github.com/${repository}`,
+    normalizeRepoUrl(string(url, "Package repository identity differs from its caller")) ===
+      `https://github.com/${repository}`,
     "Package repository identity differs from its caller",
   );
   const config = readRecord(manifest.publishConfig ?? {});
@@ -158,10 +176,8 @@ export function markedSource(text) {
   if (typeof text !== "string") {
     return;
   }
-  const sources = new Set(
-    [...text.matchAll(/^<!-- pi-npm-source: ([a-f0-9]{40}) -->\r?$/gm)].map((match) => match[1]),
-  );
-  return sources.size === 1 ? [...sources][0] : undefined;
+  const matches = [...text.matchAll(/^<!-- pi-npm-source: ([a-f0-9]{40}) -->\r?$/gm)];
+  return matches.length === 1 ? matches[0]?.[1] : undefined;
 }
 
 /** @param {string} source @param {string} integrity */

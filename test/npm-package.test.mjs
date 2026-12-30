@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,13 +15,17 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import test from "node:test";
-import { run, writeJson } from "../scripts/common.mjs";
+import timers from "node:timers/promises";
+import { codingAgent, run, writeJson } from "../scripts/common.mjs";
+import { hostIdentity } from "../scripts/hosts.mjs";
 import {
   buildPackage,
   packageDifference,
   packPackage,
   packResult,
   pluginFiles,
+  pluginVersion,
+  previousPluginVersion,
   publishedTarball,
 } from "../scripts/npm-package.mjs";
 
@@ -98,9 +103,21 @@ await test("package comparison preflights archive paths and types before extract
     [hard, /unsupported tar entry/],
     [fifo, /unsupported tar entry/],
   ])) {
-    assert.throws(() => diff(invalid, valid), failure, invalid);
+    assert.throws(
+      () => diff(invalid, valid),
+      (error) => {
+        assert.ok(error instanceof Error && error.cause instanceof Error);
+        assert.ok(error.message.startsWith(`${relative(process.cwd(), invalid)}: `));
+        assert.match(error.cause.message, failure);
+        return true;
+      },
+      invalid,
+    );
     assert.equal(existsSync(join(root, "extracted/candidate/package")), false);
   }
+  assert.throws(() => diff(valid, misplaced), {
+    message: `${relative(process.cwd(), misplaced)}: Invalid tar entry path: outside`,
+  });
 });
 
 await test("package comparison uses fresh extraction directories and preserves regular filenames", (t) => {
@@ -181,10 +198,13 @@ await test("package comparison observes manifest kind and executable bits and ex
     chmodSync(join(pkg, "package.json"), 0o755);
   });
   const dir = pack((pkg) => mkdirSync(join(pkg, "package.json")));
+  const missing = pack(() => undefined);
   assert.equal(diff(exec, base), "package.json differs");
   assert.equal(diff(base, exec), "package.json differs");
   assert.equal(diff(dir, base), "package.json differs");
   assert.equal(diff(base, dir), "package.json differs");
+  assert.equal(diff(missing, base), "package.json is no longer packed");
+  assert.equal(diff(base, missing), "package.json is new");
   const withChangelog = (/** @type {string} */ entry) =>
     pack((pkg) => {
       writeJson(join(pkg, "package.json"), { name: "fixture" });
@@ -195,6 +215,64 @@ await test("package comparison observes manifest kind and executable bits and ex
   assert.equal(diff(withChangelog("changelog.d/123.MD"), base), null);
   for (const name of ["changelog.d/data.txt", "changelog.d/subdir/123.md"]) {
     assert.equal(diff(withChangelog(name), base), `${name} is new`);
+  }
+});
+
+await test("package comparison preserves group and other executable bits under a restrictive umask", (t) => {
+  const root = workspace(t);
+  const { pack, diff } = archiveFixture(root);
+  const name = " script 👋 ";
+  const archiveWithMode = (/** @type {number} */ mode) =>
+    pack((pkg) => {
+      writeJson(join(pkg, "package.json"), { name: "fixture" });
+      const script = join(pkg, name);
+      writeFileSync(script, "same bytes");
+      chmodSync(script, mode);
+    });
+  const candidate = archiveWithMode(0o755);
+  const published = archiveWithMode(0o744);
+  const previous = process.umask(0o077);
+  try {
+    assert.equal(diff(candidate, published), `${name} differs`);
+    for (const side of ["candidate", "published"]) {
+      assert.equal(lstatSync(join(root, "extracted", side, "package", name)).mode & 0o7777, 0o700);
+    }
+  } finally {
+    process.umask(previous);
+  }
+});
+
+await test("tar metadata contributes only execute bits without restoring unsafe file permissions", (t) => {
+  const root = workspace(t);
+  const { pack, diff } = archiveFixture(root);
+  const modes = /** @type {const} */ ([
+    ["setuid", 0o4755, 0o755],
+    ["setuid-without-execute", 0o4644, 0o644],
+    ["setgid", 0o2755, 0o755],
+    ["setgid-without-execute", 0o2644, 0o644],
+    ["sticky", 0o1755, 0o755],
+    ["sticky-without-execute", 0o1744, 0o744],
+    ["world-writable", 0o777, 0o755],
+  ]);
+  const archive = (/** @type {1 | 2} */ column) =>
+    pack((pkg) => {
+      for (const entry of modes) {
+        const file = join(pkg, entry[0]);
+        writeFileSync(file, "same bytes");
+        chmodSync(file, entry[column]);
+      }
+    });
+  const candidate = archive(1);
+  const published = archive(2);
+  const previous = process.umask(0o077);
+  try {
+    assert.equal(diff(candidate, published), null);
+    for (const [name, , mode] of modes) {
+      const extracted = join(root, "extracted/candidate/package", name);
+      assert.equal(lstatSync(extracted).mode & 0o7777, mode & 0o700, name);
+    }
+  } finally {
+    process.umask(previous);
   }
 });
 
@@ -209,12 +287,17 @@ const packRecord = {
 await test("packResult validates npm report shape, safe basenames, and case-insensitive private state", () => {
   assert.deepEqual(packResult([packRecord]), packRecord);
   assert.deepEqual(packResult({ fixture: packRecord }), packRecord);
+  for (const value of [null, true, "invalid", [], {}, [packRecord, packRecord]]) {
+    assert.throws(() => packResult(value), /npm pack must report exactly one tarball/);
+  }
+  assert.throws(() => packResult([null]), /Expected a JSON object/);
   for (const change of [
     { name: null },
     { version: 1 },
     { files: {} },
     { files: [null] },
     { files: [{ path: 3 }] },
+    { integrity: 1 },
   ]) {
     assert.throws(() => packResult([{ ...packRecord, ...change }]));
   }
@@ -246,7 +329,7 @@ await test("packResult validates npm report shape, safe basenames, and case-inse
   }
 });
 
-/** @param {string} root @param {string} script */
+/** @param {string} root @param {string} script @returns {NodeJS.ProcessEnv} */
 function fakeNpm(root, script) {
   const npm = join(root, "npm");
   writeFileSync(npm, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
@@ -267,12 +350,63 @@ await test("packPackage deletes rejected tarballs without following reported pat
   env = fakeNpm(root, `printf '%s\\n' '${JSON.stringify([badName])}'`);
   assert.throws(() => packPackage(root, destination, env), /tarball basename/);
   assert.equal(readFileSync(outside, "utf8"), "unrelated");
-  env = fakeNpm(root, `touch "$5/fixture.tgz"; printf '%s\\n' '${JSON.stringify([packRecord])}'`);
+  env = fakeNpm(
+    root,
+    `touch "$5/fixture.tgz" "$5/other.tgz"; printf '%s\\n' '${JSON.stringify([
+      packRecord,
+      { ...packRecord, filename: "other.tgz" },
+      badName,
+    ])}'`,
+  );
+  assert.throws(
+    () => packPackage(root, destination, env),
+    /npm pack must report exactly one tarball/,
+  );
+  assert.equal(existsSync(join(destination, "fixture.tgz")), false);
+  assert.equal(existsSync(join(destination, "other.tgz")), false);
+  assert.equal(readFileSync(outside, "utf8"), "unrelated");
+  const argv = join(root, "argv");
+  env = {
+    ...fakeNpm(
+      root,
+      `printf '%s\\n' "$@" > "$ARGV_LOG"; for last; do :; done; touch "$last/fixture.tgz"; printf '%s\\n' '${JSON.stringify([packRecord])}'`,
+    ),
+    ARGV_LOG: argv,
+  };
   assert.deepEqual(packPackage(root, destination, env), packRecord);
   assert.equal(existsSync(join(destination, "fixture.tgz")), true);
+  assert.deepEqual(readFileSync(argv, "utf8").trimEnd().split("\n"), [
+    "pack",
+    "--json",
+    "--ignore-scripts",
+    "--pack-destination",
+    destination,
+  ]);
+  assert.deepEqual(packPackage(root, "output", env, { ignoreScripts: false }), packRecord);
+  assert.deepEqual(readFileSync(argv, "utf8").trimEnd().split("\n"), [
+    "pack",
+    "--json",
+    "--pack-destination",
+    "output",
+  ]);
 });
 
-await test("buildPackage rejects .npmrc URL credentials, symlinks, and directories before running npm", (t) => {
+await test("packPackage forwards invalid npm JSON and names the checkout without losing the syntax cause", (t) => {
+  const root = workspace(t);
+  const stdout = t.mock.method(process.stdout, "write", () => true);
+  const env = fakeNpm(root, "echo '{not json}'");
+  assert.throws(
+    () => packPackage(root, root, env),
+    (error) => {
+      assert.ok(error instanceof SyntaxError && error.cause instanceof SyntaxError);
+      assert.equal(error.message, `${root}: Invalid JSON from npm pack`);
+      return true;
+    },
+  );
+  assert.ok(stdout.mock.calls.some((call) => call.arguments[0] === "{not json}\n"));
+});
+
+await test("buildPackage checks npm configuration and runs the required build and install commands", (t) => {
   const root = workspace(t);
   const source = join(root, "source");
   mkdirSync(source);
@@ -322,6 +456,14 @@ await test("buildPackage rejects .npmrc URL credentials, symlinks, and directori
       label,
     );
   }
+  for (const key of ["_authToken", "password", "certfile", "TOKEN"]) {
+    writeFileSync(npmrc, `${key}=fixture\n`);
+    assert.throws(
+      () => buildPackage(source, join(root, `credential-${key}`), host, env),
+      /must not contain credentials/,
+      key,
+    );
+  }
   rmSync(npmrc);
   symlinkSync("missing-npmrc", npmrc);
   assert.throws(
@@ -338,6 +480,51 @@ await test("buildPackage rejects .npmrc URL credentials, symlinks, and directori
   rmSync(npmrc, { recursive: true });
   writeFileSync(npmrc, "registry=https://example.invalid:8443/@scope\n");
   assert.throws(() => buildPackage(source, join(root, "anonymous"), host, env), /npm exited 42/);
+
+  writeJson(join(source, "package.json"), { name: "fixture" });
+  const hostRoot = join(root, "host");
+  const modules = join(hostRoot, "node_modules");
+  const sdk = join(modules, codingAgent);
+  mkdirSync(join(sdk, "dist"), { recursive: true });
+  mkdirSync(join(modules, "typebox"));
+  writeFileSync(join(sdk, "dist/index.js"), "");
+  writeJson(join(sdk, "package.json"), { version: "1.0.0", bin: { pi: "dist/index.js" } });
+  writeJson(join(modules, "typebox/package.json"), { name: "typebox", version: "1.0.0" });
+  writeJson(join(hostRoot, "package-lock.json"), {});
+  const argv = join(root, "argv");
+  const buildEnv = {
+    ...fakeNpm(
+      root,
+      `
+      printf '%s\\n' "$@" >> "$ARGV_LOG"
+      case "$1" in
+        install) ln -s "$HOST_MODULES" node_modules ;;
+        ls) echo '{"dependencies":{"${codingAgent}":{"version":"1.0.0"}}}' ;;
+      esac
+    `,
+    ),
+    ARGV_LOG: argv,
+    HOST_MODULES: modules,
+  };
+  const official = hostIdentity(hostRoot, buildEnv);
+  rmSync(argv);
+  buildPackage(source, join(root, "built"), official, buildEnv);
+  assert.deepEqual(readFileSync(argv, "utf8").trimEnd().split("\n"), [
+    "ci",
+    "--ignore-scripts",
+    "--dry-run",
+    "install",
+    "--ignore-scripts",
+    "--install-links=false",
+    "ls",
+    "--all",
+    "--json",
+    "run",
+    "build",
+    "--if-present",
+    "ci",
+    "--ignore-scripts",
+  ]);
 });
 
 await test("publishedTarball requires HTTPS and canonical SRI before fetching, verifies bytes, and creates its target", async (t) => {
@@ -357,10 +544,13 @@ await test("publishedTarball requires HTTPS and canonical SRI before fetching, v
       /sha512 integrity/,
     );
   }
-  await assert.rejects(
-    publishedTarball({ dist: { tarball: "http://example.invalid/file.tgz", integrity } }, output),
-    /must use HTTPS/,
-  );
+  for (const invalid of ["http://example.invalid/file.tgz", "https://[bad"]) {
+    await assert.rejects(
+      publishedTarball({ dist: { tarball: invalid, integrity } }, output),
+      /must use HTTPS/,
+    );
+  }
+  await assert.rejects(publishedTarball({}, output), /no tarball URL/);
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(existsSync(output), false);
   const file = await publishedTarball({ dist: { tarball, integrity } }, output);
@@ -374,6 +564,13 @@ await test("publishedTarball requires HTTPS and canonical SRI before fetching, v
     publishedTarball({ dist: { tarball, integrity } }, output),
     /differs from its registry integrity/,
   );
+  t.mock.method(timers, "setTimeout", async () => undefined);
+  for (const status of [404, 503]) {
+    fetch.mock.mockImplementation(async () => new Response(null, { status }));
+    await assert.rejects(publishedTarball({ dist: { tarball, integrity } }, output), {
+      message: `Published tarball: HTTP ${String(status)}`,
+    });
+  }
   assert.deepEqual(readFileSync(file), bytes);
 });
 
@@ -405,4 +602,37 @@ await test("pluginFiles expands braces and bracket classes and returns only matc
       "literal/plugin.json",
     ],
   );
+});
+
+await test("pluginFiles prefers existing literal bracket directories and normalizes declarations", () => {
+  const paths = () => [
+    "plugin.json",
+    "package.json",
+    "tool/[12]/plugin.json",
+    "tool/[12]/package.json",
+    "tool/2/plugin.json",
+    "other/plugin.json",
+  ];
+  assert.deepEqual(pluginFiles({ chord: { plugins: ["./", "tool/[12]", "other/"] } }, paths), [
+    "plugin.json",
+    "tool/[12]/plugin.json",
+    "tool/[12]/package.json",
+    "other/plugin.json",
+  ]);
+  assert.deepEqual(pluginFiles({ chord: { plugins: "tool/[12]" } }, paths), []);
+});
+
+await test("pluginVersion isolates the top-level token without changing any other JSON bytes", () => {
+  const prefix = '{"nested":{"version":"release-1"},"large":9007199254740993, "version": ';
+  const suffix = ', "another":"release-1"}\n';
+  const text = `${prefix}"release\\u002d1"${suffix}`;
+  const expected = { version: "release-1", prefix, suffix };
+  assert.deepEqual(pluginVersion(text), expected);
+  assert.deepEqual(previousPluginVersion(text), expected);
+  assert.equal(pluginVersion('{"version":3}'), null);
+  assert.equal(previousPluginVersion("{}"), null);
+  assert.throws(() => pluginVersion("{"), SyntaxError);
+  assert.throws(() => pluginVersion("[]"), /Expected a JSON object/);
+  assert.equal(previousPluginVersion("{"), undefined);
+  assert.equal(previousPluginVersion("[]"), undefined);
 });

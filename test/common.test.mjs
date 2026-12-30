@@ -22,22 +22,37 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { inspect } from "node:util";
 import {
+  appendGitHubOutput,
+  appendStepSummary,
   awaitsFirstPublication,
+  compareCodeUnits,
   concurrently,
   entryFromManifest,
   fleetLanes,
+  FORK_INSTALL_FILES,
+  FULL_SHA_PATTERN,
+  GITHUB_API_VERSION,
   githubHeaders,
   isolatedEnvironment,
+  isOutsideDirectory,
+  isPositiveSafeInteger,
   isRecord,
   normalizeRepoUrl,
+  NPM_REGISTRY,
+  parseJsonResponse,
   publishedMetadata,
   readJson,
   readMatch,
   readObject,
+  REPO_SLUG_PATTERN,
   run,
+  RUN_ID_PATTERN,
   runnerPlatform,
   sha256,
+  sha256Hex,
+  SHA256_PATTERN,
   sha512Sri,
   spawnCapture,
   stageSource,
@@ -75,8 +90,7 @@ await test("runnerPlatform maps Linux and macOS lanes and rejects unsupported pl
 });
 
 await test("isolation paths preserve one filesystem identity through directory aliases", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-isolation-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = temporaryDirectory(t, "pi-isolation-");
   const target = join(root, "target");
   const alias = join(root, "alias");
   mkdirSync(target);
@@ -91,8 +105,7 @@ await test("isolation paths preserve one filesystem identity through directory a
 });
 
 await test("isolatedEnvironment forwards host proxy configuration without leaking unrelated env vars", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pi-proxy-env-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = temporaryDirectory(t, "pi-proxy-env-");
   const keys = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -145,8 +158,7 @@ await test("only an explicitly bootstrapping owned channel may await its first p
 });
 
 await test("published metadata normalizes npm records and permits only an owned first-publication 404", (t) => {
-  const bin = mkdtempSync(join(tmpdir(), "pi-fake-npm-"));
-  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  const bin = temporaryDirectory(t, "pi-fake-npm-");
   const npm = join(bin, "npm");
   /** @param {string} body */
   const fake = (body) => {
@@ -168,6 +180,8 @@ await test("published metadata normalizes npm records and permits only an owned 
   assert.equal(publishedMetadata(pending, [], { env }), null);
   fake(`echo 'npm error code E404' >&2; exit 1`);
   assert.equal(publishedMetadata(pending, [], { env }), null);
+  fake(`echo 'HTTP 404 Not Found'; exit 1`);
+  assert.throws(() => publishedMetadata(pending, [], { env }), /npm exited 1/);
   for (const message of [
     "npm error code ETIMEDOUT",
     "proxy: npm error code E404",
@@ -184,8 +198,22 @@ await test("published metadata normalizes npm records and permits only an owned 
   };
   // npm 11 emits an object; the independently observed npm 12.2.0 view response is a singleton array.
   for (const metadata of [record, [record]]) {
-    fake(`echo '${JSON.stringify(metadata)}'`);
-    assert.deepEqual(publishedMetadata(scoped, [], { env }), record);
+    fake(`printf '%s\\n' "$@" > "$ARGV_LOG"; echo '${JSON.stringify(metadata)}'`);
+    const argv = join(bin, "argv");
+    assert.deepEqual(
+      publishedMetadata(scoped, ["--registry", "https://registry.example", "--prefer-online"], {
+        env: { ...env, ARGV_LOG: argv },
+      }),
+      record,
+    );
+    assert.deepEqual(readFileSync(argv, "utf8").trimEnd().split("\n"), [
+      "view",
+      "@fitchmultz/pi-mcp-adapter@latest",
+      "--json",
+      "--registry",
+      "https://registry.example",
+      "--prefer-online",
+    ]);
   }
   for (const metadata of [
     null,
@@ -204,15 +232,27 @@ await test("published metadata normalizes npm records and permits only an owned 
     { ...record, dist: { integrity: "sha1-not-supported" } },
   ]) {
     fake(`echo '${JSON.stringify(metadata)}'`);
-    assert.throws(() => publishedMetadata(scoped, [], { env }), /Invalid published npm metadata/);
+    assert.throws(
+      () => publishedMetadata(scoped, [], { env }),
+      /Invalid published npm metadata for @fitchmultz\/pi-mcp-adapter/,
+    );
   }
-  fake(`echo '{not json}'`);
-  assert.throws(() => publishedMetadata(scoped, [], { env }), SyntaxError);
+  const stdout = t.mock.method(process.stdout, "write", () => true);
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  fake(`echo '{not json}'; echo 'npm diagnostic' >&2`);
+  assert.throws(
+    () => publishedMetadata(scoped, [], { env }),
+    (error) => {
+      assert.ok(error instanceof SyntaxError && error.cause instanceof SyntaxError);
+      assert.equal(error.message, `Invalid JSON from npm view ${scoped.npmPackage}@latest`);
+      return true;
+    },
+  );
+  assert.ok(stdout.mock.calls.some((call) => call.arguments[0] === "{not json}\n"));
+  assert.ok(stderr.mock.calls.some((call) => call.arguments[0] === "npm diagnostic\n"));
   fake(
     `echo partial-stdout; echo partial-stderr >&2; exec "${process.execPath}" -e 'setInterval(() => {}, 1000)'`,
   );
-  const stdout = t.mock.method(process.stdout, "write", () => true);
-  const stderr = t.mock.method(process.stderr, "write", () => true);
   assert.throws(() => publishedMetadata(pending, [], { env, timeout: 300 }), { code: "ETIMEDOUT" });
   assert.ok(stdout.mock.calls.some((call) => call.arguments[0] === "partial-stdout\n"));
   assert.ok(stderr.mock.calls.some((call) => call.arguments[0] === "partial-stderr\n"));
@@ -285,14 +325,19 @@ await test("concurrently captures synchronous throws and replays every buffered 
         throw thrown;
       },
       async (output) => {
-        output.error("third-error");
+        output.errorLine("third-error");
         throw new Error("asynchronous task failure");
+      },
+      async (output) => {
+        output.write("");
+        output.error("");
+        return "empty";
       },
     ]),
     (error) => error === thrown,
   );
   assert.deepEqual(stdout, ["first\n"]);
-  assert.deepEqual(stderr, ["third-error"]);
+  assert.deepEqual(stderr, ["third-error\n"]);
 });
 
 await test("spawnCapture fails with a bounded error above the 64 MiB subprocess output limit", async () => {
@@ -317,7 +362,15 @@ await test("isolatedEnvironment avoids current-directory PATH entries and resolv
   const local = isolatedEnvironment(directory);
   assert.equal(local.PATH, dirname(process.execPath));
   assert.equal(local.npm_config_cache, join(realpathSync.native(directory), "npm-cache"));
+  assert.equal(local.npm_config_registry, "https://registry.npmjs.org");
   assert.equal(local.https_proxy, undefined);
+  const bin = join(directory, "bin");
+  const tools = join(directory, "tools");
+  process.env.PATH = ["", bin, ".", "relative/bin", "", tools, ""].join(delimiter);
+  assert.equal(
+    isolatedEnvironment(directory).PATH,
+    [dirname(process.execPath), bin, tools].join(delimiter),
+  );
   delete process.env.PATH;
   process.env.npm_config_cache = "shared-cache";
   const shared = isolatedEnvironment(directory);
@@ -379,6 +432,24 @@ await test("concurrently preserves task order even when tasks finish out of orde
     [1, 2],
   );
   assert.deepEqual(output, ["first", "second"]);
+  const firstError = new Error("failed first task");
+  const { promise: secondFailed, resolve: releaseFirst } = Promise.withResolvers();
+  await assert.rejects(
+    concurrently(reporter, [
+      async (log) => {
+        await secondFailed;
+        log.errorLine("first task");
+        throw firstError;
+      },
+      async (log) => {
+        log.errorLine("second task");
+        releaseFirst(undefined);
+        throw new Error("failed earlier");
+      },
+    ]),
+    (error) => error === firstError,
+  );
+  assert.deepEqual(output.slice(2), ["first task\n", "second task\n"]);
   await assert.rejects(
     concurrently(reporter, [
       () => {
@@ -438,6 +509,25 @@ await test("spawnCapture distinguishes exit, signal, timeout, launch errors, and
   }
 });
 
+await test("spawnCapture forwards stdin, cwd, and the supplied environment", async (t) => {
+  const cwd = realpathSync.native(temporaryDirectory(t, "pi-spawn-cwd-"));
+  const result = await spawnCapture(
+    process.execPath,
+    [
+      "-e",
+      `process.stdout.write(JSON.stringify([process.cwd(), process.env.FIXTURE, require("node:fs").readFileSync(0, "utf8")]));`,
+    ],
+    { cwd, env: { FIXTURE: "value" }, input: "input\n" },
+  );
+  assert.deepEqual(result, {
+    status: 0,
+    signal: null,
+    stdout: JSON.stringify([cwd, "value", "input\n"]),
+    stderr: "",
+    error: undefined,
+  });
+});
+
 await test("spawnCapture keeps a timeout failure when SIGTERM cleanup exits with a numeric code", async () => {
   const result = await spawnCapture(
     "/bin/sh",
@@ -494,6 +584,32 @@ await test("run logs commands, captures piped output, and forwards quiet failure
     );
     assert.equal(stdout.mock.calls[0]?.arguments[0], "out");
     assert.equal(stderr.mock.calls[0]?.arguments[0], "err");
+    assert.equal(
+      run("/bin/sh", ["-c", "printf visible; printf diagnostic >&2"], { quiet: false }),
+      "visible",
+    );
+    assert.equal(stdout.mock.calls[1]?.arguments[0], "visible");
+    assert.equal(stderr.mock.calls[1]?.arguments[0], "diagnostic");
+    assert.throws(
+      () => run("/bin/sh", ["-c", 'printf before-signal; kill -TERM "$$"'], { quiet: true }),
+      /exited null \(SIGTERM\)/,
+    );
+    assert.equal(stdout.mock.calls[2]?.arguments[0], "before-signal");
+    assert.throws(
+      () =>
+        run(
+          "/bin/sh",
+          [
+            "-c",
+            "trap 'exit 0' TERM; printf timeout-out; printf timeout-err >&2; while :; do sleep 0.05; done",
+          ],
+          { quiet: true, timeout: 500 },
+        ),
+      { code: "ETIMEDOUT" },
+    );
+    assert.equal(wrapped.mock.calls.at(-1)?.result?.status, 0);
+    assert.equal(stdout.mock.calls[3]?.arguments[0], "timeout-out");
+    assert.equal(stderr.mock.calls[2]?.arguments[0], "timeout-err");
     assert.throws(() => run("/nonexistent-pi-test-command", [], { quiet: true }), {
       code: "ENOENT",
     });
@@ -509,6 +625,8 @@ await test("githubHeaders accepts a printable token and never echoes malformed h
   assert.deepEqual(githubHeaders(), { Accept: "application/vnd.github+json" });
   process.env.GH_TOKEN = "valid-token";
   assert.equal(githubHeaders().Authorization, "Bearer valid-token");
+  assert.equal(githubHeaders("explicit-token").Authorization, "Bearer explicit-token");
+  assert.equal(GITHUB_API_VERSION, "2022-11-28");
   for (const value of [
     "",
     " \t ",
@@ -566,6 +684,19 @@ await test("JSON helpers report the filename, preserve syntax causes, and replac
   }
   for (const value of [undefined, Symbol("invalid"), () => 1]) {
     assert.throws(() => writeJson(file, value), /Cannot serialize JSON.*metadata\.json/);
+  }
+  /** @type {{ self?: unknown }} */
+  const circular = {};
+  circular.self = circular;
+  for (const value of [1n, circular]) {
+    assert.throws(
+      () => writeJson(file, value),
+      (error) => {
+        assert.ok(error instanceof TypeError && error.cause instanceof TypeError);
+        assert.equal(error.message, `Cannot serialize JSON for ${file}`);
+        return true;
+      },
+    );
   }
   mkdirSync(join(directory, "blocked"));
   assert.throws(() => writeJson(join(directory, "blocked"), { value: 3 }));
@@ -652,6 +783,12 @@ await test("readJson rejects malformed UTF-8 instead of substituting a replaceme
   assert.throws(() => readJson(file), /metadata\.json: Invalid UTF-8/);
 });
 
+await test("readJson accepts a UTF-8 BOM before JSON", (t) => {
+  const file = join(temporaryDirectory(t, "pi-json-bom-"), "metadata.json");
+  writeFileSync(file, '\ufeff{"value":true}');
+  assert.deepEqual(readJson(file), { value: true });
+});
+
 await test("readMatch and digest helpers accept exact values and report mismatches", (t) => {
   assert.equal(readMatch("abc-12", /^[a-z]+-\d+$/), "abc-12");
   assert.throws(() => readMatch(12, /^\d+$/, "expected text"), { message: "expected text" });
@@ -666,6 +803,7 @@ await test("readMatch and digest helpers accept exact values and report mismatch
   for (const input of [Buffer.alloc(0), bytes]) {
     writeFileSync(file, input);
     assert.equal(sha256(file), createHash("sha256").update(input).digest("hex"));
+    assert.equal(sha256Hex(input), sha256(file));
     assert.equal(sha512Sri(input), `sha512-${createHash("sha512").update(input).digest("base64")}`);
   }
   for (const url of [
@@ -675,6 +813,92 @@ await test("readMatch and digest helpers accept exact values and report mismatch
   ]) {
     assert.equal(normalizeRepoUrl(url), "https://example.com/repo");
   }
+});
+
+await test("shared input primitives use exact formats and deterministic code-unit order", () => {
+  for (const [pattern, accepted, rejected] of /** @type {const} */ ([
+    [FULL_SHA_PATTERN, "a".repeat(40), ["a".repeat(39), "A".repeat(40), "a".repeat(41)]],
+    [SHA256_PATTERN, "b".repeat(64), ["b".repeat(63), "B".repeat(64), "b".repeat(65)]],
+    [RUN_ID_PATTERN, "123", ["0", "01", "1e3", "123\n"]],
+    [REPO_SLUG_PATTERN, ".one-2_three", ["", ".", "..", "../repo", "owner/repo"]],
+  ])) {
+    assert.match(accepted, pattern);
+    for (const value of rejected) {
+      assert.doesNotMatch(value, pattern);
+    }
+  }
+  assert.equal(NPM_REGISTRY, "https://registry.npmjs.org/");
+  assert.deepEqual(FORK_INSTALL_FILES, [
+    "package.json",
+    "package-lock.json",
+    "install-lock/package.json",
+    "install-lock/package-lock.json",
+  ]);
+  assert.ok(Object.isFrozen(FORK_INSTALL_FILES));
+  assert.deepEqual(["\ue000", "ä", "a", "😀", "Z"].sort(compareCodeUnits), [
+    "Z",
+    "a",
+    "ä",
+    "😀",
+    "\ue000",
+  ]);
+  assert.equal(compareCodeUnits("equal", "equal"), 0);
+  for (const value of [1, Number.MAX_SAFE_INTEGER]) {
+    assert.ok(isPositiveSafeInteger(value));
+  }
+  for (const value of [0, -1, "1", 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(isPositiveSafeInteger(value), false);
+  }
+  const base = resolve("repo");
+  for (const path of [base, join(base, "child"), join(base, "..notes")]) {
+    assert.equal(isOutsideDirectory(base, path), false);
+  }
+  for (const path of [dirname(base), `${base}-other`]) {
+    assert.equal(isOutsideDirectory(base, path), true);
+  }
+});
+
+await test("GitHub output and summary helpers append without partial invalid output", (t) => {
+  const root = temporaryDirectory(t, "pi-action-output-");
+  const output = join(root, "output");
+  const summary = join(root, "summary");
+  const env = { GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary };
+  appendGitHubOutput({ skipped: true }, {});
+  appendStepSummary("skipped", { GITHUB_STEP_SUMMARY: "" });
+  appendGitHubOutput({ result: "a=b", covered: true }, env);
+  appendGitHubOutput({ run: 2 }, env);
+  for (const key of ["", "invalid=key", "invalid\0key", "invalid\rkey", "invalid\nkey"]) {
+    assert.throws(
+      () => appendGitHubOutput({ valid: "still not written", [key]: "value" }, env),
+      /Invalid GitHub output key/,
+    );
+  }
+  for (const value of ["invalid\0value", "invalid\rvalue", "invalid\nvalue"]) {
+    assert.throws(
+      () => appendGitHubOutput({ valid: "still not written", invalid: value }, env),
+      /Invalid GitHub output value/,
+    );
+  }
+  assert.equal(readFileSync(output, "utf8"), "result=a=b\ncovered=true\nrun=2\n");
+  appendStepSummary("# Heading\n- Item", env);
+  appendStepSummary("More", env);
+  assert.equal(readFileSync(summary, "utf8"), "# Heading\n- Item\nMore\n");
+});
+
+await test("parseJsonResponse reports the request without including malformed response bytes", () => {
+  const url = new URL("https://user:password@example.com/packages?token=secret#fragment");
+  assert.deepEqual(parseJsonResponse("npm", "GET", url, 200, '{"ok":true}'), { ok: true });
+  assert.throws(
+    () => parseJsonResponse("npm", "GET", url, 503, "raw-response-secret"),
+    (error) => {
+      assert.ok(error instanceof Error && error.cause instanceof SyntaxError);
+      assert.equal(error.message, "npm GET https://example.com/packages: invalid JSON (HTTP 503)");
+      assert.equal(error.cause.message, "Response is not valid JSON");
+      assert.equal(error.cause.stack, undefined);
+      assert.doesNotMatch(inspect(error), /raw-response-secret|password|token=|fragment/);
+      return true;
+    },
+  );
 });
 
 /** @param {string} cwd @param {string[]} args @param {string} [input] */
@@ -799,15 +1023,18 @@ await test("stageSource rejects symlinks that escape the checkout or form a reso
     await t.test(label, (subtest) => {
       const { source, target } = checkoutWithSymlinks(subtest, links);
       assert.throws(() => stageSource(source, target), error);
+      assert.equal(lstatSync(target, { throwIfNoEntry: false }), undefined);
     });
   }
 });
 
-await test("stageSource rejects a nested repository's .git symlink that escapes the checkout", (t) => {
+await test("stageSource does not invoke nested Git for gitfiles or .git symlinks", (t) => {
   const root = temporaryDirectory(t, "pi-stage-nested-git-");
   const source = join(root, "source");
   const nested = join(source, "sub");
   const target = join(root, "target");
+  const outside = join(root, "outside");
+  const gitfile = join(nested, ".git");
   mkdirSync(nested, { recursive: true });
   const commit = [
     "-c",
@@ -821,18 +1048,77 @@ await test("stageSource rejects a nested repository's .git symlink that escapes 
     "Nested repository fixture",
   ];
   git(source, ["init", "--quiet"]);
-  git(nested, ["init", "--quiet", "--separate-git-dir", join(root, "outside")]);
+  git(nested, ["init", "--quiet", "--separate-git-dir", outside]);
   git(nested, commit);
-  rmSync(join(nested, ".git"));
-  symlinkSync("../../outside", join(nested, ".git"));
   git(source, ["add", "sub"]);
   git(source, commit);
-
   assert.match(git(source, ["ls-files", "--stage", "sub"]), /^160000 /);
+
+  // The enclosing checkout can still enumerate its gitlink, but invoking Git inside it fails.
+  writeFileSync(join(outside, "config"), "[broken\n");
+  writeFileSync(join(nested, "sibling"), "local content");
+  const copied = join(root, "gitfile-target");
+  stageSource(source, copied);
+  assert.equal(readFileSync(join(copied, "sub/.git"), "utf8"), readFileSync(gitfile, "utf8"));
+  assert.equal(readFileSync(join(copied, "sub/sibling"), "utf8"), "local content");
+
+  rmSync(gitfile);
+  symlinkSync("../../outside", gitfile);
   assert.throws(
     () => stageSource(source, target),
     /Staged symlink sub\/\.git escapes the staged checkout/,
   );
+  assert.equal(lstatSync(target, { throwIfNoEntry: false }), undefined);
+  rmSync(outside, { recursive: true });
+  mkdirSync(target);
+  assert.throws(
+    () => stageSource(source, target),
+    /Staged symlink sub\/\.git escapes the staged checkout/,
+  );
+  assert.equal(readlinkSync(join(target, "sub/.git")), "../../outside");
+  assert.equal(readFileSync(join(target, "sub/sibling"), "utf8"), "local content");
+});
+
+await test("stageSource stages nested repositories without their ignored worktree files", (t) => {
+  const { source, target } = checkoutWithSymlinks(t, []);
+  const nested = join(source, "nested");
+  mkdirSync(nested);
+  git(nested, ["init", "--quiet"]);
+  writeFileSync(join(nested, ".gitignore"), "private\n");
+  writeFileSync(join(nested, "tracked"), "tracked content");
+  git(nested, ["add", "."]);
+  git(nested, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.invalid",
+    "commit",
+    "--quiet",
+    "-m",
+    "Nested fixture",
+  ]);
+  git(source, ["add", "nested"]);
+  writeFileSync(join(nested, "tracked"), "updated");
+  writeFileSync(join(nested, "visible"), "untracked content");
+  writeFileSync(join(nested, "private"), "ignored content");
+  stageSource(source, target);
+  const staged = join(target, "nested");
+  assert.equal(git(staged, ["rev-parse", "HEAD"]), git(nested, ["rev-parse", "HEAD"]));
+  assert.equal(readFileSync(join(staged, "tracked"), "utf8"), "updated");
+  assert.equal(readFileSync(join(staged, "visible"), "utf8"), "untracked content");
+  assert.equal(existsSync(join(staged, "private")), false);
+
+  // Escaping symlink inside nested .git/ must fail before invoking Git on nested.
+  const externalConfig = join(dirname(source), "external-config");
+  writeFileSync(externalConfig, "[broken\n");
+  rmSync(join(nested, ".git/config"));
+  symlinkSync("../../../external-config", join(nested, ".git/config"));
+  const rejectedTarget = join(dirname(target), "rejected-nested");
+  assert.throws(
+    () => stageSource(source, rejectedTarget),
+    /Staged symlink \.git\/config escapes the staged checkout/,
+  );
+  assert.equal(existsSync(rejectedTarget), false);
 });
 
 await test("stageSource preserves valid internal symlinks and dangling links after validating chains", (t) => {
