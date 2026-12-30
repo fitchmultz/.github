@@ -9,7 +9,7 @@ on:
         default: ''
         type: string
       source-ref:
-        description: Exact caller commit to prepare
+        description: Exact caller version-bump commit to verify for PR qualification coverage
         required: true
         type: string
       release-source:
@@ -25,15 +25,19 @@ on:
         required: true
         type: string
       workflow-path:
+        description: Caller workflow whose successful PR runs can supply qualification receipts
         type: string
         default: '.github/workflows/pi-compatibility.yml'
       required-lanes:
+        description: JSON array of expected os, host, and node lanes; defaults to the fleet matrix
         type: string
         default: ''
       receipt-name:
+        description: Name of the workflow artifact that contains the qualification receipt
         type: string
         default: qualification-receipt
       extra-json:
+        description: JSON object of additional inputs the qualification receipt must match
         type: string
         default: '{}'
     outputs:
@@ -50,10 +54,23 @@ permissions:
 jobs:
   coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       covered: ${{ steps.evidence.outputs.covered }}
       reason: ${{ steps.evidence.outputs.reason }}
     steps:
+      - name: Validate checkout refs
+        env:
+          SOURCE_REF: ${{ inputs.source-ref }}
+          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+        shell: bash
+        run: |
+          for ref in SOURCE_REF AUTOMATION_REF; do
+            if [[ ! ${!ref} =~ ^[a-f0-9]{40}$ ]]; then
+              printf '%s must be a full lowercase commit SHA\n' "$ref" >&2
+              exit 1
+            fi
+          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
