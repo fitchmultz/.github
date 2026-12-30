@@ -194,12 +194,16 @@ const workflowExpression = /\$\{\{(?:\s*(runner\.arch|env\.(\w+))\s*|.*?)\}\}/gi
 
 /** @param {string} text @param {string} loc */
 function shellSource(text, loc) {
-  const quoted = new Set();
+  /** @type {Map<number, string>} */
+  const quoted = new Map();
   /** @param {SyntaxNode} node */
   function findSingleQuotes(node) {
-    if (node.type === "SingleQuoted") {
+    if (node.type === "Script" && node.source !== undefined) {
+      return; // Escaped backticks have offsets into a different source.
+    }
+    if (node.type === "SingleQuoted" || node.type === "AnsiCQuoted") {
       for (const { index } of text.slice(node.pos, node.end).matchAll(workflowExpression)) {
-        quoted.add(node.pos + index);
+        quoted.set(node.pos + index, node.type === "AnsiCQuoted" ? "$" : "");
       }
     }
     forEachChild(node, findSingleQuotes);
@@ -228,7 +232,8 @@ function shellSource(text, loc) {
         return "EXPRESSION";
       }
       const expansion = `\${${name ?? "RUNNER_ARCH"}}`;
-      return quoted.has(offset) ? `'"${expansion}"'` : expansion;
+      const quotePrefix = quoted.get(offset);
+      return quotePrefix === undefined ? expansion : `'"${expansion}"${quotePrefix}'`;
     },
   );
 }
@@ -594,6 +599,14 @@ function parseShellChecked(source, loc) {
   return parsed;
 }
 
+const subshellNodes = new Set([
+  "Subshell",
+  "CommandExpansion",
+  "ProcessSubstitution",
+  "ArithmeticCommandExpansion",
+  "Coproc",
+]);
+
 /** @param {string} script @param {Values} env @param {string} loc */
 function checkHomeCommands(script, env, loc) {
   let values = env;
@@ -658,7 +671,7 @@ function checkHomeCommands(script, env, loc) {
     const patterns = node.items.map((item) => item.pattern.map(caseGlobPattern));
     if (
       typeof selector === "object" &&
-      !patterns.flat().some((p) => /\[\[:[a-z]+:\]\]/.test(p)) &&
+      !patterns.flat().some((p) => /\[:[a-z]+:\]/.test(p)) &&
       visitMatchingCase(node.items, patterns, selector.arm64)
     ) {
       return;
@@ -763,9 +776,11 @@ function checkHomeCommands(script, env, loc) {
   /** @param {Command} node @param {string} name */
   function visitCommand(node, name) {
     checkCommand(node);
-    const declarations = ["export", "readonly", "declare", "typeset", "local"].includes(name)
-      ? node.args
-      : [];
+    const prints = node.args.some((arg) => arg.type === "Word" && /^-[A-Za-z]*p/.test(arg.value));
+    const declarations =
+      !prints && ["export", "readonly", "declare", "typeset", "local"].includes(name)
+        ? node.args
+        : [];
     const local =
       name === "local" ||
       (["declare", "typeset"].includes(name) &&
@@ -782,13 +797,13 @@ function checkHomeCommands(script, env, loc) {
         declarations.includes(child)
       ) {
         const key = child.type === "Assignment" ? child.name : child.value;
-        if (variableName.test(key)) {
-          if (!locals.has(key)) {
-            locals.set(key, values.get(key));
-          }
-          if (child.type === "Word" && name === "local") {
+        if (variableName.test(key) && !locals.has(key)) {
+          locals.set(key, values.get(key));
+          if (child.type === "Word") {
             values.delete(key);
           }
+          visitSimple(child, "");
+          return;
         }
       }
       visit(child);
@@ -810,8 +825,8 @@ function checkHomeCommands(script, env, loc) {
     locals = outer;
   }
 
-  /** @param {SyntaxNode} node */
-  function visitSimple(node) {
+  /** @param {SyntaxNode} node @param {Value} [appendBase] */
+  function visitSimple(node, appendBase) {
     if (node.type === "Command" && node.name !== undefined) {
       visitCommand(node, node.name.value);
       return;
@@ -820,7 +835,9 @@ function checkHomeCommands(script, env, loc) {
       const value = expandWord(node.value, values);
       values.set(
         node.name,
-        node.append === true ? appendValue(values.get(node.name) ?? "", value) : value,
+        node.append === true
+          ? appendValue(appendBase ?? values.get(node.name) ?? "", value)
+          : value,
       );
     }
     forEachChild(node, visit);
@@ -837,9 +854,7 @@ function checkHomeCommands(script, env, loc) {
     } else if (node.type === "Function") {
       visitFunction(node);
     } else if (
-      node.type === "Subshell" ||
-      node.type === "CommandExpansion" ||
-      node.type === "ProcessSubstitution" ||
+      subshellNodes.has(node.type) ||
       (node.type === "Pipeline" && node.commands.length > 1)
     ) {
       forEachChild(node, (child) => branchValues(child, true));
@@ -851,7 +866,10 @@ function checkHomeCommands(script, env, loc) {
     ) {
       forEachChild(node, (child) => {
         if (child === node.body) {
-          mergeValues([values, branchValues(child)]);
+          const before = values;
+          const firstPass = branchValues(child);
+          mergeValues([before, firstPass]);
+          mergeValues([before, firstPass, branchValues(child)]);
         } else {
           visit(child);
         }
@@ -864,7 +882,7 @@ function checkHomeCommands(script, env, loc) {
   visit(parseShellChecked(shellSource(script, loc), loc));
 }
 
-/** @param {string} uses @param {Map<string, unknown>} env @param {string} loc @param {Set<string>} visited @param {ReadYamlRecord} yaml */
+/** @param {string} uses @param {Values} env @param {string} loc @param {Set<string>} visited @param {ReadYamlRecord} yaml */
 function checkLocalAction(uses, env, loc, visited, yaml) {
   const dir = path.resolve(uses);
   const rel = path.relative("", dir);
@@ -891,50 +909,46 @@ function checkLocalAction(uses, env, loc, visited, yaml) {
   }
 }
 
-/** @param {Map<string, unknown>} env */
-function envToValues(env) {
-  /** @param {string} key @param {Set<string>} active @returns {Value} */
-  function resolve(key, active) {
-    const raw = env.get(key);
-    if (typeof raw !== "string" || active.has(key)) {
-      return "";
+/** @param {unknown} env @param {Values} [baseEnv] */
+function envToValues(env, baseEnv = new Map()) {
+  const result = new Map(baseEnv);
+  if (!c.isRecord(env)) {
+    return result;
+  }
+  for (const [key, raw] of Object.entries(env)) {
+    if (typeof raw !== "string") {
+      result.delete(key);
+      continue;
     }
-    active.add(key);
     /** @type {Value} */
     let value = "";
     let start = 0;
     for (const match of raw.matchAll(workflowExpression)) {
       const [text, context, name] = match;
       const replacement = context === undefined ? "EXPRESSION" : runnerArchitecture;
-      const expanded = name === undefined ? replacement : resolve(name, active);
+      const expanded = name === undefined ? replacement : (baseEnv.get(name) ?? "");
       value = appendValue(appendValue(value, raw.slice(start, match.index)), expanded);
       start = match.index + text.length;
     }
-    active.delete(key);
-    return appendValue(value, raw.slice(start));
+    result.set(key, appendValue(value, raw.slice(start)));
   }
-  return new Map(
-    [...env].flatMap(([key, raw]) =>
-      typeof raw === "string" ? [[key, resolve(key, new Set())]] : [],
-    ),
-  );
+  return result;
 }
 
-/** @param {readonly Record<string, unknown>[]} steps @param {Map<string, unknown>} baseEnv @param {string} parentLoc @param {string} defaultShell @param {Set<string>} visited @param {ReadYamlRecord} yaml */
+/** @param {readonly Record<string, unknown>[]} steps @param {Values} baseEnv @param {string} parentLoc @param {string} defaultShell @param {Set<string>} visited @param {ReadYamlRecord} yaml */
 function checkStepsArchitecture(steps, baseEnv, parentLoc, defaultShell, visited, yaml) {
   for (const [i, step] of steps.entries()) {
     if (typeof step.if === "string" && isX64StepGuard(step.if)) {
       continue;
     }
-    const env = new Map([...baseEnv, ...(c.isRecord(step.env) ? Object.entries(step.env) : [])]);
     const loc = `${parentLoc} step ${i + 1}`;
     if (typeof step.run === "string") {
       const shell = typeof step.shell === "string" ? stepShellName(step.shell) : defaultShell;
       if (shell === "bash" || shell === "sh") {
-        checkHomeCommands(step.run, envToValues(env), loc);
+        checkHomeCommands(step.run, envToValues(step.env, baseEnv), loc);
       }
     } else if (typeof step.uses === "string") {
-      checkLocalAction(step.uses, env, loc, visited, yaml);
+      checkLocalAction(step.uses, envToValues(step.env, baseEnv), loc, visited, yaml);
     }
   }
 }
@@ -955,7 +969,9 @@ function checkRunnerArchitecture(file, yaml) {
     if (!c.isRecord(job) || !neutralHomeRunner(job["runs-on"], jobLoc)) {
       continue;
     }
-    const env = new Map([workflow.env, job.env].filter(c.isRecord).flatMap(Object.entries));
+    const env = envToValues(
+      Object.fromEntries([workflow.env, job.env].filter(c.isRecord).flatMap(Object.entries)),
+    );
     const steps = readRecords(job.steps, `${jobLoc}: steps`);
     const shell = defaultRunShell(job) ?? defaultRunShell(workflow) ?? "bash";
     checkStepsArchitecture(steps, env, jobLoc, shell, new Set(), yaml);

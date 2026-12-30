@@ -90,14 +90,23 @@ function checkout(t) {
   const cwd = mkdtempSync(join(tmpdir(), "baseline-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q"], { cwd });
+  /** @type {Set<string>} */
+  const pending = new Set();
   /** @param {string} path @param {string} content */
   function track(path, content) {
     mkdirSync(dirname(join(cwd, path)), { recursive: true });
     writeFileSync(join(cwd, path), content);
-    execFileSync("git", ["add", "--force", "--", path], { cwd });
+    pending.add(path);
+  }
+  function stage() {
+    if (pending.size > 0) {
+      execFileSync("git", ["add", "--force", "--", ...pending], { cwd });
+      pending.clear();
+    }
   }
   /** @param {number} expected @param {NodeJS.ProcessEnv} [env] @param {readonly string[]} [args] */
   function run(expected, env = {}, args = []) {
+    stage();
     const result = spawnSync(process.execPath, [script, ...args], {
       cwd,
       env: hermeticEnv(env),
@@ -107,7 +116,17 @@ function checkout(t) {
     assert.equal(result.status, expected, log);
     return log;
   }
-  return { cwd, track, run };
+  return { cwd, track, stage, run };
+}
+
+/** @param {ReturnType<typeof checkout>} fixture @param {readonly {file: string, step: string}[]} rejected */
+function assertArchitectureRejections({ cwd, run }, rejected) {
+  const log = run(1);
+  for (const { file, step } of rejected) {
+    const expected = `${file}: ${step}: home-linux-isolated`;
+    assert.ok(log.includes(expected), `Missing ${expected}\n${log}`);
+    rmSync(join(cwd, file));
+  }
 }
 
 await test(
@@ -381,7 +400,7 @@ await test(
   "baseline installs root and nested npm and pnpm locks with --ignore-scripts, --frozen-lockfile, and </dev/null",
   options,
   async (t) => {
-    const { cwd, track } = checkout(t);
+    const { cwd, stage, track } = checkout(t);
     const { parse } = await import("yaml");
     const workflow = readRecord(parse(readFileSync(baselineWorkflowPath, "utf8")));
     const steps = records(readRecord(readRecord(workflow.jobs).baseline).steps);
@@ -432,6 +451,7 @@ await test(
     execFileSync("git", ["add", `${pnpm}/pnpm-lock.yaml`], { cwd });
     track("vendor/node_modules/example/package-lock.json", "not a project");
     track("vendor/node_modules/example/pnpm-lock.yaml", "not a project");
+    stage();
     execFileSync("bash", ["-eo", "pipefail", "-c", command], {
       cwd,
       env: hermeticEnv({ npm_config_offline: "true" }),
@@ -536,7 +556,7 @@ await test(
         assert.match(value, /@[0-9a-f]{40}$/, `${file}: unpinned action or workflow: ${value}`);
       }
     }
-    for (const file of globSync(".github/workflows/*.yml", { cwd })) {
+    for (const file of globSync(".github/workflows/*.{yml,yaml}", { cwd })) {
       const { jobs } = readRecord(parse(readFileSync(new URL(file, cwd), "utf8")));
       for (const value of Object.values(readRecord(jobs))) {
         const job = readRecord(value);
@@ -546,7 +566,7 @@ await test(
         }
       }
     }
-    for (const file of globSync(".github/actions/**/action.yml", { cwd })) {
+    for (const file of globSync(".github/actions/**/action.{yml,yaml}", { cwd })) {
       const action = readRecord(parse(readFileSync(new URL(file, cwd), "utf8")));
       const runs = readRecord(action.runs);
       if (runs.using === "composite") {
@@ -736,11 +756,7 @@ await test(
     const { track, run } = checkout(t);
     track("AGENTS.md", link);
     track("tools/has spaces.sh", "#!/bin/sh\necho $1\n");
-    assert.match(run(1), /SC2086/);
-    track("tools/has spaces.sh", '#!/bin/sh\necho "$1"\n');
     track("bin/check", "#!/usr/bin/env bash\necho $1\n");
-    assert.match(run(1), /SC2086/);
-    track("bin/check", '#!/usr/bin/env bash\necho "$1"\n');
     // Non-composite action and non-shell composite step are skipped cleanly.
     track(".github/actions/js/action.yml", "runs:\n  using: node24\n  main: index.js\n");
     track(
@@ -751,11 +767,19 @@ await test(
     const action =
       "runs:\n  using: composite\n  steps:\n    - shell: '  /bin/sh -e {0}'\n      run: |\n";
     track(".github/actions/nested/action.yaml", `${action}        echo $1\n`);
-    assert.match(run(1), /SC2086/);
-    track(".github/actions/nested/action.yaml", `${action}        echo "$1"\n`);
     const workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n";
     track(".github/workflows/ci.yml", `${workflow}      - run: echo $1\n`);
-    assert.match(run(1), /SC2086/);
+    const shell = run(1);
+    assert.match(shell, /In tools\/has spaces\.sh line 2:[^\n]*\n[^\n]*\n[^\n]*SC2086/);
+    assert.match(shell, /In bin\/check line 2:[^\n]*\n[^\n]*\n[^\n]*SC2086/);
+    assert.match(
+      shell,
+      /nested\/action\.yaml: step 1\n\$ shellcheck -s sh -\s+In - line 1:[^\n]*\n[^\n]*\n[^\n]*SC2086/,
+    );
+    assert.match(shell, /ci\.yml:.*SC2086/);
+    track("tools/has spaces.sh", '#!/bin/sh\necho "$1"\n');
+    track("bin/check", '#!/usr/bin/env bash\necho "$1"\n');
+    track(".github/actions/nested/action.yaml", `${action}        echo "$1"\n`);
     track(".github/workflows/ci.yml", `${workflow}      - run: echo "$1"\n`);
     // Empty/whitespace-only tool env overrides must fall back to default binaries.
     track("tools/example.py", "value = 1\n");
@@ -765,19 +789,19 @@ await test(
     assert.match(run(1, { RUFF: "/missing/ruff" }), /\/missing\/ruff ENOENT/);
 
     // Contextual error reporting for invalid composite runs, invalid fromJSON, and parseShell errors.
-    track(".github/actions/bad/action.yml", "name: broken\n");
-    assert.match(run(1), /\.github\/actions\/bad\/action\.yml: missing runs/);
-    track(".github/actions/bad/action.yml", "runs:\n  using: node24\n  main: index.js\n");
     track(
       ".github/workflows/bad-json.yml",
       "on: push\njobs:\n  broken:\n    runs-on: ${{ fromJSON('[not-json]') }}\n    steps:\n      - run: echo ok\n",
     );
-    assert.match(run(1), /\.github\/workflows\/bad-json\.yml: broken: invalid runs-on fromJSON/);
     track(
-      ".github/workflows/bad-json.yml",
+      ".github/workflows/bad-shell.yml",
       "on: push\njobs:\n  broken:\n    runs-on: [self-hosted, Linux, home-linux-isolated]\n    steps:\n      - run: if [ a = b ]; then echo unclosed\n",
     );
-    assert.match(run(1), /\.github\/workflows\/bad-json\.yml: broken step 1: shell parse error/);
+    track(".github/actions/bad/action.yml", "name: broken\n");
+    const errors = run(1);
+    assert.match(errors, /\.github\/actions\/bad\/action\.yml: missing runs/);
+    assert.match(errors, /\.github\/workflows\/bad-json\.yml: broken: invalid runs-on fromJSON/);
+    assert.match(errors, /\.github\/workflows\/bad-shell\.yml: broken step 1: shell parse error/);
   },
 );
 
@@ -785,14 +809,15 @@ await test(
   "arch-neutral home Linux jobs select downloads and Docker platforms per step",
   options,
   (t) => {
-    const { track, run } = checkout(t);
+    const fixture = checkout(t);
+    const { track, run } = fixture;
     track("AGENTS.md", link);
     track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
-    const file = ".github/workflows/tools.yml";
     const labels = ["self-hosted", "Linux", "home-linux-isolated"];
     const mixed = `\${{ github.event.repository.private && fromJSON('["self-hosted","macOS","ARM64"]') || fromJSON('${JSON.stringify(labels)}') }}`;
-    /** @param {string | string[] | Record<string, unknown>} runner @param {object[]} steps @param {Record<string, unknown>} [extra] @param {Record<string, unknown>} [job] */
-    function workflow(runner, steps, extra = {}, job = {}) {
+    /** @param {string | string[] | Record<string, unknown>} runner @param {object[]} steps @param {Record<string, unknown>} [extra] @param {Record<string, unknown>} [job] @param {string} [name] */
+    function workflow(runner, steps, extra = {}, job = {}, name = "tools") {
+      const file = `.github/workflows/${name}.yml`;
       track(
         file,
         JSON.stringify({
@@ -801,6 +826,7 @@ await test(
           jobs: { tools: { "runs-on": runner, ...job, steps } },
         }),
       );
+      return file;
     }
     const curl = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
     const wget = "wget https://example.org/x86_64/tool";
@@ -809,7 +835,7 @@ await test(
     const switched = `case "$(uname -m)" in\n  x86_64) ${curl} ;;\n  aarch64) ${arm} ;;\nesac`;
     const x86Url = "https://example.org/tool-linux-amd64.tar.gz";
     const otherUrl = "https://example.org/tool";
-    for (const command of [
+    const rejected = [
       curl,
       wget,
       "curl https://example.org/${{ env.VERSION }}/tool_linux_amd64.zip",
@@ -832,43 +858,70 @@ await test(
       docker,
       `sudo ${docker}`,
       "docker build --platform=linux/amd64 .",
-    ]) {
-      workflow(labels, [{ run: switched }, { run: command }]);
-      assert.match(run(1), /tools\.yml: tools step 2:.*home-linux-isolated/);
-    }
+    ].map((command, i) => ({
+      file: workflow(labels, [{ run: switched }, { run: command }], {}, {}, `tools-${i}`),
+      step: "tools step 2",
+    }));
     // Object runs-on { group, labels } and workflow/job/step env precedence.
-    workflow({ group: "home", labels }, [{ run: 'curl "$URL"' }], {
-      env: { URL: "https://example.org/tool-amd64" },
-    });
-    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
+    rejected.push(
+      {
+        file: workflow(
+          { group: "home", labels },
+          [{ run: 'curl "$URL"' }],
+          { env: { URL: x86Url } },
+          {},
+          "tools-group",
+        ),
+        step: "tools step 1",
+      },
+      {
+        file: workflow(
+          labels,
+          [{ run: 'curl "$URL"' }],
+          { env: { URL: otherUrl } },
+          { env: { URL: x86Url } },
+          "tools-job-env",
+        ),
+        step: "tools step 1",
+      },
+      {
+        file: workflow(
+          labels,
+          [{ env: { ARCH: "${{ runner.arch }}" }, run: curl }],
+          {},
+          {},
+          "tools-runner-arch",
+        ),
+        step: "tools step 1",
+      },
+      {
+        file: workflow(
+          labels,
+          [{ env: { URL: x86Url }, run: 'wget "$URL"' }],
+          {},
+          {},
+          "tools-step-env",
+        ),
+        step: "tools step 1",
+      },
+      { file: workflow(mixed, [{ run: curl }], {}, {}, "tools-mixed"), step: "tools step 1" },
+    );
+    assertArchitectureRejections(fixture, rejected);
+
     workflow(
       labels,
       [{ run: 'curl "$URL"' }],
       { env: { URL: x86Url } },
       { env: { URL: otherUrl } },
+      "tools-job-env",
     );
-    run(0);
-    workflow(
-      labels,
-      [{ run: 'curl "$URL"' }],
-      { env: { URL: otherUrl } },
-      { env: { URL: x86Url } },
-    );
-    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
     workflow(
       labels,
       [{ env: { URL: "${{ env.TARGET }}" }, run: 'curl "$URL"' }],
       { env: { TARGET: x86Url } },
       { env: { URL: x86Url, TARGET: otherUrl } },
+      "tools-step-env",
     );
-    run(0);
-
-    workflow(labels, [{ env: { ARCH: "${{ runner.arch }}" }, run: curl }]);
-    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
-    workflow(labels, [{ env: { URL: "https://example.org/tool-amd64" }, run: 'wget "$URL"' }]);
-    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
-    workflow(mixed, [{ run: curl }]);
-    assert.match(run(1), /tools\.yml: tools step 1:.*home-linux-isolated/);
     workflow(labels, [
       { run: switched },
       { run: `if [ "$(dpkg --print-architecture)" = amd64 ]; then ${wget}; else ${arm}; fi` },
@@ -897,11 +950,11 @@ await test(
       { run: "docker buildx build --platform linux/amd64,linux/arm64 ." },
       { run: "curl https://example.org/tool && echo amd64" },
     ]);
-    run(0);
-    for (const runner of [[...labels, "X64"], [...labels, "ARM64"], "ubuntu-latest"]) {
-      workflow(runner, [{ run: curl }, { run: docker }]);
-      run(0);
+    const pinned = [[...labels, "X64"], [...labels, "ARM64"], "ubuntu-latest"];
+    for (const [i, runner] of pinned.entries()) {
+      workflow(runner, [{ run: curl }, { run: docker }], {}, {}, `tools-pinned-${i}`);
     }
+    run(0);
   },
 );
 
@@ -909,14 +962,16 @@ await test(
   "home runner checks direct wrappers, URL interpolation, guards, composite actions, and case globs",
   options,
   (t) => {
-    const { track, run } = checkout(t);
+    const fixture = checkout(t);
+    const { track, run } = fixture;
     track("AGENTS.md", link);
     track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
-    const file = ".github/workflows/advanced.yml";
     const labels = ["self-hosted", "Linux", "home-linux-isolated"];
-    /** @param {object[]} steps */
-    const workflow = (steps) => {
+    /** @param {object[]} steps @param {string} [name] */
+    const workflow = (steps, name = "advanced") => {
+      const file = `.github/workflows/${name}.yml`;
       track(file, JSON.stringify({ on: "push", jobs: { adv: { "runs-on": labels, steps } } }));
+      return file;
     };
     const curl = "curl -fsSL https://example.org/tool-linux-amd64.tar.gz";
     const arm = "curl -fsSL https://example.org/tool-linux-arm64.tar.gz";
@@ -1018,20 +1073,20 @@ await test(
         run: 'if [ -f flag ]; then plat=linux/amd64; else plat=linux/arm64; fi; opt="--platform=$plat"; docker build "$opt" .',
       },
     ];
-    for (const step of failingSteps) {
-      workflow([step]);
-      assert.match(run(1), /advanced\.yml: adv step 1:.*home-linux-isolated/, JSON.stringify(step));
-    }
-
     track(
       ".github/actions/fetch/action.yml",
       `name: Fetch tool\ndescription: Test fixture\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: ${curl}\n`,
     );
-    workflow([{ uses: "./.github/actions/fetch" }]);
-    assert.match(
-      run(1),
-      /advanced\.yml: adv step 1 -> \.github\/actions\/fetch\/action\.yml step 1:.*home-linux-isolated/,
-    );
+    assertArchitectureRejections(fixture, [
+      ...failingSteps.map((step, i) => ({
+        file: workflow([step], `advanced-${i}`),
+        step: "adv step 1",
+      })),
+      {
+        file: workflow([{ uses: "./.github/actions/fetch" }]),
+        step: "adv step 1 -> .github/actions/fetch/action.yml step 1",
+      },
+    ]);
     // Guarded composite action call passes.
     workflow([{ if: "success() && runner.arch == 'X64'", uses: "./.github/actions/fetch" }]);
     run(0);
@@ -1117,36 +1172,50 @@ await test(
   "home runner checks only Bash and sh using step, job, and workflow shell precedence",
   options,
   (t) => {
-    const { track, run } = checkout(t);
+    const fixture = checkout(t);
+    const { track, run } = fixture;
     track("AGENTS.md", link);
     track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
-    const file = ".github/workflows/shells.yml";
     const labels = ["self-hosted", "Linux", "home-linux-isolated"];
     const python = "if True:\n    print('ok')\n";
     const bash = "curl https://example.org/tool-amd64";
-    /** @param {object} tools */
-    function workflow(tools) {
+    /** @param {string} name @param {Record<string, object>} jobs */
+    function workflow(name, jobs) {
+      const file = `.github/workflows/${name}.yml`;
       track(
         file,
         JSON.stringify({
           on: "push",
           defaults: { run: { shell: "python" } },
-          jobs: {
-            tools: { "runs-on": labels, ...tools },
-          },
+          jobs: Object.fromEntries(
+            Object.entries(jobs).map(([id, job]) => [id, { "runs-on": labels, ...job }]),
+          ),
         }),
       );
+      return file;
     }
-    workflow({ steps: [{ run: python }, { run: python, shell: "python" }] });
+    workflow("shells", {
+      workflowDefault: { steps: [{ run: python }, { run: python, shell: "python" }] },
+      stepOverride: {
+        defaults: { run: { shell: "bash" } },
+        steps: [{ run: python, shell: "python" }],
+      },
+    });
     run(0);
-    workflow({ defaults: { run: { shell: "bash" } }, steps: [{ run: python, shell: "python" }] });
-    run(0);
-    workflow({ defaults: { run: { shell: "bash" } }, steps: [{ run: bash }] });
-    assert.match(run(1), /shells\.yml: tools step 1:.*home-linux-isolated/);
-    for (const shell of ["/bin/bash -e {0}", "/bin/sh -e {0}"]) {
-      workflow({ steps: [{ run: bash, shell }] });
-      assert.match(run(1), /shells\.yml: tools step 1:.*home-linux-isolated/);
-    }
+    assertArchitectureRejections(fixture, [
+      {
+        file: workflow("shells-job-default", {
+          tools: { defaults: { run: { shell: "bash" } }, steps: [{ run: bash }] },
+        }),
+        step: "tools step 1",
+      },
+      ...["bash", "sh"].map((shell) => ({
+        file: workflow(`shells-${shell}`, {
+          tools: { steps: [{ run: bash, shell: `/bin/${shell} -e {0}` }] },
+        }),
+        step: "tools step 1",
+      })),
+    ]);
   },
 );
 
@@ -1154,14 +1223,19 @@ await test(
   "home runner tracks scalar shell values across declarations, case continuations, and process scopes",
   options,
   (t) => {
-    const { cwd, track, run } = checkout(t);
+    const fixture = checkout(t);
+    const { track, run } = fixture;
     track("AGENTS.md", link);
     track(".github/actionlint.yaml", "self-hosted-runner:\n  labels: [home-linux-isolated]\n");
     const labels = ["self-hosted", "Linux", "home-linux-isolated"];
     /** @param {object[]} steps @param {string} [name] */
     function workflow(steps, name = "values") {
       const file = `.github/workflows/${name}.yml`;
-      track(file, JSON.stringify({ on: "push", jobs: { tools: { "runs-on": labels, steps } } }));
+      const env = { ARCH: "amd64", PLATFORM: "arm64", URL: "https://example.org/tool-amd64" };
+      track(
+        file,
+        JSON.stringify({ on: "push", env, jobs: { tools: { "runs-on": labels, steps } } }),
+      );
       return file;
     }
     const x86 = "https://example.org/tool-amd64";
@@ -1171,6 +1245,8 @@ await test(
     const rejected = [
       ...["declare", "typeset"].map((decl) => ({ run: `${decl} url=${x86}\n${download}` })),
       { run: `fetch() { local url=${x86}; ${download}; }\nfetch` },
+      { run: `fetch() { local url=${x86}; local -p url; ${download}; }\nfetch` },
+      { run: `url=${x86}\nfetch() { local url+="$url"; ${download}; }\nfetch` },
       { run: `url=${arm}\nfetch() { url=${x86}; }\nfetch\n${download}` },
       { run: `case "$(uname -m)" in aarch64) : ;& x86_64) curl ${x86} ;; esac` },
       { run: `case "$(uname -m)" in aarch64) : ;;& x86_64) : ;; a*) curl ${x86} ;; esac` },
@@ -1178,7 +1254,9 @@ await test(
       {
         run: `url=${arm}\ncase "$MODE" in prime) url=${x86} ;;& skip) : ;; p*) ${download} ;; esac`,
       },
-      { run: `case "$(uname -m)" in [[:upper:]]*) : ;; *) curl ${x86} ;; esac` },
+      ...["[[:upper:]]*", "[[:upper:]_]*", "[[:upper:][:digit:]]*"].map((pattern) => ({
+        run: `case "$(uname -m)" in ${pattern}) : ;; *) curl ${x86} ;; esac`,
+      })),
       { run: `url=https://example.org/tool-\nurl+=amd64\n${download}` },
       {
         run: `url=https://example.org/tool-\nif test -f flag; then arch=amd64; else arch=arm64; fi\nurl+="$arch"\n${download}`,
@@ -1189,36 +1267,39 @@ await test(
       ...[
         `(url=${arm})`,
         `echo "$(url=${arm}; printf %s "$url")"`,
+        `echo "$(( $(url=${arm}; printf '%s' 1) + 1 ))"`,
         `cat <(url=${arm}; printf %s "$url")`,
         `{ url=${arm}; printf %s "$url"; } | cat`,
+        `coproc { url=${arm}; printf '%s' "$url"; }`,
         `while test -f pending; do url=${arm}; done`,
         `for item in *.tar; do url=${arm}; echo "$item"; done`,
         `test -f flag && url=${arm}`,
         `test -f flag || url=${arm}`,
       ].map((line) => ({ run: `url=${x86}\n${line}\n${download}` })),
+      { run: `url=${arm}\nfor _ in 1 2; do ${download}; url=${x86}; done` },
+      { run: `url=${arm}\nuntil test -f done; do ${download}; url=${x86}; done` },
       { run: `if test "$ARCH" = aarch64; ${guard}`, env: { ARCH: "$(uname -m)" } },
       { run: `ARCH='$(uname -m)'\nif test "$ARCH" = aarch64; ${guard}` },
       { run: "curl 'https://example.org/tool-${{ env.ARCH }}'", env: { ARCH: "amd64" } },
+      { run: "curl $'https://example.org/tool-${{ env.ARCH }}\\x36\\x34'", env: { ARCH: "amd" } },
+      {
+        run: 'curl "https://example.org/tool-${{ env.ARCH }}"\necho "`printf %s \'\\$ and a long literal printed from a backtick substitution\'`"',
+      },
+      { run: 'curl "$URL"', env: { URL: "${{ env.URL }}" } },
       {
         run: 'curl "$URL"',
-        env: {
-          URL: "https://example.org/tool-${{ env.ALIAS }}",
-          ALIAS: "${{ env.ARCH }}",
-          ARCH: "amd64",
-        },
+        env: { URL: "https://example.org/tool-${{ env.ARCH }}", ARCH: "arm64" },
       },
-      { run: 'curl "https://example.org/tool-${ARCH-amd64}"' },
+      { run: 'curl "https://example.org/tool-${MISSING_ARCH-amd64}"' },
       { run: 'curl "https://example.org/tool-${ARCH:-amd64}"', env: { ARCH: "" } },
     ];
-    const files = rejected.map((step, i) => workflow([step], `values-${i}`));
-    const log = run(1);
-    for (const [i, file] of files.entries()) {
-      assert.ok(
-        log.includes(`${file}: tools step 1: home-linux-isolated`),
-        JSON.stringify(rejected[i]),
-      );
-      rmSync(join(cwd, file));
-    }
+    assertArchitectureRejections(
+      fixture,
+      rejected.map((step, i) => ({
+        file: workflow([step], `values-${i}`),
+        step: "tools step 1",
+      })),
+    );
 
     workflow([
       {
@@ -1226,6 +1307,12 @@ await test(
       },
       {
         run: `url=${arm}\nfetch() { declare url=${x86}; printf '%s\\n' "$url"; }\nfetch\n${download}`,
+      },
+      ...["declare", "typeset"].map((decl) => ({
+        run: `url=${x86}\nfetch() { ${decl} url; curl "\${url:-${arm}}"; }\nfetch\nprintf '%s\\n' "$url"`,
+      })),
+      {
+        run: `url=${x86}/\nfetch() { local url+=${arm}; ${download}; }\nfetch\nprintf '%s\\n' "$url"`,
       },
       {
         run: `case "$(uname -m)" in aarch64) url=https://example.org/ ;& x86_64) url+=tool-arm64 ;; esac\n${download}`,
@@ -1238,11 +1325,11 @@ await test(
       },
       {
         run: `if test "$ARCH" = ARM64; ${guard}`,
-        env: { ARCH: "${{ env.PLATFORM }}", PLATFORM: "${{ runner.arch }}" },
+        env: { ARCH: "${{ runner.arch }}" },
       },
       {
         run: 'curl "$URL"',
-        env: { URL: "https://example.org/${{ env.CYCLE }}", CYCLE: "${{ env.URL }}" },
+        env: { URL: "https://example.org/tool-${{ env.PLATFORM }}", PLATFORM: "amd64" },
       },
       { run: 'curl "https://example.org/tool-${ARCH-amd64}"', env: { ARCH: "" } },
       {
@@ -1292,14 +1379,25 @@ await test(
     const workflow =
       "on: push\nconcurrency:\n  group: npm-version\n  cancel-in-progress: false\n  queue: max\n" +
       "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    const canary = ".github/workflows/pi-canary.yml";
+    const canaryWorkflow =
+      "on: workflow_dispatch\nconcurrency:\n  group: pi-release-canary\n  cancel-in-progress: false\n  queue: max\n" +
+      "jobs:\n  qualify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    track(canary, canaryWorkflow);
     track(version, workflow);
     run(0);
     track(version, workflow.replace("  cancel-in-progress: false\n", ""));
     run(0);
     track(version, workflow.replace("queue: max", "queue: typo"));
-    assert.match(run(1), /unexpected key "queue" for "concurrency" section/);
+    track(canary, canaryWorkflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
+    const invalidVersion = run(1);
+    assert.match(invalidVersion, /npm-version\.yml:.*unexpected key "queue"/);
+    assert.match(invalidVersion, /pi-canary\.yml:.*unexpected key "queue"/);
     track(version, workflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
-    assert.match(run(1), /unexpected key "queue" for "concurrency" section/);
+    track(canary, canaryWorkflow.replace("queue: max", "queue: typo"));
+    const invalidCanary = run(1);
+    assert.match(invalidCanary, /npm-version\.yml:.*unexpected key "queue"/);
+    assert.match(invalidCanary, /pi-canary\.yml:.*unexpected key "queue"/);
     track(
       version,
       workflow.replace(
@@ -1307,21 +1405,11 @@ await test(
         "    concurrency:\n      group: job\n      queue: typo\n    steps:",
       ),
     );
-    assert.match(run(1), /unexpected key "queue" for "concurrency" section/);
-    track(version, workflow);
-    const canary = ".github/workflows/pi-canary.yml";
-    const canaryWorkflow =
-      "on: workflow_dispatch\nconcurrency:\n  group: pi-release-canary\n  cancel-in-progress: false\n  queue: max\n" +
-      "jobs:\n  qualify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
-    track(canary, canaryWorkflow);
-    run(0);
-    track(canary, canaryWorkflow.replace("queue: max", "queue: typo"));
-    assert.match(run(1), /unexpected key "queue" for "concurrency" section/);
-    track(canary, canaryWorkflow.replace("cancel-in-progress: false", "cancel-in-progress: true"));
-    assert.match(run(1), /unexpected key "queue" for "concurrency" section/);
     track(canary, canaryWorkflow);
     track(".github/workflows/ci.yaml", workflow);
-    assert.match(run(1), /ci\.yaml:.*unexpected key "queue"/);
+    const unrelated = run(1);
+    assert.match(unrelated, /npm-version\.yml:.*unexpected key "queue"/);
+    assert.match(unrelated, /ci\.yaml:.*unexpected key "queue"/);
   },
 );
 
@@ -1341,19 +1429,20 @@ await test(
       env: hermeticEnv(),
     });
     execFileSync("git", ["add", "native/Cargo.lock"], { cwd });
+    track("tools/unused.py", "import sys\n");
+    track("tools/format.py", "value=1\n");
     const both = run(1);
     assert.match(both, /cargo fmt/);
     assert.match(both, /unused variable/);
+    assert.match(both, /F401/);
+    assert.match(both, /would be reformatted/i);
 
     track("native/lib/src/lib.rs", "pub fn example() {}\n");
+    track("tools/unused.py", 'import sys\n\nsys.stdout.write("ok")\n');
+    track("tools/format.py", "value = 1\n");
     track("native/lib/Cargo.toml", `${manifest}[lints.cargo]\nnonexistent_lint = "deny"\n`);
     assert.match(run(1), /warnings are denied by `build.warnings`/);
     track("native/lib/Cargo.toml", manifest);
-    track("tools/example.py", "import sys\n");
-    assert.match(run(1), /F401/);
-    track("tools/example.py", "value=1\n");
-    assert.match(run(1), /would be reformatted/i);
-    track("tools/example.py", "value = 1\n");
     const log = run(0);
     assert.deepEqual(log.match(/^\$ cargo fmt .*$/gm), ["$ cargo fmt --all --check"]);
     assert.deepEqual(log.match(/^\$ cargo clippy .*$/gm), [
@@ -1366,7 +1455,7 @@ await test(
   "baseline drains piped output over a pipe buffer before exiting on a failed check",
   options,
   async (t) => {
-    const { cwd, track } = checkout(t);
+    const { cwd, stage, track } = checkout(t);
     track("AGENTS.md", link);
     track("tools/example.py", "value = 1\n");
     const bin = join(cwd, "bin");
@@ -1384,6 +1473,7 @@ process.exitCode = 1;
 `,
     );
     chmodSync(fakeRuff, 0o755);
+    stage();
     const result = await spawnCapture(process.execPath, [script], {
       cwd,
       env: hermeticEnv({ RUFF: fakeRuff }),
