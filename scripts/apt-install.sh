@@ -8,9 +8,10 @@ fi
 
 systemd_root="${PI_APT_SYSTEMD_ROOT:-/run/systemd/system}"
 lock_root="${PI_APT_LOCK_ROOT:-}"
+lock_root="${lock_root%/}"
 
 all_packages_installed() {
-  local pkg output line seen=0
+  local LC_ALL=C pkg output line seen=0
   for pkg in "$@"; do
     if [[ ! "$pkg" =~ ^[a-z0-9][a-z0-9+.-]+$ || "$pkg" == *.deb ]]; then
       return 1
@@ -26,6 +27,11 @@ all_packages_installed() {
     fi
   done <<< "$output"
   [ "$seen" -eq 1 ]
+}
+
+is_ascii_codename() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z]+$ ]]
 }
 
 if [ -z "$lock_root" ] && command -v dpkg-query >/dev/null 2>&1 && all_packages_installed "$@"; then
@@ -57,31 +63,80 @@ locks = [
 fds = []
 try:
     for rel in locks:
-        path = f"{root}{rel}" if root else rel
+        path = os.path.join(root, rel.lstrip("/")) if root else rel
         if not os.path.isdir(os.path.dirname(path)):
             continue
         fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o640)
         fds.append(fd)
-        fcntl.lockf(fd, fcntl.LOCK_EX)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.stderr.write(f"Waiting for APT/dpkg lock: {path}\n")
+            sys.stderr.flush()
+            fcntl.lockf(fd, fcntl.LOCK_EX)
 finally:
     for fd in fds:
         os.close(fd)
 PY
 
 sudo rm -f "${lock_root}/etc/apt/sources.list.d/google-chrome.sources"
-sources="${lock_root}/etc/apt/sources.list.d/ubuntu.sources"
+sources_dir="${lock_root}/etc/apt/sources.list.d"
+sources="${sources_dir}/ubuntu.sources"
 # Affected GitHub-hosted images update only the Microsoft feed when their Ubuntu source is empty.
 # https://github.com/actions/runner-images/issues/15501
 if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" && ! -s "$sources" ]]; then
-  # shellcheck source=/dev/null
-  source "${lock_root}/etc/os-release"
+  os_release=""
+  if [ -f "${lock_root}/etc/os-release" ] && [ -r "${lock_root}/etc/os-release" ]; then
+    os_release="${lock_root}/etc/os-release"
+  elif [ -f "${lock_root}/usr/lib/os-release" ] && [ -r "${lock_root}/usr/lib/os-release" ]; then
+    os_release="${lock_root}/usr/lib/os-release"
+  fi
+  ID=""
+  VERSION_CODENAME=""
+  PRETTY_NAME="unknown"
+  if [ -n "$os_release" ]; then
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+      case "$key" in
+        ID|VERSION_CODENAME|PRETTY_NAME)
+          value="${value%$'\r'}"
+          case "$value" in
+            \"*\")
+              value="${value#\"}"
+              value="${value%\"}"
+              ;;
+            \'*\')
+              value="${value#\'}"
+              value="${value%\'}"
+              ;;
+          esac
+          case "$key" in
+            ID) ID="$value" ;;
+            VERSION_CODENAME) VERSION_CODENAME="$value" ;;
+            PRETTY_NAME) PRETTY_NAME="$value" ;;
+          esac
+          ;;
+      esac
+    done < "$os_release"
+  fi
   architecture="$(dpkg --print-architecture)"
-  if [[ "$ID" != "ubuntu" || ! "${VERSION_CODENAME:-}" =~ ^[a-z]+$ || "$architecture" != "amd64" ]]; then
-    echo "Cannot restore the Ubuntu archive for this runner: $PRETTY_NAME ($architecture)." >&2
+  if [[ "$ID" != "ubuntu" || "$architecture" != "amd64" ]] || ! is_ascii_codename "$VERSION_CODENAME"; then
+    echo "Cannot restore the Ubuntu archive for this runner: ${PRETTY_NAME:-unknown} ($architecture)." >&2
     exit 1
   fi
   echo "Restoring missing Ubuntu APT sources for $VERSION_CODENAME from Canonical."
-  sudo tee "$sources" >/dev/null <<EOF
+  tmp_sources=""
+  cleanup_tmp_sources() {
+    if [ -n "$tmp_sources" ]; then
+      sudo rm -f -- "$tmp_sources" || true
+    fi
+  }
+  trap cleanup_tmp_sources EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  sudo install -d -m 0755 -- "$sources_dir"
+  tmp_sources="$(sudo mktemp "${sources_dir}/ubuntu.sources.XXXXXX")"
+  sudo tee -- "$tmp_sources" >/dev/null <<EOF
 Types: deb
 URIs: https://archive.ubuntu.com/ubuntu/
 Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-backports
@@ -94,9 +149,16 @@ Suites: $VERSION_CODENAME-security
 Components: main restricted universe multiverse
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
+  sudo chmod -- 0644 "$tmp_sources"
+  sudo mv -f -- "$tmp_sources" "$sources"
+  tmp_sources=""
+  trap - EXIT INT TERM HUP
 fi
 
-if ! sudo apt-get -o Acquire::Retries=3 install -y "$@"; then
+install_rc=0
+sudo apt-get -o Acquire::Retries=3 install -y "$@" || install_rc=$?
+if [ "$install_rc" -ne 0 ]; then
+  printf 'apt-install: initial install failed (exit %d); refreshing package lists and retrying\n' "$install_rc" >&2
   sudo apt-get -o Acquire::Retries=3 update --error-on=any
   sudo apt-get -o Acquire::Retries=3 install -y "$@"
 fi

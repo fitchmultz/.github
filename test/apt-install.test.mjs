@@ -3,20 +3,36 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const script = fileURLToPath(new URL("../scripts/apt-install.sh", import.meta.url));
 
-/** @param {import("node:test").TestContext} t @param {{systemd?:boolean,hosted?:boolean,updateStatus?:number,useLockRoot?:boolean,installed?:Record<string,string>|null,installFailures?:number}} [options] */
+/**
+ * @param {import("node:test").TestContext} t
+ * @param {{
+ *   systemd?: boolean,
+ *   hosted?: boolean,
+ *   updateStatus?: number,
+ *   useLockRoot?: boolean,
+ *   lockRootTrailingSlash?: boolean,
+ *   installed?: Record<string, string> | null,
+ *   installFailures?: number,
+ *   extraEnv?: Record<string, string>,
+ * }} [options]
+ */
 function harness(
   t,
   {
@@ -24,8 +40,10 @@ function harness(
     hosted = false,
     updateStatus = 0,
     useLockRoot = true,
+    lockRootTrailingSlash = false,
     installed = null,
     installFailures = 0,
+    extraEnv = {},
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "pi-apt-install-"));
@@ -39,6 +57,8 @@ function harness(
     encoding: "utf8",
     env: { PATH: "/usr/bin:/bin" },
   });
+  assert.equal(realPythonResult.error, undefined, "python3 lookup failed");
+  assert.equal(realPythonResult.status, 0, "python3 is required for apt-install tests");
   const realPython = realPythonResult.stdout.trim();
   assert.ok(realPython !== "", "python3 is required for apt-install tests");
   mkdirSync(bin, { recursive: true });
@@ -52,9 +72,11 @@ function harness(
   }
   const chromeSource = join(lockRoot, "etc/apt/sources.list.d/google-chrome.sources");
   const ubuntuSource = join(lockRoot, "etc/apt/sources.list.d/ubuntu.sources");
+  const osReleasePath = join(lockRoot, "etc/os-release");
+  const usrLibOsReleasePath = join(lockRoot, "usr/lib/os-release");
   writeFileSync(chromeSource, "stale\n");
   writeFileSync(
-    join(lockRoot, "etc/os-release"),
+    osReleasePath,
     'ID=ubuntu\nVERSION_CODENAME=resolute\nPRETTY_NAME="Ubuntu 26.04"\n',
   );
   if (systemd) {
@@ -131,30 +153,63 @@ exit "$rc"`,
     );
   }
 
+  /** @type {Record<string, string>} */
   const env = {
     PATH: `${bin}:/usr/bin:/bin`,
     HOME: root,
     PI_APT_SYSTEMD_ROOT: systemdRoot,
     RUNNER_ENVIRONMENT: hosted ? "github-hosted" : "self-hosted",
-    ...(useLockRoot ? { PI_APT_LOCK_ROOT: lockRoot } : {}),
+    ...(useLockRoot ? { PI_APT_LOCK_ROOT: lockRootTrailingSlash ? `${lockRoot}/` : lockRoot } : {}),
+    ...extraEnv,
   };
 
   return {
+    root,
     realPython,
     env,
     lockRoot,
     chromeSource,
     ubuntuSource,
+    osReleasePath,
+    usrLibOsReleasePath,
     log,
     /** @param {...string} packages */
     run: (...packages) => spawnSync("bash", [script, ...packages], { encoding: "utf8", env }),
+    /** @param {string} mask @param {...string} packages */
+    runWithUmask: (mask, ...packages) =>
+      spawnSync(
+        "bash",
+        ["-c", 'umask "$1"; shift; exec bash "$@"', "_", mask, script, ...packages],
+        {
+          encoding: "utf8",
+          env,
+        },
+      ),
     events: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []),
     dpkgQueries: () =>
       existsSync(dpkgLog) ? readFileSync(dpkgLog, "utf8").trim().split("\n") : [],
   };
 }
 
-await test("stops apt timers, waits on units and kernel locks once, then runs update and install", (t) => {
+/** @param {import("node:stream").Readable} stream */
+async function drainStream(stream) {
+  let text = "";
+  stream.setEncoding("utf8");
+  for await (const chunk of stream) {
+    text += String(chunk);
+  }
+  return text;
+}
+
+await test("exits with usage error when invoked without package arguments", (t) => {
+  const h = harness(t);
+  const result = h.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^Usage: .* <package>\.\.\.\n$/);
+  assert.deepEqual(h.events(), []);
+});
+
+await test("stops apt timers, waits on units and kernel locks once, then runs apt-get install", (t) => {
   const h = harness(t);
   const result = h.run("fd-find", "ripgrep");
   assert.equal(result.status, 0, result.stderr);
@@ -168,7 +223,7 @@ await test("stops apt timers, waits on units and kernel locks once, then runs up
 });
 
 await test("restores a missing hosted Ubuntu archive once before installing the requested extras", (t) => {
-  const h = harness(t, { systemd: false, hosted: true });
+  const h = harness(t, { systemd: false, hosted: true, lockRootTrailingSlash: true });
   const result = h.run("zstd", "jq", "librsvg2-bin");
   assert.equal(result.status, 0, result.stderr);
   const sources = readFileSync(h.ubuntuSource, "utf8");
@@ -187,6 +242,15 @@ await test("restores a missing hosted Ubuntu archive once before installing the 
   assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd jq librsvg2-bin"]);
 });
 
+await test("preserves an empty ubuntu.sources file on self-hosted runners", (t) => {
+  const h = harness(t, { systemd: false, hosted: false });
+  writeFileSync(h.ubuntuSource, "");
+  const result = h.run("zstd");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(h.ubuntuSource, "utf8"), "");
+  assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd"]);
+});
+
 await test("preserves a healthy source and aborts the retry on an index error", (t) => {
   const h = harness(t, { systemd: false, hosted: true, updateStatus: 100, installFailures: 1 });
   const existing =
@@ -194,6 +258,10 @@ await test("preserves a healthy source and aborts the retry on an index error", 
   writeFileSync(h.ubuntuSource, existing);
   const result = h.run("zstd");
   assert.equal(result.status, 100, result.stderr);
+  assert.match(
+    result.stderr,
+    /apt-install: initial install failed \(exit 100\); refreshing package lists and retrying\n/,
+  );
   assert.equal(readFileSync(h.ubuntuSource, "utf8"), existing);
   assert.deepEqual(h.events(), [
     "apt-get -o Acquire::Retries=3 install -y zstd",
@@ -201,15 +269,20 @@ await test("preserves a healthy source and aborts the retry on an index error", 
   ]);
 });
 
-await test("installs against existing lists and updates only after an install failure", (t) => {
+await test("installs against existing lists and updates only after an install failure with stderr retry log", (t) => {
   const h = harness(t, { systemd: false });
   const result = h.run("zstd", "jq");
   assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /initial install failed/);
   assert.deepEqual(h.events(), ["apt-get -o Acquire::Retries=3 install -y zstd jq"]);
 
   const retried = harness(t, { systemd: false, installFailures: 1 });
   const retriedResult = retried.run("zstd", "jq");
   assert.equal(retriedResult.status, 0, retriedResult.stderr);
+  assert.match(
+    retriedResult.stderr,
+    /apt-install: initial install failed \(exit 100\); refreshing package lists and retrying\n/,
+  );
   assert.deepEqual(retried.events(), [
     "apt-get -o Acquire::Retries=3 install -y zstd jq",
     "apt-get -o Acquire::Retries=3 update --error-on=any",
@@ -219,6 +292,10 @@ await test("installs against existing lists and updates only after an install fa
   const exhausted = harness(t, { systemd: false, installFailures: 2 });
   const exhaustedResult = exhausted.run("zstd", "jq");
   assert.equal(exhaustedResult.status, 100, exhaustedResult.stderr);
+  assert.match(
+    exhaustedResult.stderr,
+    /apt-install: initial install failed \(exit 100\); refreshing package lists and retrying\n/,
+  );
   assert.deepEqual(exhausted.events(), [
     "apt-get -o Acquire::Retries=3 install -y zstd jq",
     "apt-get -o Acquire::Retries=3 update --error-on=any",
@@ -226,8 +303,131 @@ await test("installs against existing lists and updates only after an install fa
   ]);
 });
 
-await test("blocks on an active dpkg lock before repairing an empty hosted Ubuntu source", async (t) => {
+await test("parses os-release safely without executing commands and supports /usr/lib/os-release fallback", (t) => {
+  const nonUbuntu = harness(t, { systemd: false, hosted: true });
+  writeFileSync(
+    nonUbuntu.osReleasePath,
+    'ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME="Debian GNU/Linux 13"\n',
+  );
+  const nonUbuntuResult = nonUbuntu.run("zstd");
+  assert.equal(nonUbuntuResult.status, 1);
+  assert.match(
+    nonUbuntuResult.stderr,
+    /Cannot restore the Ubuntu archive for this runner: Debian GNU\/Linux 13 \(amd64\)\./,
+  );
+  assert.equal(existsSync(nonUbuntu.ubuntuSource), false);
+  assert.deepEqual(nonUbuntu.events(), []);
+
+  const incomplete = harness(t, { systemd: false, hosted: true });
+  writeFileSync(incomplete.osReleasePath, "NAME=Minimal\n");
+  const incompleteResult = incomplete.run("zstd");
+  assert.equal(incompleteResult.status, 1);
+  assert.doesNotMatch(incompleteResult.stderr, /unbound variable/i);
+  assert.match(
+    incompleteResult.stderr,
+    /Cannot restore the Ubuntu archive for this runner: unknown \(amd64\)\./,
+  );
+  assert.deepEqual(incomplete.events(), []);
+
+  const missing = harness(t, { systemd: false, hosted: true });
+  rmSync(missing.osReleasePath);
+  const missingResult = missing.run("zstd");
+  assert.equal(missingResult.status, 1);
+  assert.doesNotMatch(missingResult.stderr, /unbound variable/i);
+  assert.match(
+    missingResult.stderr,
+    /Cannot restore the Ubuntu archive for this runner: unknown \(amd64\)\./,
+  );
+
+  const injected = harness(t, { systemd: false, hosted: true });
+  const marker = join(injected.root, "pwned");
+  writeFileSync(
+    injected.osReleasePath,
+    `ID=ubuntu\nVERSION_CODENAME=$(touch "${marker}")\nPRETTY_NAME="$(touch "${marker}")"\n$(touch "${marker}")=1\n`,
+  );
+  const injectedResult = injected.run("zstd");
+  assert.equal(injectedResult.status, 1);
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(injected.events(), []);
+
+  const fallback = harness(t, { systemd: false, hosted: true });
+  rmSync(fallback.osReleasePath);
+  mkdirSync(dirname(fallback.usrLibOsReleasePath), { recursive: true });
+  writeFileSync(
+    fallback.usrLibOsReleasePath,
+    "ID='ubuntu'\nVERSION_CODENAME='noble'\nPRETTY_NAME='Ubuntu 24.04'",
+  );
+  const fallbackResult = fallback.run("zstd");
+  assert.equal(fallbackResult.status, 0, fallbackResult.stderr);
+  assert.match(
+    readFileSync(fallback.ubuntuSource, "utf8"),
+    /Suites: noble noble-updates noble-backports/,
+  );
+});
+
+await test("atomically replaces a symlinked ubuntu.sources with mode 0644 even under umask 077", (t) => {
   const h = harness(t, { systemd: false, hosted: true });
+  const victim = join(h.root, "victim.txt");
+  writeFileSync(victim, "");
+  rmSync(dirname(h.ubuntuSource), { recursive: true, force: true });
+  mkdirSync(dirname(h.ubuntuSource), { recursive: true, mode: 0o700 });
+  symlinkSync(victim, h.ubuntuSource);
+
+  const result = h.runWithUmask("077", "zstd");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(lstatSync(h.ubuntuSource).isSymbolicLink(), false);
+  assert.equal(lstatSync(h.ubuntuSource).isFile(), true);
+  assert.equal(statSync(h.ubuntuSource).mode & 0o777, 0o644);
+  assert.equal(statSync(dirname(h.ubuntuSource)).mode & 0o777, 0o755);
+  assert.equal(readFileSync(victim, "utf8"), "");
+  assert.deepEqual(readdirSync(dirname(h.ubuntuSource)), ["ubuntu.sources"]);
+});
+
+await test("enforces ASCII-only codename and package regex checks under LC_ALL=en_US.UTF-8", (t) => {
+  const badCodename = harness(t, {
+    systemd: false,
+    hosted: true,
+    extraEnv: { LC_ALL: "en_US.UTF-8" },
+  });
+  writeFileSync(
+    badCodename.osReleasePath,
+    'ID=ubuntu\nVERSION_CODENAME=Resolute\nPRETTY_NAME="Ubuntu 26.04"\n',
+  );
+  const badCodenameResult = badCodename.run("zstd");
+  assert.equal(badCodenameResult.status, 1);
+  assert.match(badCodenameResult.stderr, /Cannot restore the Ubuntu archive/);
+  assert.deepEqual(badCodename.events(), []);
+
+  const upperPkg = harness(t, {
+    systemd: false,
+    useLockRoot: false,
+    installed: { Zstd: "install ok installed" },
+    extraEnv: { LC_ALL: "en_US.UTF-8" },
+  });
+  const upperPkgResult = upperPkg.run("Zstd");
+  assert.equal(upperPkgResult.status, 0, upperPkgResult.stderr);
+  assert.deepEqual(upperPkg.dpkgQueries(), []);
+  assert.deepEqual(upperPkg.events(), [
+    "sudo python3",
+    "sudo rm",
+    "apt-get -o Acquire::Retries=3 install -y Zstd",
+  ]);
+});
+
+await test("refuses to follow a symlinked lock file via O_NOFOLLOW", (t) => {
+  const h = harness(t, { systemd: false });
+  const target = join(h.root, "lock-target");
+  writeFileSync(target, "original\n");
+  symlinkSync(target, join(h.lockRoot, "var/lib/dpkg/lock-frontend"));
+
+  const result = h.run("zstd");
+  assert.notEqual(result.status, 0);
+  assert.equal(readFileSync(target, "utf8"), "original\n");
+  assert.deepEqual(h.events(), []);
+});
+
+await test("blocks on an active dpkg lock, logs wait to stderr, and repairs empty hosted Ubuntu source", async (t) => {
+  const h = harness(t, { systemd: false, hosted: true, lockRootTrailingSlash: true });
   writeFileSync(h.ubuntuSource, "");
   const listsLockFile = join(h.lockRoot, "var/lib/apt/lists/lock");
   const dpkgLockFile = join(h.lockRoot, "var/lib/dpkg/lock-frontend");
@@ -319,15 +519,27 @@ os.close(dpkg_fd)`,
       child.kill("SIGKILL");
     }
   });
+  const childStdoutDone = drainStream(child.stdout);
+  const childStderrDone = drainStream(child.stderr);
   /** @type {Promise<number|null>} */
   const childDone = new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("close", resolve);
   });
 
-  const [holderCode, childCode] = await Promise.all([holderDone, childDone]);
-  assert.equal(holderCode, 0);
-  assert.equal(childCode, 0);
+  const [holderCode, childCode, childStdout, childStderr] = await Promise.all([
+    holderDone,
+    childDone,
+    childStdoutDone,
+    childStderrDone,
+  ]);
+  assert.equal(holderCode, 0, childStderr);
+  assert.equal(childCode, 0, childStderr);
+  assert.match(childStdout, /Restoring missing Ubuntu APT sources for resolute from Canonical\./);
+  assert.ok(
+    childStderr.includes(`Waiting for APT/dpkg lock: ${dpkgLockFile}\n`),
+    `expected lock wait message in stderr, got: ${childStderr}`,
+  );
   assert.match(readFileSync(h.ubuntuSource, "utf8"), /^Types: deb\n/);
   assert.deepEqual(h.events(), [
     "contended holder released",
@@ -350,7 +562,7 @@ await test("skips systemd, locks, sudo, and apt-get when all plain packages are 
   assert.deepEqual(h.events(), []);
 });
 
-await test("falls through to apt-get update and install when a package is missing or not fully installed", (t) => {
+await test("falls through to apt-get install when a package is missing or not fully installed", (t) => {
   const missing = harness(t, {
     systemd: false,
     useLockRoot: false,
