@@ -25,6 +25,58 @@ const hasToolchain =
   existsSync(join(repoRoot, "node_modules/oxfmt/bin/oxfmt")) &&
   existsSync(join(repoRoot, "node_modules/typescript/bin/tsc"));
 
+await test(
+  "raw tsconfig accepts JSONC and rejects JavaScript syntax",
+  { skip: !hasToolchain },
+  async (t) => {
+    const { readRawTsconfig } = await import("../scripts/check-quality.mjs");
+    const fixture = mkdtempSync(join(tmpdir(), "raw-tsconfig-"));
+    t.after(() => rmSync(fixture, { recursive: true, force: true }));
+    const file = join(fixture, "tsconfig.json");
+    writeFileSync(
+      file,
+      [
+        "\uFEFF// TypeScript configuration",
+        "{ /* block comment */",
+        String.raw`  "extends": ["https://example.org/tsconfig.json", "a/*b*/c\"d",],`,
+        '  "__proto__": {"own": true},',
+        '  "values": [-12.5, false, null,],',
+        "} // EOF comment",
+      ].join("\n"),
+    );
+    assert.deepEqual(readRawTsconfig(file), {
+      extends: ["https://example.org/tsconfig.json", 'a/*b*/c"d'],
+      ["__proto__"]: { own: true },
+      values: [-12.5, false, null],
+    });
+    for (const raw of [
+      "[]",
+      '{ "a": }',
+      "{ a: 1 }",
+      '{ "a": foo() }',
+      "{ a }",
+      '{ ["a"]: 1 }',
+      '{ get "a"() {} }',
+      '{ "a"() {} }',
+      "{ ...{} }",
+      '{ "a": [,] }',
+      '{ "a": [...[]] }',
+      '{ "a": (1, 2) }',
+      '{ "a": `template` }',
+      '{ "a": /a/ }',
+      '{ "a": 1n }',
+      '{ "a": -Infinity }',
+      '{ "a": -1e999 }',
+      '{ "a": 0x10 }',
+      "{ 'a': 1 }",
+      '{}); sideEffect(); ({ "a": 1 }',
+    ]) {
+      writeFileSync(file, raw);
+      assert.equal(readRawTsconfig(file), undefined, raw);
+    }
+  },
+);
+
 const baseCompilerOptions = {
   strict: true,
   noUnusedLocals: true,

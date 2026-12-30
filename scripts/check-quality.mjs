@@ -33,12 +33,14 @@ import {
 import { tsCommentViolations } from "./oxlint-ts-comments.mjs";
 
 /** @import { Reporter } from "./common.mjs" */
+/** @import { Expression, ObjectExpression } from "oxc-parser" */
 
 // Node and the compiler can report the same directory through different aliases, for example
 // /private/tmp and /tmp on macOS, so owned paths are compared canonically.
 const automation = realpathSync.native(fileURLToPath(new URL("..", import.meta.url)));
 const root = realpathSync.native(process.cwd());
-const defaultCheckTimeoutMs = 600_000;
+// The configuration job normally takes about one minute, including setup and tests.
+export const defaultCheckTimeoutMs = 300_000;
 const usage =
   "Usage: node scripts/check-quality.mjs [all|check|lint|format:check]\n\n" +
   "Options:\n  -h, --help  Show this help message\n";
@@ -545,28 +547,87 @@ async function effectiveProject(project, output) {
   return { project, roots, options, references, passed: shown.passed };
 }
 
-/**
- * Strips JSONC comments and trailing commas so raw tsconfig files can be inspected.
- * @param {string} file
- * @returns {Record<string, unknown> | undefined}
- */
-function readRawTsconfig(file) {
-  let raw;
-  try {
-    raw = readFileSync(join(root, file), "utf8").replace(/^\uFEFF/, "");
-  } catch {
-    return;
+/** @param {ObjectExpression} node */
+function jsonObject(node) {
+  /** @type {Record<string, unknown>} */
+  const object = {};
+  for (const property of node.properties) {
+    if (
+      property.type !== "Property" ||
+      property.kind !== "init" ||
+      property.computed ||
+      property.shorthand ||
+      property.method ||
+      property.key.type !== "Literal" ||
+      typeof property.key.value !== "string"
+    ) {
+      throw new SyntaxError("Expected a JSON property");
+    }
+    jsonValue(property.key);
+    Object.defineProperty(object, property.key.value, {
+      value: jsonValue(property.value),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
-  const uncommented = raw.replaceAll(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (token) =>
-    token.startsWith('"') ? token : "",
-  );
-  const cleaned = uncommented.replaceAll(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (token) =>
-    token.startsWith('"') ? token : "",
-  );
+  return object;
+}
+
+/** @param {Expression} node @returns {unknown} */
+function jsonValue(node) {
+  if (node.type === "ObjectExpression") {
+    return jsonObject(node);
+  }
+  if (node.type === "ArrayExpression") {
+    return node.elements.map((element) => {
+      if (element === null || element.type === "SpreadElement") {
+        throw new SyntaxError("Expected a JSON array element");
+      }
+      return jsonValue(element);
+    });
+  }
+  if (
+    node.type === "Literal" &&
+    node.raw !== null &&
+    (node.value === null ||
+      typeof node.value === "string" ||
+      typeof node.value === "boolean" ||
+      (typeof node.value === "number" && Number.isFinite(node.value)))
+  ) {
+    // ESTree also accepts JavaScript spellings such as single quotes and hex numbers.
+    return JSON.parse(node.raw);
+  }
+  if (
+    node.type === "UnaryExpression" &&
+    node.operator === "-" &&
+    node.argument.type === "Literal" &&
+    typeof node.argument.value === "number"
+  ) {
+    jsonValue(node.argument);
+    return -node.argument.value;
+  }
+  throw new SyntaxError("Expected a JSON value");
+}
+
+/** @param {string} file @returns {Record<string, unknown> | undefined} */
+export function readRawTsconfig(file) {
   try {
-    /** @type {unknown} */
-    const parsed = JSON.parse(cleaned);
-    return isRecord(parsed) ? parsed : undefined;
+    const raw = readFileSync(resolve(root, file), "utf8").replace(/^\uFEFF/, "");
+    const parsed = parseSync("tsconfig.js", `(${raw}\n)`);
+    const [statement] = parsed.program.body;
+    if (
+      parsed.errors.length > 0 ||
+      parsed.program.body.length !== 1 ||
+      statement?.type !== "ExpressionStatement"
+    ) {
+      return;
+    }
+    let { expression } = statement;
+    while (expression.type === "ParenthesizedExpression") {
+      expression = expression.expression;
+    }
+    return expression.type === "ObjectExpression" ? jsonObject(expression) : undefined;
   } catch {
     return;
   }
