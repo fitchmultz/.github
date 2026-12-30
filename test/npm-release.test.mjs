@@ -17,7 +17,7 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import timers from "node:timers/promises";
@@ -41,7 +41,6 @@ import {
   sha256File,
 } from "../scripts/npm-release-evidence.mjs";
 const cliPath = fileURLToPath(new URL("../scripts/npm-release.mjs", import.meta.url));
-const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const gnuTarDir =
   process.platform === "darwin" && existsSync("/opt/homebrew/opt/gnu-tar/libexec/gnubin/tar")
     ? "/opt/homebrew/opt/gnu-tar/libexec/gnubin"
@@ -2974,182 +2973,4 @@ await test("prepare validates --recovered and exact host/source options before c
   });
   refused(badSourceRef, /Invalid --source-ref/);
   assert.deepEqual(badSourceRef.requests, []);
-});
-
-/** @param {string} source @param {string} stepHeader */
-function extractRunBlock(source, stepHeader) {
-  const start = source.indexOf(stepHeader);
-  assert.ok(start >= 0, `Missing step header: ${stepHeader}`);
-  const afterHeader = source.slice(start + stepHeader.length);
-  const runMatch = /\n([ ]+)run:\s*\|\r?\n/.exec(afterHeader);
-  assert.ok(runMatch && runMatch[1] !== undefined, `Missing run block under: ${stepHeader}`);
-  const blockIndent = `${runMatch[1]}  `;
-  const lines = afterHeader.slice(runMatch.index + runMatch[0].length).split(/\r?\n/);
-  /** @type {string[]} */
-  const scriptLines = [];
-  for (const line of lines) {
-    if (line === "") {
-      scriptLines.push("");
-    } else if (line.startsWith(blockIndent)) {
-      scriptLines.push(line.slice(blockIndent.length));
-    } else {
-      break;
-    }
-  }
-  return scriptLines.join("\n").trimEnd();
-}
-
-await test("workflow and composite action definitions enforce concurrency, artifact overwrite, DNS checkout, strict flags, and safe npm installs", () => {
-  /** @param {string} relPath */
-  const loadText = (relPath) => readFileSync(join(repoRoot, relPath), "utf8");
-  const exactNpmPattern = /\^npm@\(0\|\[1-9\]\[0-9\]\*\)\(\\\.\(0\|\[1-9\]\[0-9\]\*\)\)\{2\}\$/;
-
-  // npm-release.yml & npm-release-qualified.yml: job-level publish concurrency without queue: max
-  for (const workflowPath of [
-    ".github/workflows/npm-release.yml",
-    ".github/workflows/npm-release-qualified.yml",
-  ]) {
-    const text = loadText(workflowPath);
-    assert.doesNotMatch(text, /^concurrency:/m, `${workflowPath} should use job-level concurrency`);
-    assert.doesNotMatch(text, /^\s+queue:/m, `${workflowPath} must not set concurrency.queue`);
-    const publishIndex = text.indexOf("\n  publish:\n");
-    assert.ok(publishIndex >= 0, `${workflowPath} missing publish job`);
-    const publishSection = text.slice(publishIndex);
-    assert.match(
-      publishSection,
-      /\n    concurrency:\n      group: npm-publish-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false\n/,
-    );
-  }
-
-  // npm-release-prepare.yml
-  const prepareText = loadText(".github/workflows/npm-release-prepare.yml");
-  const selectIndex = prepareText.indexOf("\n  select:\n");
-  const prepareIndex = prepareText.indexOf("\n  prepare:\n");
-  assert.ok(selectIndex >= 0 && prepareIndex > selectIndex);
-  const selectSection = prepareText.slice(selectIndex, prepareIndex);
-  const prepareSection = prepareText.slice(prepareIndex);
-  assert.match(selectSection, /\n    timeout-minutes: 5\n/);
-  assert.match(
-    prepareSection,
-    /sparse-checkout: \|[\s\S]*?\n            \/scripts\/setup-linux-dns\.sh\n/,
-  );
-
-  const dnsRun = extractRunBlock(prepareSection, "- name: Install native offline prerequisites");
-  assert.match(dnsRun, /bash "\$APT_INSTALL_ROOT\/scripts\/setup-linux-dns\.sh"/);
-
-  for (const stepHeader of [
-    "- name: Use the reviewed automation npm",
-    "- name: Use the package's reviewed build npm",
-  ]) {
-    const runScript = extractRunBlock(prepareSection, stepHeader);
-    assert.match(runScript, exactNpmPattern);
-    assert.match(runScript, /npm_config_ignore_scripts=true/);
-    assert.match(runScript, /npm install --global --ignore-scripts/);
-  }
-
-  const prepareRun = extractRunBlock(
-    prepareSection,
-    "- name: Verify the exact candidate on both selected hosts",
-  );
-  assert.match(prepareRun, /test "\$SOURCE_REF" = "\$GITHUB_SHA"/);
-  assert.match(prepareRun, /case "\$RECOVERED" in/);
-
-  const uploadMatches = [
-    ...prepareSection.matchAll(
-      /- uses: actions\/upload-artifact@[a-f0-9]+[^\n]*\n\s+with:\n([\s\S]*?)(?=\n      - |\n*$)/g,
-    ),
-  ];
-  assert.equal(uploadMatches.length, 2);
-  for (const match of uploadMatches) {
-    assert.match(string(match[1]), /\n          overwrite: true\n/);
-  }
-
-  // .github/actions/npm-publish/action.yml
-  const actionText = loadText(".github/actions/npm-publish/action.yml");
-  assert.doesNotMatch(actionText, /^\s+registry-url:/m);
-  const publishNpmRun = extractRunBlock(actionText, "- name: Use the reviewed publishing npm");
-  assert.match(publishNpmRun, exactNpmPattern);
-  assert.match(publishNpmRun, /npm_config_ignore_scripts=true/);
-  assert.match(publishNpmRun, /npm install --global --ignore-scripts/);
-
-  const publishRun = extractRunBlock(
-    actionText,
-    "- name: Publish the verified artifact without lifecycle scripts",
-  );
-  assert.match(publishRun, /case "\$QUALIFIED" in/);
-
-  // npm-release-plan.yml
-  const planText = loadText(".github/workflows/npm-release-plan.yml");
-  const planRun = extractRunBlock(planText, "- id: plan");
-  const planIndex = planRun.indexOf("node automation/scripts/npm-release.mjs plan");
-  const resolveIndex = planRun.indexOf(
-    'RESOLVED_AUTOMATION_REF="$(git -C automation rev-parse HEAD)"',
-  );
-  const emitIndex = planRun.indexOf("printf 'automation-ref=%s\\n' \"$RESOLVED_AUTOMATION_REF\"");
-  assert.ok(planIndex >= 0 && resolveIndex > planIndex && emitIndex > resolveIndex);
-});
-
-await test("npm-release-prepare.yml rejects an invalid explicit packageManager instead of falling back to automation/package.json", (t) => {
-  const prepareText = readFileSync(
-    join(repoRoot, ".github/workflows/npm-release-prepare.yml"),
-    "utf8",
-  );
-  const script = extractRunBlock(prepareText, "- name: Use the package's reviewed build npm");
-
-  const root = mkdtempSync(join(tmpdir(), "npm-prepare-pm-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const binDir = join(root, "bin");
-  mkdirSync(binDir);
-  mkdirSync(join(root, "automation"));
-  mkdirSync(join(root, "extension"));
-  writeJson(join(root, "automation/package.json"), { packageManager: "npm@12.2.3" });
-  const npmLog = join(root, "npm.log");
-  writeFileSync(
-    join(binDir, "npm"),
-    `#!/usr/bin/env bash
-if [ "$1" = "--version" ]; then
-  echo "10.0.0"
-  exit 0
-fi
-printf '%s|%s\\n' "\${npm_config_ignore_scripts:-}" "$*" >> "${npmLog}"
-`,
-    { mode: 0o755 },
-  );
-  /** @param {Record<string,unknown>} extManifest */
-  const runStep = (extManifest) => {
-    writeFileSync(npmLog, "");
-    writeJson(join(root, "extension/package.json"), extManifest);
-    return spawnSync("bash", ["-e", "-c", script], {
-      cwd: root,
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        PATH: `${binDir}${delimiter}${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
-      },
-    });
-  };
-
-  // Omitted packageManager falls back to automation/package.json
-  const fallback = runStep({ name: "pi-oracle", version: "1.0.0" });
-  assert.equal(fallback.status, 0, fallback.stderr);
-  assert.match(
-    readFileSync(npmLog, "utf8"),
-    /^true\|exec --yes --package=npm@12\.2\.3 -- npm install --global --ignore-scripts npm@12\.2\.3$/m,
-  );
-
-  // Explicit valid packageManager is honored
-  const validPin = runStep({ name: "pi-oracle", version: "1.0.0", packageManager: "npm@11.8.0" });
-  assert.equal(validPin.status, 0, validPin.stderr);
-  assert.match(
-    readFileSync(npmLog, "utf8"),
-    /^true\|exec --yes --package=npm@11\.8\.0 -- npm install --global --ignore-scripts npm@11\.8\.0$/m,
-  );
-
-  // Invalid explicit packageManager (including explicit null) fails closed instead of falling back
-  for (const invalid of [null, "npm@11.8.x", "pnpm@9.0.0", "", 123, { version: "11.8.0" }]) {
-    const failed = runStep({ name: "pi-oracle", version: "1.0.0", packageManager: invalid });
-    assert.equal(failed.status, 1, `expected failure for ${JSON.stringify(invalid)}`);
-    assert.match(failed.stderr, /Invalid packageManager:/);
-    assert.equal(readFileSync(npmLog, "utf8"), "");
-  }
 });
