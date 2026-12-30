@@ -68,10 +68,17 @@ jobs:
           persist-credentials: false
       # check-baseline.mjs and the pinned quality tools require Node >= 24.4 (using and mkdtempDisposableSync).
       - name: Use Node.js 26 for the baseline automation
+        id: baseline-node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+          # Isolated Linux guests already use the runner's npm registry proxy.
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           package-manager-cache: false
+          cache-dependency-path: |
+            automation/package-lock.json
+            source/**/package-lock.json
+            !source/**/node_modules/**
       - name: Locate the baseline automation Node.js
         id: automation_node
         shell: bash
@@ -166,7 +173,7 @@ jobs:
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Set up caller Node.js
-        if: steps.node_version.outputs.version != '26'
+        if: steps.node_version.outputs.version != '26' && format('v{0}', steps.node_version.outputs.version) != steps.baseline-node.outputs.node-version
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node_version.outputs.version }}

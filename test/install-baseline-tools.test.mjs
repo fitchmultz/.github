@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -117,6 +118,9 @@ function harness(
     writeFileSync(githubPath, "");
   }
 
+  for (const tool of ["shellcheck", "actionlint", "ruff"]) {
+    writeTool(bin, tool, "exit 1");
+  }
   writeTool(
     bin,
     "uname",
@@ -284,6 +288,54 @@ for (const [arch, family] of /** @type {const} */ ([
     assert.equal(readFileSync(h.githubPath, "utf8"), `${binDir}\n`);
   });
 }
+
+await test("reuses all exact PATH binaries without downloading or unpacking archives", (t) => {
+  const h = harness(t);
+  writeTool(
+    h.bin,
+    "shellcheck",
+    "printf '%s\\n' 'ShellCheck - shell script analysis tool' 'version: 0.12.0' 'license: GNU GPL'",
+  );
+  writeTool(h.bin, "actionlint", "printf '%s\\n' '1.7.12' 'installed by the runner image'");
+  writeTool(h.bin, "ruff", "printf '%s\\n' 'ruff 0.17.8 (82aef1 2026-12-01)'");
+
+  const result = h.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(h.curlCalls(), []);
+  assert.deepEqual(h.shaLines(), []);
+  assert.deepEqual(h.tarCalls(), []);
+  const bin = readFileSync(h.githubPath, "utf8").trimEnd();
+  assert.equal(
+    readFileSync(h.githubEnv, "utf8"),
+    `SHELLCHECK=${bin}/shellcheck\nACTIONLINT=${bin}/actionlint\nRUFF=${bin}/ruff\n`,
+  );
+  for (const tool of ["shellcheck", "actionlint", "ruff"]) {
+    assert.equal(readlinkSync(join(bin, tool)), join(h.bin, tool));
+  }
+});
+
+await test("downloads and verifies only tools whose PATH probes fail or do not match the exact pin", (t) => {
+  const h = harness(t);
+  writeTool(h.bin, "shellcheck", "printf '%s\\n' 'version: 0.12.0-rc.1'");
+  writeTool(h.bin, "actionlint", "printf '%s\\n' '1.7.12'; exit 1");
+  writeTool(h.bin, "ruff", "printf '%s\\n' 'ruff 0.17.8'");
+
+  const result = h.run();
+  assert.equal(result.status, 0, result.stderr);
+  const expected = expectedDownloads.x86_64.slice(0, 2);
+  assert.deepEqual(
+    h.curlCalls().map((args) => args.at(-1)),
+    expected.map(({ url }) => url),
+  );
+  assert.deepEqual(
+    h.shaLines(),
+    expected.map(({ archive, sha }) => `${sha}  ${archive}`),
+  );
+  assert.equal(
+    readlinkSync(join(readFileSync(h.githubPath, "utf8").trimEnd(), "ruff")),
+    join(h.root, "bin", "ruff"),
+  );
+});
 
 await test("fails fast on unsupported architecture with a single uname call and zero curl calls", (t) => {
   const h = harness(t, { arch: "riscv64" });

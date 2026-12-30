@@ -79,6 +79,20 @@ if [[ "$PWD" == *$'\n'* ]]; then
   exit 1
 fi
 mkdir bin
+reuse() {
+  local name="$1" version="$2" executable reported
+  executable="$(type -P "$name")" || return 1
+  [[ "$executable" == /* ]] || return 1
+  reported="$("$executable" --version 2>/dev/null)" || return 1
+  case "$name" in
+    shellcheck) [[ $'\n'"$reported"$'\n' == *$'\n'"version: $version"$'\n'* ]] || return 1 ;;
+    actionlint) [[ "${reported%%$'\n'*}" == "$version" ]] || return 1 ;;
+    ruff) [[ "$reported" == "ruff $version" || "$reported" == "ruff $version "* ]] || return 1 ;;
+  esac
+  ln -s -- "$executable" "bin/$name" || return 1
+  printf 'Using %s %s from %s\n' "$name" "$version" "$executable"
+}
+
 fetch() {
   local wait_rc=0
   curl -fsSL \
@@ -104,14 +118,17 @@ fetch() {
 }
 
 # SC2337 requires ShellCheck 0.12 or newer.
-fetch shellcheck.tar.xz \
-  "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.${shellcheck_arch}.tar.xz" \
-  "$shellcheck_sha" shellcheck-v0.12.0/shellcheck
-fetch actionlint.tar.gz \
-  "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_${actionlint_arch}.tar.gz" \
+shellcheck_version=0.12.0
+actionlint_version=1.7.12
+ruff_version=0.17.8
+reuse shellcheck "$shellcheck_version" || fetch shellcheck.tar.xz \
+  "https://github.com/koalaman/shellcheck/releases/download/v${shellcheck_version}/shellcheck-v${shellcheck_version}.linux.${shellcheck_arch}.tar.xz" \
+  "$shellcheck_sha" "shellcheck-v${shellcheck_version}/shellcheck"
+reuse actionlint "$actionlint_version" || fetch actionlint.tar.gz \
+  "https://github.com/rhysd/actionlint/releases/download/v${actionlint_version}/actionlint_${actionlint_version}_linux_${actionlint_arch}.tar.gz" \
   "$actionlint_sha" actionlint
-fetch ruff.tar.gz \
-  "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-${ruff_arch}-unknown-linux-gnu.tar.gz" \
+reuse ruff "$ruff_version" || fetch ruff.tar.gz \
+  "https://github.com/astral-sh/ruff/releases/download/${ruff_version}/ruff-${ruff_arch}-unknown-linux-gnu.tar.gz" \
   "$ruff_sha" "ruff-${ruff_arch}-unknown-linux-gnu/ruff"
 printf 'SHELLCHECK=%s/bin/shellcheck\nACTIONLINT=%s/bin/actionlint\nRUFF=%s/bin/ruff\n' \
   "$PWD" "$PWD" "$PWD" >> "$GITHUB_ENV"

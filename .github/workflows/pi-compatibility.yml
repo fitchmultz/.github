@@ -323,7 +323,7 @@ jobs:
             }
           ')"
           if [[ -n "$pm" && "$pm" != "npm@$(npm --version)" ]]; then
-            npm install --prefix "$RUNNER_TEMP/package-manager" --no-save --ignore-scripts "$pm"
+            npm install --prefer-offline --prefix "$RUNNER_TEMP/package-manager" --no-save --ignore-scripts "$pm"
             echo "$RUNNER_TEMP/package-manager/node_modules/.bin" >> "$GITHUB_PATH"
           fi
       - run: npm ci --ignore-scripts
@@ -358,6 +358,8 @@ jobs:
           toJSON(github.event.repository.private) == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      npm_config_cache: ${{ github.workspace }}/.npm-fork-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -396,9 +398,7 @@ jobs:
         id: node
         with:
           node-version: '26'
-          cache: *npm-cache
           package-manager-cache: false
-          cache-dependency-path: .pi-fork-cache-inputs/package-lock.json
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: package-cache
         env:
@@ -406,7 +406,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/fork-package
           key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/common.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
+      - name: Cache npm tarballs only when rebuilding the fork
+        if: steps.package-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .npm-fork-cache/_cacache
+          key: pi-fork-npm-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.pi-fork-cache-inputs/package-lock.json', 'automation/package.json') }}
       - name: Use the reviewed npm version
+        env: &reviewed-npm-env
+          npm_config_prefer_offline: 'true'
         if: steps.package-cache.outputs.cache-hit != 'true'
         shell: bash
         run: &reviewed-npm |
@@ -492,9 +500,11 @@ jobs:
           cache: *npm-cache
           package-manager-cache: false
           cache-dependency-path: |
+            automation/package.json
             extension/package-lock.json
             extension/package.json
       - name: Use the reviewed npm version
+        env: *reviewed-npm-env
         shell: bash
         run: *reviewed-npm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

@@ -20,7 +20,8 @@ permissions:
 
 concurrency:
   group: automation-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.source-ref || 'default' }}-${{ inputs.fork-ref || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # This workflow only validates. Release workflows and manual runs are independent.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   scope:
