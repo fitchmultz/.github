@@ -265,10 +265,14 @@ function lstatOrUndefined(path) {
   }
 }
 
+// Matches Linux MAXSYMLINKS / POSIX ELOOP bound on total symlink dereferences per path.
+const maxSymlinkHops = 40;
+const pathSeparator = sep === "\\" ? /[\\/]+/ : /\/+/;
+
 /** @param {string} value */
 function pathSegments(value) {
   return value
-    .split(/[\\/]+/)
+    .split(pathSeparator)
     .filter((part) => part !== "" && part !== ".")
     .reverse();
 }
@@ -280,10 +284,14 @@ function symlinkFrame(link) {
   return { rawRoot, frame: { link, parts: pathSegments(raw.slice(rawRoot.length)) } };
 }
 
+/** @param {Set<string>} active @param {string} candidate @param {number} hops */
+const exceedsSymlinkLimit = (active, candidate, hops) =>
+  active.has(candidate) || hops > maxSymlinkHops;
+
 /**
  * Canonicalizes `target` component-by-component without lexically collapsing `link/..`
  * before following `link`, falling back to the longest existing ancestor on `ENOENT`/`ENOTDIR`,
- * and returning `undefined` on a symlink cycle.
+ * and returning `undefined` on a symlink cycle or exceeding the POSIX symlink hop bound.
  * @param {string} target
  * @returns {string | undefined}
  */
@@ -294,6 +302,7 @@ function canonicalPath(target) {
   const frames = [{ link: undefined, parts: pathSegments(input.slice(rootDir.length)) }];
   /** @type {Set<string>} */
   const active = new Set();
+  let hops = 0;
   let current = rootDir;
   /** @type {boolean} */
   let existing = true;
@@ -321,7 +330,7 @@ function canonicalPath(target) {
       continue;
     }
     if (stat.isSymbolicLink()) {
-      if (active.has(candidate)) {
+      if (exceedsSymlinkLimit(active, candidate, ++hops)) {
         return;
       }
       active.add(candidate);

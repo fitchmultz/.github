@@ -1229,6 +1229,55 @@ await test(
       const result = run(["check"], { TMPDIR: canonicalTmp });
       assert.equal(result.status, 0, result.stdout + result.stderr);
     }
+
+    // 4) POSIX literal backslash filename in symlink target is followed as one segment, not split.
+    if (process.platform !== "win32") {
+      const { cwd, track, run } = externalRepoFixture(t);
+      const outsideDir = mkdtempSync(join(tmpdir(), "pi-quality-backslash-escape-"));
+      t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+      track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./pkg" }] }));
+      mkdirSync(join(cwd, "pkg"), { recursive: true });
+      symlinkSync(outsideDir, join(cwd, "pkg/a\\b"), "dir");
+      symlinkSync("a\\b", join(cwd, "pkg/dist"), "dir");
+      execFileSync("git", ["add", "pkg/a\\b", "pkg/dist"], { cwd });
+      track(
+        "pkg/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { ...baseCompilerOptions, composite: true, outDir: "./dist" },
+          files: ["index.ts"],
+        }),
+      );
+      track("pkg/index.ts", "export const backslashEscaped: number = 1;\n");
+
+      const result = run(["check"], { TMPDIR: canonicalTmp });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.deepEqual(readdirSync(outsideDir), []);
+    }
+
+    // 5) Exponential non-cyclic symlink fanout (l0 -> ., l1 -> l0/l0, ...) hits hop bound without hanging.
+    {
+      const { cwd, track, run } = externalRepoFixture(t);
+      track("tsconfig.json", JSON.stringify({ files: [], references: [{ path: "./pkg" }] }));
+      mkdirSync(join(cwd, "pkg"), { recursive: true });
+      symlinkSync(".", join(cwd, "pkg/l0"), "dir");
+      for (let i = 1; i <= 20; i += 1) {
+        symlinkSync(`l${String(i - 1)}/l${String(i - 1)}`, join(cwd, `pkg/l${String(i)}`), "dir");
+      }
+      execFileSync("git", ["add", ...Array.from({ length: 21 }, (_, i) => `pkg/l${String(i)}`)], {
+        cwd,
+      });
+      track(
+        "pkg/tsconfig.json",
+        JSON.stringify({
+          compilerOptions: { ...baseCompilerOptions, composite: true, outDir: "./l20" },
+          files: ["index.ts"],
+        }),
+      );
+      track("pkg/index.ts", "export const boundedFanout: number = 1;\n");
+
+      const result = run(["check"], { TMPDIR: canonicalTmp });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    }
   },
 );
 
