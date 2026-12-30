@@ -380,6 +380,43 @@ await test("checkResources enforces Pi 1.12 overrides, glob exclusions, literal 
   checkResources(pkg);
   setPi({ skills: ["skills/*/SKILL.md", "!skills/*/SKILL.md", "+skills/demo", "-skills/demo"] });
   assert.throws(() => checkResources(pkg), /Missing packaged skills/);
+
+  // Directory discovery filters by resource kind (ignoring README.md in themes, non-md in prompts, etc.)
+  writeFileSync(join(pkg, "themes", "README.md"), "# Themes\n");
+  setPi({ themes: ["themes", "!themes/*.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+  mkdirSync(join(pkg, "prompts"));
+  writeFileSync(join(pkg, "prompts", "notes.txt"), "not a prompt\n");
+  setPi({ prompts: ["prompts"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged prompts/);
+  writeFileSync(join(pkg, "prompts", "review.md"), "# Review\n");
+  setPi({ prompts: ["prompts", "!prompts/*.md"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged prompts/);
+  mkdirSync(join(pkg, "ext-dir", "sub"), { recursive: true });
+  writeFileSync(join(pkg, "ext-dir", "README.md"), "# Ext\n");
+  setPi({ extensions: ["ext-dir"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged extensions/);
+  writeFileSync(join(pkg, "ext-dir", "sub", "index.ts"), "export default function () {}\n");
+  checkResources(pkg);
+
+  // Sibling directory symlink aliases are traversed while ancestor cycles stop cleanly
+  mkdirSync(join(pkg, "aliased-themes", "alpha"), { recursive: true });
+  writeFileSync(join(pkg, "aliased-themes", "alpha", "dark.json"), "{}\n");
+  symlinkSync("alpha", join(pkg, "aliased-themes", "z-link"));
+  symlinkSync("..", join(pkg, "aliased-themes", "alpha", "loop"));
+  setPi({ themes: ["aliased-themes", "!aliased-themes/alpha/*.json"] });
+  checkResources(pkg);
+
+  // Dangling non-resource symlinks are ignored, while dangling resource symlinks and escaping dir symlinks fail closed
+  symlinkSync("./missing.png", join(pkg, "themes", "preview.png"));
+  setPi({ themes: ["themes"] });
+  checkResources(pkg);
+  symlinkSync("./missing.json", join(pkg, "themes", "broken.json"));
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes/);
+  rmSync(join(pkg, "themes", "broken.json"));
+  mkdirSync(join(parent, "external-themes"));
+  symlinkSync("../../external-themes", join(pkg, "themes", "ext-dir"));
+  assert.throws(() => checkResources(pkg), /escapes package directory/);
 });
 
 await test("probeCli clears stale observation.json, logs command timeoutMs, includes signal/stderr, and annotates JSONL parse errors", (t) => {

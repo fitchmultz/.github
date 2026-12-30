@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs, {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
@@ -75,35 +76,201 @@ function matchesExactOverride(candidate, target, kind) {
   );
 }
 
-/** @param {string} root @param {string} realRoot @param {string} directory @param {string} kind @param {string} entry @returns {string[]} */
-function collectDirectoryFiles(root, realRoot, directory, kind, entry) {
+/** @param {string} root @param {string} realRoot @param {string} dir @param {string} entry @returns {string[] | null} */
+function manifestExtensionEntries(root, realRoot, dir, entry) {
+  const manifestPath = join(dir, "package.json");
+  if (!existsSync(manifestPath)) {
+    return null;
+  }
+  assertContainedPath(root, realRoot, manifestPath, "extensions", entry);
+  const pi = readRecord(readObject(manifestPath).pi ?? {});
+  const declared =
+    pi.extensions === undefined ? [] : readArray(pi.extensions).map((item) => string(item));
+  /** @type {string[]} */
+  const found = [];
+  for (const extPath of declared) {
+    const resolved = resolve(dir, extPath);
+    assertContainedPath(root, realRoot, resolved, "extensions", entry);
+    if (existsSync(resolved)) {
+      found.push(resolved);
+    }
+  }
+  return found.length > 0 ? found : null;
+}
+
+/** @param {string} root @param {string} realRoot @param {string} dir @param {string} entry @param {boolean} allowManifest @returns {string[] | null} */
+function resolveExtensionDirectory(root, realRoot, dir, entry, allowManifest) {
+  if (allowManifest) {
+    const manifestEntries = manifestExtensionEntries(root, realRoot, dir, entry);
+    if (manifestEntries !== null) {
+      return manifestEntries;
+    }
+  }
+  for (const name of ["index.ts", "index.js"]) {
+    const candidate = join(dir, name);
+    if (lstatSync(candidate, { throwIfNoEntry: false }) !== undefined) {
+      assertContainedPath(root, realRoot, candidate, "extensions", entry);
+      assert.ok(existsSync(candidate), `Missing packaged extensions: ${entry}`);
+      return [candidate];
+    }
+  }
+  return null;
+}
+
+/** @param {string} root @param {string} realRoot @param {string} directory @param {string} entry @returns {string[]} */
+function collectExtensionDirectoryFiles(root, realRoot, directory, entry) {
+  const direct = resolveExtensionDirectory(root, realRoot, directory, entry, directory !== root);
+  if (direct !== null) {
+    return direct;
+  }
   /** @type {string[]} */
   const files = [];
-  const visited = new Set([realpathSync.native(directory)]);
-  const pending = [directory];
-  while (pending.length > 0) {
-    const current = pending.pop();
-    assert.ok(current !== undefined);
-    for (const child of readdirSync(current, { withFileTypes: true })) {
-      if (child.name.startsWith(".") || child.name === "node_modules") {
-        continue;
-      }
-      const fullPath = join(current, child.name);
-      assertContainedPath(root, realRoot, fullPath, kind, entry);
-      assert.ok(existsSync(fullPath), `Missing packaged ${kind}: ${entry}`);
-      const stats = statSync(fullPath);
-      if (stats.isDirectory()) {
-        const realDir = realpathSync.native(fullPath);
-        if (!visited.has(realDir)) {
-          visited.add(realDir);
-          pending.push(fullPath);
-        }
-      } else if (stats.isFile()) {
+  for (const child of readdirSync(directory, { withFileTypes: true })) {
+    if (child.name.startsWith(".") || child.name === "node_modules") {
+      continue;
+    }
+    const fullPath = join(directory, child.name);
+    const matchesFile = /\.[tj]s$/.test(child.name);
+    if (child.isSymbolicLink() && !existsSync(fullPath)) {
+      assert.ok(!matchesFile, `Missing packaged extensions: ${entry}`);
+      continue;
+    }
+    const stats = statSync(fullPath);
+    if (stats.isFile()) {
+      if (matchesFile) {
+        assertContainedPath(root, realRoot, fullPath, "extensions", entry);
         files.push(fullPath);
+      }
+    } else if (stats.isDirectory()) {
+      assertContainedPath(root, realRoot, fullPath, "extensions", entry);
+      const nested = resolveExtensionDirectory(root, realRoot, fullPath, entry, true);
+      if (nested !== null) {
+        files.push(...nested);
       }
     }
   }
   return files;
+}
+
+/** @param {string} root @param {string} realRoot @param {string} directory @param {string} current @param {string} entry @param {Set<string>} ancestors @returns {string[]} */
+function collectSkillDirectoryFiles(root, realRoot, directory, current, entry, ancestors) {
+  const skillFile = join(current, "SKILL.md");
+  if (lstatSync(skillFile, { throwIfNoEntry: false }) !== undefined) {
+    assertContainedPath(root, realRoot, skillFile, "skills", entry);
+    assert.ok(existsSync(skillFile), `Missing packaged skills: ${entry}`);
+    if (statSync(skillFile).isFile()) {
+      return [skillFile];
+    }
+  }
+  /** @type {string[]} */
+  const files = [];
+  for (const child of readdirSync(current, { withFileTypes: true })) {
+    if (child.name.startsWith(".") || child.name === "node_modules") {
+      continue;
+    }
+    const fullPath = join(current, child.name);
+    const isTopLevelMd = current === directory && child.name.endsWith(".md");
+    if (child.isSymbolicLink() && !existsSync(fullPath)) {
+      assert.ok(!isTopLevelMd, `Missing packaged skills: ${entry}`);
+      continue;
+    }
+    const stats = statSync(fullPath);
+    if (stats.isFile()) {
+      if (isTopLevelMd) {
+        assertContainedPath(root, realRoot, fullPath, "skills", entry);
+        files.push(fullPath);
+      }
+    } else if (stats.isDirectory()) {
+      assertContainedPath(root, realRoot, fullPath, "skills", entry);
+      const realDir = realpathSync.native(fullPath);
+      if (!ancestors.has(realDir)) {
+        ancestors.add(realDir);
+        try {
+          files.push(
+            ...collectSkillDirectoryFiles(root, realRoot, directory, fullPath, entry, ancestors),
+          );
+        } finally {
+          ancestors.delete(realDir);
+        }
+      }
+    }
+  }
+  return files;
+}
+
+/** @param {string} root @param {string} realRoot @param {string} current @param {string} kind @param {string} entry @param {RegExp} filePattern @param {Set<string>} ancestors @returns {string[]} */
+function collectPatternDirectoryFiles(
+  root,
+  realRoot,
+  current,
+  kind,
+  entry,
+  filePattern,
+  ancestors,
+) {
+  /** @type {string[]} */
+  const files = [];
+  for (const child of readdirSync(current, { withFileTypes: true })) {
+    if (child.name.startsWith(".") || child.name === "node_modules") {
+      continue;
+    }
+    const fullPath = join(current, child.name);
+    const matchesFile = filePattern.test(child.name);
+    if (child.isSymbolicLink() && !existsSync(fullPath)) {
+      assert.ok(!matchesFile, `Missing packaged ${kind}: ${entry}`);
+      continue;
+    }
+    const stats = statSync(fullPath);
+    if (stats.isFile()) {
+      if (matchesFile) {
+        assertContainedPath(root, realRoot, fullPath, kind, entry);
+        files.push(fullPath);
+      }
+    } else if (stats.isDirectory()) {
+      assertContainedPath(root, realRoot, fullPath, kind, entry);
+      const realDir = realpathSync.native(fullPath);
+      if (!ancestors.has(realDir)) {
+        ancestors.add(realDir);
+        try {
+          files.push(
+            ...collectPatternDirectoryFiles(
+              root,
+              realRoot,
+              fullPath,
+              kind,
+              entry,
+              filePattern,
+              ancestors,
+            ),
+          );
+        } finally {
+          ancestors.delete(realDir);
+        }
+      }
+    }
+  }
+  return files;
+}
+
+/** @param {string} root @param {string} realRoot @param {string} directory @param {string} kind @param {string} entry @returns {string[]} */
+function collectDirectoryFiles(root, realRoot, directory, kind, entry) {
+  if (kind === "extensions") {
+    return collectExtensionDirectoryFiles(root, realRoot, directory, entry);
+  }
+  const ancestors = new Set([realpathSync.native(directory)]);
+  if (kind === "skills") {
+    return collectSkillDirectoryFiles(root, realRoot, directory, directory, entry, ancestors);
+  }
+  const filePattern = kind === "themes" ? /\.json$/ : /\.md$/;
+  return collectPatternDirectoryFiles(
+    root,
+    realRoot,
+    directory,
+    kind,
+    entry,
+    filePattern,
+    ancestors,
+  );
 }
 
 /** @param {string} root @param {string} realRoot @param {string} kind @param {readonly string[]} sourceEntries */
