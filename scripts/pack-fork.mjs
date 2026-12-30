@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   copyFileSync,
+  lstatSync,
   mkdirSync,
   mkdtempDisposableSync,
   readFileSync,
@@ -14,6 +15,7 @@ import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   codingAgent,
+  FORK_INSTALL_FILES,
   readObject,
   readRecord,
   records,
@@ -67,19 +69,6 @@ async function forkOperation(file, name, options) {
   assert.ok(typeof operation === "function", `Missing fork operation: ${name}`);
   return readRecord(Reflect.apply(operation, undefined, [options]));
 }
-const artifactSet = await forkOperation("package-artifacts.mjs", "produceArtifactSet", {
-  repoRoot: source,
-  outDir: output,
-  build: false,
-});
-assert.deepEqual(artifactSet.source, { commit: ref, dirty: false });
-const packages = records(artifactSet.packages).map((pkg) => ({
-  name: string(pkg.name),
-  version: string(pkg.version),
-  tarball: string(pkg.tarball),
-  tarballPath: string(pkg.tarballPath),
-  integrity: string(pkg.integrity),
-}));
 async function loadTypeScript() {
   // Resolve the compiler's public exports from the built fork's installed package.
   const compilerURL = pathToFileURL(
@@ -106,7 +95,8 @@ async function loadTypeScript() {
   }
 }
 
-async function checkDeclarations() {
+/** @param {readonly { name: string, tarballPath: string }[]} packages */
+async function checkDeclarations(packages) {
   const { API, SyntaxKind, is } = await loadTypeScript();
   using compiler = new API();
 
@@ -114,10 +104,16 @@ async function checkDeclarations() {
   function scan(file) {
     using declaration = compiler.createSourceFile(file, readFileSync(file, "utf8"));
     const { sourceFile } = declaration;
-    const specifiers = sourceFile.referencedFiles.map(({ fileName }) => ({
-      specifier: fileName,
-      reference: true,
-    }));
+    const specifiers = [
+      ...sourceFile.referencedFiles.map(({ fileName }) => ({
+        specifier: fileName,
+        reference: true,
+      })),
+      ...sourceFile.typeReferenceDirectives.map(({ fileName }) => ({
+        specifier: fileName,
+        reference: false,
+      })),
+    ];
 
     /** @param {Node} node */
     function visit(node) {
@@ -154,7 +150,10 @@ async function checkDeclarations() {
 /** @param {string} name @param {string} tarballPath @param {(file: string) => DeclarationSpecifier[]} scan */
 function checkDeclarationTarball(name, tarballPath, scan) {
   using extracted = mkdtempDisposableSync(join(tmpdir(), "pi-fork-declarations-"));
-  run("tar", ["-xf", tarballPath, "-C", extracted.path], { quiet: true });
+  run("tar", ["-xf", tarballPath, "-C", extracted.path], {
+    env: { ...process.env, LC_ALL: "C", TAR_OPTIONS: undefined },
+    quiet: true,
+  });
   const packageRoot = join(extracted.path, "package");
   for (const entry of readdirSync(packageRoot, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile() || !/\.d\.[cm]?ts$/.test(entry.name)) {
@@ -164,7 +163,12 @@ function checkDeclarationTarball(name, tarballPath, scan) {
     const packageFile = posix.relative(packageRoot, file);
     for (const { specifier, reference } of scan(file)) {
       const path = specifier.replaceAll("\\", "/");
-      if (reference ? posix.isAbsolute(path) : !/^\.\.?(?:\/|$)/.test(path)) {
+      const absolute = posix.isAbsolute(path) || /^[A-Za-z]:\//.test(path);
+      assert.ok(
+        !absolute,
+        `Declaration specifier escapes package in ${name}/${packageFile}: ${specifier}. Rebuild the fork outside .git* directories.`,
+      );
+      if (!reference && !/^\.\.?(?:\/|$)/.test(path)) {
         continue;
       }
       const target = posix.join(posix.dirname(packageFile), path);
@@ -175,60 +179,84 @@ function checkDeclarationTarball(name, tarballPath, scan) {
     }
   }
 }
+const outputExisted = lstatSync(output, { throwIfNoEntry: false }) !== undefined;
 try {
-  await checkDeclarations();
+  const artifactSet = await forkOperation("package-artifacts.mjs", "produceArtifactSet", {
+    repoRoot: source,
+    outDir: output,
+    build: false,
+  });
+  assert.deepEqual(artifactSet.source, { commit: ref, dirty: false });
+  const packages = records(artifactSet.packages).map((pkg) => ({
+    name: string(pkg.name),
+    version: string(pkg.version),
+    tarball: string(pkg.tarball),
+    tarballPath: string(pkg.tarballPath),
+    integrity: string(pkg.integrity),
+  }));
+  await checkDeclarations(packages);
+  mkdirSync(join(output, "install-lock"));
+  for (const file of ["package.json", "package-lock.json"]) {
+    copyFileSync(join(source, installSource, file), join(output, "install-lock", file));
+  }
+  copyFileSync(join(output, "install-lock/package.json"), join(output, "package.json"));
+  const manifest = await forkOperation("local-package-install.mjs", "wireConsumer", {
+    artifactSet,
+    consumerDirectory: output,
+    packageNames: [codingAgent],
+  });
+  const lock = readObject(join(output, "install-lock/package-lock.json"));
+  const installed = readRecord(lock.packages);
+  readRecord(installed[""]).dependencies = manifest.dependencies;
+  const overrides = readRecord(manifest.overrides);
+  const packagesByName = new Map(packages.map((pkg) => [pkg.name, pkg]));
+  const rewrittenPaths = new Set();
+  const marker = "node_modules/";
+  for (const [path, value] of Object.entries(installed)) {
+    const index = path.lastIndexOf(marker);
+    if (index === -1) {
+      continue;
+    }
+    const artifact = packagesByName.get(path.slice(index + marker.length));
+    if (!artifact) {
+      continue;
+    }
+    const entry = readRecord(value);
+    assert.equal(
+      entry.version,
+      artifact.version,
+      `Source installer/artifact version mismatch: ${artifact.name}`,
+    );
+    entry.resolved = overrides[artifact.name];
+    entry.integrity = artifact.integrity;
+    rewrittenPaths.add(path);
+  }
+  assert.ok(
+    rewrittenPaths.has(`node_modules/${codingAgent}`),
+    `Source installer lock is missing top-level node_modules/${codingAgent}`,
+  );
+  writeJson(join(output, "package-lock.json"), lock);
+  writeJson(join(output, "receipt.json"), {
+    ref,
+    node: process.version,
+    npm: run("npm", ["--version"], { cwd: source, quiet: true }).trim(),
+    lockSha256: sha256(join(source, "package-lock.json")),
+    artifactManifestSha256: sha256(join(output, "manifest.json")),
+    installFiles: Object.fromEntries(
+      FORK_INSTALL_FILES.map((file) => [file, sha256(join(output, file))]),
+    ),
+    modelDataManifestSha256: sha256(join(source, "packages/ai/src/providers/data/.manifest.json")),
+    packages: packages.map(({ name, version, tarball, tarballPath, integrity }) => ({
+      name,
+      version,
+      file: tarball,
+      integrity,
+      sha256: sha256(tarballPath),
+    })),
+  });
 } catch (error) {
-  rmSync(output, { recursive: true, force: true });
+  if (!outputExisted) {
+    rmSync(output, { recursive: true, force: true });
+  }
   throw error;
 }
-mkdirSync(join(output, "install-lock"));
-for (const file of ["package.json", "package-lock.json"]) {
-  copyFileSync(join(source, installSource, file), join(output, "install-lock", file));
-}
-copyFileSync(join(output, "install-lock/package.json"), join(output, "package.json"));
-const manifest = await forkOperation("local-package-install.mjs", "wireConsumer", {
-  artifactSet,
-  consumerDirectory: output,
-  packageNames: [codingAgent],
-});
-const lock = readObject(join(output, "install-lock/package-lock.json"));
-const installed = readRecord(lock.packages);
-readRecord(installed[""]).dependencies = manifest.dependencies;
-for (const [path, value] of Object.entries(installed)) {
-  const artifact = packages.find((pkg) => pkg.name === path.split("node_modules/").at(-1));
-  if (!artifact) {
-    continue;
-  }
-  const entry = readRecord(value);
-  assert.equal(
-    entry.version,
-    artifact.version,
-    `Source installer/artifact version mismatch: ${artifact.name}`,
-  );
-  entry.resolved = readRecord(manifest.overrides)[artifact.name];
-  entry.integrity = artifact.integrity;
-}
-writeJson(join(output, "package-lock.json"), lock);
-writeJson(join(output, "receipt.json"), {
-  ref,
-  node: process.version,
-  npm: run("npm", ["--version"], { cwd: source, quiet: true }).trim(),
-  lockSha256: sha256(join(source, "package-lock.json")),
-  artifactManifestSha256: sha256(join(output, "manifest.json")),
-  installFiles: Object.fromEntries(
-    [
-      "package.json",
-      "package-lock.json",
-      "install-lock/package.json",
-      "install-lock/package-lock.json",
-    ].map((file) => [file, sha256(join(output, file))]),
-  ),
-  modelDataManifestSha256: sha256(join(source, "packages/ai/src/providers/data/.manifest.json")),
-  packages: packages.map(({ name, version, tarball, tarballPath, integrity }) => ({
-    name,
-    version,
-    file: tarball,
-    integrity,
-    sha256: sha256(tarballPath),
-  })),
-});

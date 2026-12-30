@@ -1,21 +1,24 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
 import {
-  appendFileSync,
   chownSync,
+  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { packResult } from "./npm-package.mjs";
+import { packPackage } from "./npm-package.mjs";
 import { checkResources, probeCli, resourceNames } from "./cli-probe.mjs";
 import {
+  appendStepSummary,
   entryFromManifest,
   isolatedEnvironment,
+  normalizeRepoUrl,
   present,
   publishedMetadata,
   readObject,
@@ -24,6 +27,7 @@ import {
   errorMessage,
   run,
   sha256,
+  sha512Sri,
   stageSource,
   writeJson,
 } from "./common.mjs";
@@ -48,15 +52,13 @@ if (values.help === true) {
   process.exit(0);
 }
 assert.ok(
-  values.repo !== undefined &&
-    values.repo !== "" &&
-    values.source !== undefined &&
-    values.source !== "" &&
-    values.host !== undefined &&
-    values.host !== "" &&
-    values.output !== undefined &&
-    values.output !== "",
+  present(values.repo) && present(values.source) && present(values.host) && present(values.output),
   "Required: --repo NAME --source PATH --host official|fork --output PATH [--target VERSION|FORK_ARTIFACT]",
+);
+assert.ok(values.host === "official" || values.host === "fork", "Host must be official or fork");
+assert.ok(
+  values.host !== "fork" || present(values.target),
+  "Fork lane requires the built artifact directory",
 );
 assert.ok(
   process.platform === "linux" || (process.platform === "darwin" && process.arch === "arm64"),
@@ -67,14 +69,13 @@ const entry =
   fleet.find((item) => item.repo === values.repo) ??
   entryFromManifest(values.repo, readObject(join(source, "package.json")));
 const contractTimeoutMs = entry.contractTimeoutMs?.[process.platform] ?? 600_000;
-assert.ok(values.host === "official" || values.host === "fork");
 const output = resolve(values.output);
 mkdirSync(output, { recursive: true });
 /** @typedef {Awaited<ReturnType<typeof prepareHost>>} PreparedHost */
 /** @typedef {{repo:string, flavor:string,lane:string,node:string,npm:string,platform:string,source:string,runtimeOnly:boolean,sourceDirty:boolean,target:string|undefined,contractTimeoutMs:number,checks:Record<string,unknown>,host?:PreparedHost,developmentHost?:ReturnType<typeof selectDevelopmentHost>, package?:Record<string,unknown>,published?:Record<string,unknown>, result?:"passed"|"failed",phase?:string,error?:string,secondaryErrors?:{phase:string,error:string}[],preservedRoot?:string}} QualificationReport */
 /** @param {unknown} npm @param {unknown} git */
 function compareResources(npm, git) {
-  for (const key of ["tools", "activeTools", "commands", "providers"]) {
+  for (const key of ["tools", "activeTools", "commands", "providers", "themes"]) {
     assert.ok(
       isDeepStrictEqual(resourceNames(npm, key), resourceNames(git, key)),
       `npm and Git expose different ${key}`,
@@ -119,7 +120,7 @@ try {
   const development = join(root, "development");
   stageSource(source, development);
   const manifest = readObject(join(development, "package.json"));
-  if (entry.npmPackage !== undefined && entry.npmPackage !== "") {
+  if (present(entry.npmPackage)) {
     assert.equal(
       manifest.name,
       entry.npmPackage,
@@ -128,7 +129,7 @@ try {
   }
   const contract = values["runtime-only"] ? "check:runtime" : "check:compat";
   assert.ok(
-    Boolean(readRecord(manifest.scripts ?? {})[contract]),
+    present(readRecord(manifest.scripts ?? {})[contract]),
     `Repository must supply its package-specific ${contract} contract`,
   );
   // Keep native source-lock validation without installing the old development host first.
@@ -137,12 +138,8 @@ try {
   }
   phase = "host-install";
   const target = values.target ?? "latest";
-  assert.ok(
-    values.host !== "fork" || (values.target !== undefined && values.target !== ""),
-    "Fork lane requires the built artifact directory",
-  );
   const host = await prepareHost(join(root, "host"), values.host, target, env);
-  if (values.host === "fork" && report.target !== undefined && report.target !== "") {
+  if (values.host === "fork" && present(report.target)) {
     assert.equal(readRecord(host.provenance).ref, report.target, "Unexpected fork artifact commit");
   }
   report.host = host;
@@ -178,18 +175,26 @@ try {
     report.checks.gitCli = probeCli(host, gitConsumer, join(root, "probes", "git"), env);
   }
 
-  if (entry.npmPackage !== undefined && entry.npmPackage !== "") {
+  if (present(entry.npmPackage)) {
     phase = "npm-pack";
-    /** @type {unknown} */
-    const packedJson = JSON.parse(
-      run("npm", ["pack", "--json", "--pack-destination", output], {
-        cwd: development,
-        env,
-        quiet: true,
-      }),
+    const packedDir = join(root, "packed");
+    mkdirSync(packedDir, { recursive: true });
+    const packed = packPackage(development, packedDir, env, { ignoreScripts: false });
+    const stagedTarball = join(packedDir, packed.filename);
+    assert.ok(
+      packed.name === manifest.name,
+      "Packed tarball name differs from the source manifest",
     );
-    const packed = packResult(packedJson);
+    assert.ok(
+      packed.version === manifest.version,
+      "Packed tarball version differs from the source manifest",
+    );
+    assert.ok(
+      sha512Sri(readFileSync(stagedTarball)) === packed.integrity,
+      "Packed tarball differs from its npm pack integrity",
+    );
     const tarball = join(output, packed.filename);
+    copyFileSync(stagedTarball, tarball);
     report.package = {
       name: manifest.name,
       version: manifest.version,
@@ -219,7 +224,7 @@ try {
     }
   }
 
-  if (values.published && entry.npmPackage !== undefined && entry.npmPackage !== "") {
+  if (values.published && present(entry.npmPackage)) {
     phase = "published-npm";
     // A fresh bounded npm process cannot reuse a fetch socket left idle during the long synchronous package checks.
     const metadata = publishedMetadata(
@@ -245,8 +250,7 @@ try {
       report.checks.publishedCli = "not applicable (no published release yet)";
     } else {
       assert.ok(
-        metadata.repository.url.replace(/^git\+/, "").replace(/\.git$/, "") ===
-          `https://github.com/fitchmultz/${entry.repo}`,
+        normalizeRepoUrl(metadata.repository.url) === `https://github.com/fitchmultz/${entry.repo}`,
         "Published npm source identity changed",
       );
       const consumer = join(root, "published-consumer");
@@ -272,12 +276,14 @@ try {
         integrity: metadata.dist.integrity,
         gitHead: metadata.gitHead,
       };
-      report.checks.publishedCli = probeCli(
-        host,
-        installed,
-        join(root, "probes", "published"),
-        env,
-      );
+      if (entry.kind === "extension") {
+        report.checks.publishedCli = probeCli(
+          host,
+          installed,
+          join(root, "probes", "published"),
+          env,
+        );
+      }
     }
   }
   report.result = "passed";
@@ -294,12 +300,9 @@ try {
   finalize();
 }
 writeJson(join(output, "qualification.json"), report);
-if (process.env.GITHUB_STEP_SUMMARY !== undefined && process.env.GITHUB_STEP_SUMMARY !== "") {
-  appendFileSync(
-    process.env.GITHUB_STEP_SUMMARY,
-    `### ${report.repo} / ${report.lane} / ${report.node}\n\n${report.result ?? "incomplete"}. Source: \`${report.source}\`. Host: \`${string(readRecord(report.host?.provenance ?? {}).ref ?? report.host?.version ?? "unresolved")}\`.\n\n${report.phase !== undefined ? `Failed phase: **${report.phase}**. ` : ""}See the qualification artifact for exact SDK/CLI hashes, installation provenance, errors and reproduction inputs.\n`,
-  );
-}
+appendStepSummary(
+  `### ${report.repo} / ${report.lane} / ${report.node}\n\n${report.result ?? "incomplete"}. Source: \`${report.source}\`. Host: \`${string(readRecord(report.host?.provenance ?? {}).ref ?? report.host?.version ?? "unresolved")}\`.\n\n${report.phase !== undefined ? `Failed phase: **${report.phase}**. ` : ""}See the qualification artifact for exact SDK/CLI hashes, installation provenance, errors and reproduction inputs.`,
+);
 console.log(
   `${report.repo}: ${report.result ?? "incomplete"} (${report.phase ?? "complete"}); evidence: ${output}`,
 );
@@ -322,9 +325,13 @@ function recordFinalizationFailure(failedPhase, error) {
 }
 
 function finalize() {
-  if (report !== undefined && existsSync(join(root, "probes"))) {
+  if (report !== undefined) {
     try {
-      cpSync(join(root, "probes"), join(output, "probes"), { recursive: true });
+      const probesOutput = join(output, "probes");
+      rmSync(probesOutput, { recursive: true, force: true });
+      if (existsSync(join(root, "probes"))) {
+        cpSync(join(root, "probes"), probesOutput, { recursive: true });
+      }
     } catch (error) {
       report.preservedRoot = root;
       recordFinalizationFailure("probe-copy", error);
@@ -334,6 +341,9 @@ function finalize() {
   try {
     rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 1000 });
   } catch (error) {
+    if (report !== undefined) {
+      report.preservedRoot = root;
+    }
     recordFinalizationFailure("cleanup", error);
   }
 }

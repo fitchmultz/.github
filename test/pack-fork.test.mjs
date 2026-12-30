@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,17 +19,28 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   codingAgent,
+  FORK_INSTALL_FILES,
   readRecord,
   readObject,
   records,
   isolatedEnvironment,
   writeJson,
 } from "../scripts/common.mjs";
-import { prepareHost } from "../scripts/hosts.mjs";
+import { prepareHost, verifyForkArtifact } from "../scripts/hosts.mjs";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const hasTypeScript = existsSync(join(repoRoot, "node_modules/typescript/package.json"));
 const testOptions = { skip: !hasTypeScript && "Requires npm ci devDependencies" };
+
+await test("pack-fork help prints usage without requiring arguments", () => {
+  const cli = fileURLToPath(new URL("../scripts/pack-fork.mjs", import.meta.url));
+  for (const flag of ["-h", "--help"]) {
+    const result = spawnSync(process.execPath, [cli, flag], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage: node scripts\/pack-fork\.mjs SOURCE OUTPUT EXPECTED_SHA/);
+    assert.match(result.stdout, /Exit codes:/);
+  }
+});
 
 await test("packs the pinned fork and install lock from a parent cwd", testOptions, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pack-fork-test-"));
@@ -194,6 +206,7 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
 
   exec(process.execPath, [cli, "fork", "artifacts", ref]);
   const receipt = readObject(join(output, "receipt.json"));
+  assert.deepEqual(verifyForkArtifact(output), receipt);
   assert.equal(receipt.ref, ref);
   assert.equal(receipt.node, process.version);
   assert.equal(receipt.npm, exec("npm", ["--version"], source));
@@ -207,7 +220,9 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
   assert.ok(pkg && typeof pkg.file === "string");
   assert.match(pkg.file, /^tarballs\/earendil-works-pi-coding-agent-1\.2\.3-[a-f0-9]{12}\.tgz$/);
   const tarball = join(output, pkg.file);
+  const expectedIntegrity = `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`;
   assert.equal(pkg.sha256, hash(tarball));
+  assert.equal(pkg.integrity, expectedIntegrity);
   const manifest = readObject(join(output, "manifest.json"));
   assert.deepEqual(manifest.source, { commit: ref, dirty: false });
   assert.deepEqual(manifest.packages, [
@@ -215,7 +230,7 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
       name: codingAgent,
       version: "1.2.3",
       tarball: pkg.file,
-      integrity: `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`,
+      integrity: expectedIntegrity,
     },
   ]);
   assert.deepEqual(readdirSync(output).sort(), [
@@ -228,6 +243,10 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
   ]);
   assert.deepEqual(readFileSync(join(output, "install-lock/package-lock.json")), sourceLockBytes);
   assert.equal(receipt.artifactManifestSha256, hash(join(output, "manifest.json")));
+  assert.deepEqual(
+    Object.keys(readRecord(receipt.installFiles)).sort(),
+    [...FORK_INSTALL_FILES].sort(),
+  );
   for (const [file, digest] of Object.entries(readRecord(receipt.installFiles))) {
     assert.equal(hash(join(output, file)), digest);
   }
@@ -303,6 +322,100 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
       rmSync(path);
     }
   }
+
+  await t.test("cleans up partial output on dirty-source or post-pack failure", () => {
+    const dirtyFile = join(source, "untracked.txt");
+    writeFileSync(dirtyFile, "dirty\n");
+    try {
+      const dirty = spawnSync(process.execPath, [cli, "fork", "dirty-output", ref], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+      });
+      assert.notEqual(dirty.status, 0);
+      assert.match(dirty.stderr, /AssertionError/);
+      assert.equal(existsSync(join(root, "dirty-output")), false);
+    } finally {
+      rmSync(dirtyFile, { force: true });
+    }
+
+    const postPackOutput = join(root, "post-pack-failure");
+    const preload = join(root, "fail-install-lock.mjs");
+    writeFileSync(
+      preload,
+      `import fs from "node:fs";
+       import { syncBuiltinESMExports } from "node:module";
+       const { mkdirSync } = fs;
+       fs.mkdirSync = (target, opts) => {
+         if (typeof target === "string" && target.endsWith("/post-pack-failure/install-lock")) {
+           throw new Error("fixture install-lock denied");
+         }
+         return mkdirSync(target, opts);
+       };
+       syncBuiltinESMExports();`,
+    );
+    const postPack = spawnSync(
+      process.execPath,
+      ["--import", preload, cli, "fork", "post-pack-failure", ref],
+      { cwd: root, env, encoding: "utf8" },
+    );
+    assert.notEqual(postPack.status, 0);
+    assert.match(postPack.stderr, /fixture install-lock denied/);
+    assert.equal(existsSync(postPackOutput), false);
+  });
+
+  await t.test("preserves a pre-existing dangling symlink output on failure", () => {
+    const dangling = join(root, "dangling-output");
+    symlinkSync(join(root, "missing-target"), dangling);
+    const result = spawnSync(process.execPath, [cli, "fork", "dangling-output", ref], {
+      cwd: root,
+      env,
+      encoding: "utf8",
+    });
+    assert.notEqual(result.status, 0);
+    assert.equal(lstatSync(dangling).isSymbolicLink(), true);
+  });
+
+  await t.test("rejects an install lock with only a nested coding-agent entry", () => {
+    writeJson(sourceLock, {
+      lockfileVersion: 3,
+      packages: {
+        "": installManifest,
+        [`node_modules/foo/node_modules/${codingAgent}`]: { version: "1.2.3" },
+        "node_modules/fixture-optional": optional,
+      },
+    });
+    try {
+      exec("git", ["-c", "core.hooksPath=/dev/null", "add", sourceLock], source);
+      exec(
+        "git",
+        [
+          "-c",
+          "user.name=Pack test",
+          "-c",
+          "user.email=pack@example.invalid",
+          "-c",
+          "core.hooksPath=/dev/null",
+          "commit",
+          "--quiet",
+          "-m",
+          "Nested-only coding-agent lock",
+        ],
+        source,
+      );
+      const nestedRef = exec("git", ["rev-parse", "HEAD"], source);
+      const result = spawnSync(process.execPath, [cli, "fork", "nested-only-out", nestedRef], {
+        cwd: root,
+        env,
+        encoding: "utf8",
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Source installer lock is missing top-level node_modules\//);
+      assert.equal(existsSync(join(root, "nested-only-out")), false);
+    } finally {
+      exec("git", ["reset", "--hard", ref], source);
+    }
+  });
 
   await t.test("packs from a sparse workflow checkout using the fork's TypeScript", () => {
     const workflowScripts = join(root, "workflow-source/scripts");
@@ -392,6 +505,48 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
       declaration:
         '#!/usr/bin/env node\n/// <reference path="../../telemetry/dist/index.d.ts" preserve="true" />',
       specifier: "../../telemetry/dist/index.d.ts",
+    },
+    {
+      kind: "a triple-slash type reference directive",
+      file: "types.d.ts",
+      declaration: '/// <reference types="../other.d.ts" />',
+      specifier: "../other.d.ts",
+    },
+    {
+      kind: "an absolute triple-slash file reference",
+      file: "dist/absolute-reference.d.ts",
+      declaration: '/// <reference path="/etc/hosts" />',
+      specifier: "/etc/hosts",
+    },
+    {
+      kind: "a UNC triple-slash file reference",
+      file: "dist/unc-reference.d.ts",
+      declaration: '/// <reference path="//server/share/types.d.ts" />',
+      specifier: "//server/share/types.d.ts",
+    },
+    {
+      kind: "a Windows drive triple-slash file reference",
+      file: "dist/win-reference.d.ts",
+      declaration: '/// <reference path="C:\\secret\\types.d.ts" />',
+      specifier: "C:\\secret\\types.d.ts",
+    },
+    {
+      kind: "an absolute triple-slash type reference",
+      file: "dist/absolute-types.d.ts",
+      declaration: '/// <reference types="/etc/hosts" />',
+      specifier: "/etc/hosts",
+    },
+    {
+      kind: "a UNC triple-slash type reference",
+      file: "dist/unc-types.d.ts",
+      declaration: '/// <reference types="//server/share/types.d.ts" />',
+      specifier: "//server/share/types.d.ts",
+    },
+    {
+      kind: "a Windows drive triple-slash type reference",
+      file: "dist/win-types.d.ts",
+      declaration: '/// <reference types="C:/secret/types.d.ts" />',
+      specifier: "C:/secret/types.d.ts",
     },
     {
       kind: "a module augmentation",
