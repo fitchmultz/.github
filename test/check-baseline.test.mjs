@@ -911,6 +911,16 @@ await test(
         run: 'curl "https://example.org/tool_${{ env.ARCH }}_linux.tar.gz"',
       },
       { run: 'curl "https://example.org/tool-${MISSING_ARCH:-amd64}.tar.gz"' },
+      { run: 'arch=amd64; curl "https://example.org/tool-${MISSING_ARCH:-$arch}.tar.gz"' },
+      {
+        run: 'if [ -f flag ]; then url=https://example.org/a; else url=https://example.org/b; fi; curl --url="$url"',
+      },
+      {
+        run: 'if [ -f flag ]; then url=https://example.org/a; else url=https://example.org/b; fi; curl --expand-url="$url"',
+      },
+      {
+        run: 'if [ -f flag ]; then out=one.tar.gz; else out=two.tar.gz; fi; curl -o"$out" https://example.org/tool-amd64.tar.gz',
+      },
       { run: "curl --expand-url=https://example.org/tool-amd64.tar.gz" },
       {
         run: 'if [ -f flag ]; then opt=--platform=linux/amd64; else opt=--platform=linux/arm64; fi; docker build "$opt" .',
@@ -948,10 +958,10 @@ await test(
     workflow([
       { uses: "./.github/actions/fetch" },
       {
-        run: 'if [ -f flag ]; then out=one.tar.gz; else out=two.tar.gz; fi; curl -o "$out" https://example.org/tool-arm64.tar.gz',
+        run: 'if [ -f flag ]; then out=one.tar.gz; else out=two.tar.gz; fi; curl -o "$out" https://example.org/tool-arm64.tar.gz; curl --output="$out" https://example.org/tool-arm64.tar.gz; curl -o"$out" https://example.org/tool-arm64.tar.gz; wget -O"$out" https://example.org/tool-arm64.tar.gz',
       },
       {
-        run: 'if [ -f flag ]; then tag=preview; image=worker; else tag=stable; image=api; fi; docker build -t "$tag" .; docker run "$image"',
+        run: 'if [ -f flag ]; then tag=preview; image=worker; else tag=stable; image=api; fi; docker build -t "$tag" -t "app:ci--platform-$tag" -t "--platform-tag-$tag" .; docker run "$image"',
       },
       ...[
         { probe: '"$(uname -m)"', x64: "x86_64", arm64: "aarch64" },

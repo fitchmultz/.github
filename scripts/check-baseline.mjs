@@ -186,10 +186,15 @@ const shellSource = (text) =>
 
 // Workflow scripts are trusted repository files; track definite single-string values directly
 // and reject variables that diverge across non-architecture branches at download/Docker sinks.
-const BRANCHED = Symbol("branched");
-const BRANCHED_PLATFORM = Symbol("branched-platform");
-/** @typedef {string | typeof BRANCHED | typeof BRANCHED_PLATFORM} Value */
+/** @typedef {{ readonly prefix: string, readonly platform: boolean }} BranchedValue */
+/** @typedef {string | BranchedValue} Value */
 /** @typedef {Map<string, Value>} Values */
+
+/** @param {string} prefix @param {boolean} [platform] @returns {BranchedValue} */
+const branchedValue = (prefix, platform = false) => ({
+  prefix,
+  platform: platform || prefix.startsWith("--platform="),
+});
 
 const variableName = /^[A-Za-z_]\w*$/;
 
@@ -212,7 +217,7 @@ function variableReference(part) {
     return { name, fallback: undefined };
   }
   if (operation.type === "Default" && operation.operator === ":-") {
-    return { name, fallback: operation.operand.value };
+    return { name, fallback: operation.operand };
   }
   return;
 }
@@ -223,33 +228,52 @@ const unquote = (part) =>
 /** @param {WordPart} part */
 const partText = (part) => ("value" in part ? part.value : part.text);
 
+/** @param {Value} value */
+const isPlatformFlag = (value) =>
+  (typeof value !== "string" && value.platform) ||
+  value === "--platform=linux/amd64" ||
+  value === "--platform";
+
+/** @param {WordPart} part @param {Values} values @returns {Value} */
+function expandPart(part, values) {
+  const ref = variableReference(part);
+  if (ref === undefined) {
+    return partText(part);
+  }
+  const bound = values.get(ref.name);
+  if (bound === undefined || bound === "") {
+    return ref.fallback === undefined ? (bound ?? part.text) : expandWord(ref.fallback, values);
+  }
+  if (typeof bound !== "string" && ref.fallback !== undefined) {
+    return isPlatformFlag(expandWord(ref.fallback, values))
+      ? branchedValue(bound.prefix, true)
+      : bound;
+  }
+  return bound;
+}
+
 /** @param {Word} word @param {Values} values @returns {Value} */
 function expandWord(word, values) {
   if (word.parts === undefined) {
     return word.value;
   }
+  /** @type {string[]} */
   const text = [];
-  let branched = false;
+  /** @type {string | undefined} */
+  let prefix;
+  let platform = false;
   for (const part of word.parts.flatMap(unquote)) {
-    const ref = variableReference(part);
-    if (ref === undefined) {
-      text.push(partText(part));
-      continue;
-    }
-    const bound = values.get(ref.name);
-    if (bound === BRANCHED_PLATFORM) {
-      return BRANCHED_PLATFORM;
-    }
-    if (bound === BRANCHED) {
-      if (text.join("").startsWith("--platform=")) {
-        return BRANCHED_PLATFORM;
+    const piece = expandPart(part, values);
+    if (typeof piece === "string") {
+      if (prefix === undefined) {
+        text.push(piece);
       }
-      branched = true;
-      continue;
+    } else {
+      prefix ??= text.join("") + piece.prefix;
+      platform ||= piece.platform;
     }
-    text.push(bound === "" ? (ref.fallback ?? bound) : (bound ?? ref.fallback ?? part.text));
   }
-  return branched ? BRANCHED : text.join("");
+  return prefix === undefined ? text.join("") : branchedValue(prefix, platform);
 }
 
 /** @param {string} text */
@@ -283,12 +307,28 @@ const longDownloadOpt =
 const x86UrlPattern =
   /^https?:\/\/[^/\s"'?#]+[/?#][^\s"']*(?<![a-z0-9])(?:x86_64|x86-64|amd64|x64)(?![a-z0-9])/i;
 
+const shortDownloadOptChars = {
+  curl: /[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/,
+  wget: /[aABDeilnoOPQRtTUwX]/,
+};
+
 /** @param {"curl" | "wget"} cmd @param {string} opt */
 const takesDownloadOpt = (cmd, opt) =>
   opt.startsWith("--")
     ? longDownloadOpt.test(opt)
-    : opt.search(cmd === "curl" ? /[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/ : /[aABDeilnoOPQRtTUwX]/) ===
-      opt.length - 1;
+    : opt.search(shortDownloadOptChars[cmd]) === opt.length - 1;
+
+/** @param {"curl" | "wget"} cmd @param {string} prefix */
+function attachedNonUrlOpt(cmd, prefix) {
+  if (prefix.startsWith("--")) {
+    return (
+      /^--[\w-]+=/.test(prefix) &&
+      !prefix.startsWith("--url=") &&
+      !(cmd === "curl" && prefix.startsWith("--expand-url="))
+    );
+  }
+  return prefix.startsWith("-") && prefix.search(shortDownloadOptChars[cmd]) >= 1;
+}
 
 /** @param {"curl" | "wget"} cmd @param {readonly Value[]} args */
 function hasX86DownloadTarget(cmd, args) {
@@ -298,7 +338,9 @@ function hasX86DownloadTarget(cmd, args) {
     if (skip) {
       skip = false;
     } else if (typeof arg !== "string") {
-      return true;
+      if (!options || !attachedNonUrlOpt(cmd, arg.prefix)) {
+        return true;
+      }
     } else if (!options || !arg.startsWith("-")) {
       if (x86UrlPattern.test(arg)) {
         return true;
@@ -474,7 +516,7 @@ function selectsAmd64Platform(args) {
     const next = flags[i + 1];
     return (
       arg === "--platform=linux/amd64" ||
-      arg === BRANCHED_PLATFORM ||
+      (typeof arg !== "string" && arg.platform) ||
       (arg === "--platform" && (next === "linux/amd64" || typeof next !== "string"))
     );
   });
@@ -516,15 +558,7 @@ function checkHomeCommands(script, env, loc) {
       if (first !== undefined && vals.every((val) => val === first)) {
         values.set(name, first);
       } else {
-        values.set(
-          name,
-          vals.some(
-            (val) =>
-              val === BRANCHED_PLATFORM || val === "--platform=linux/amd64" || val === "--platform",
-          )
-            ? BRANCHED_PLATFORM
-            : BRANCHED,
-        );
+        values.set(name, branchedValue("", vals.some(isPlatformFlag)));
       }
     }
   }
