@@ -1168,7 +1168,15 @@ await test(
       },
       // Fix #11: export / readonly persist prefix assignments in enclosing scope.
       { run: 'ARCH=amd64 export FOO=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' },
-      { run: 'ARCH=amd64 readonly BAR=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' },
+      { run: 'ARCH=amd64 readonly BAR=1\ncurl -fsSL "https://example.org/tool-${ARCH}.tar.gz"' }, // P1: compound shell tests, glob patterns, and unresolved RHS expansions must NOT prune ARM branches.
+      { run: `if [[ "$RUNNER_ARCH" == ARM64 && -n "$TOKEN" ]]; then ${x86}; else :; fi` },
+      { run: `if [ "$RUNNER_ARCH" = "ARM64" -a -n "$TOKEN" ]; then ${x86}; else :; fi` },
+      { run: `if [[ "$RUNNER_ARCH" == *ARM* ]]; then ${x86}; else :; fi` },
+      { run: `if [[ "$RUNNER_ARCH" == "$WANTED" ]]; then ${x86}; else :; fi` },
+      // P2: function mutations (unset -f) in subshells/command substitutions/pipelines stay isolated.
+      { run: `fetch() { ${x86}; }\n(unset -f fetch)\nfetch` },
+      { run: `fetch() { ${x86}; }\nx=$(unset -f fetch)\necho "$x"\nfetch` },
+      { run: `fetch() { ${x86}; }\necho ok | { unset -f fetch; }\nfetch` },
     ];
     for (const step of unsafeSteps) {
       writeWorkflow([step]);
@@ -1227,6 +1235,14 @@ await test(
       },
       {
         run: `dl() { ${x86}; }\nif [ "$(uname -m)" = x86_64 ]; then dl; else echo arm; fi\nunset -f dl\ndl`,
+      },
+      // P2: function definitions inside a subshell do not leak to the outer shell.
+      {
+        run: [
+          `fetch() { ${arm}; }`,
+          `(fetch() { ${x86}; }; if [ "$(uname -m)" = x86_64 ]; then fetch; else echo sub; fi)`,
+          "fetch",
+        ].join("\n"),
       },
     ]);
     run(0);

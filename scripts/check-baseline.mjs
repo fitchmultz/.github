@@ -528,33 +528,40 @@ const isPositionalParam = (/** @type {string} */ key) => /^(?:[1-9]\d*|@|\*)$/.t
 const validIdentifier = /^[A-Za-z_]\w*$/;
 
 /** @param {string} s */
-function arm64For(s) {
+const arm64For = (s) => {
   if (s.includes("RUNNER_ARCH")) {
     return "ARM64";
   }
   return s.includes("uname") ? "aarch64" : "arm64";
-}
+};
+
+const archTestRe = /^(!\s+)?(\[\[|\[|test)\s+(!\s+)?(.+?)\s+(==?|!=)\s+(.+?)(?:\s+(\]\]|\]))?$/;
+/** @type {Record<string, string | undefined>} */
+const closingBracket = { "[[": "]]", "[": "]", test: undefined };
+const unquote = (/** @type {string} */ s) => (/^"[^"]*"$|^'[^']*'$/.test(s) ? s.slice(1, -1) : s);
+const probeOf = (/** @type {string} */ s) => (probe.test(unquote(s)) ? unquote(s) : undefined);
+const literalOf = (/** @type {string} */ s) =>
+  /^[A-Za-z0-9._-]+$/.test(unquote(s)) ? unquote(s) : undefined;
 
 /** @param {If | Elif} node @param {string} source @param {(text: string) => string} expand */
 function architectureTest(node, source, expand) {
   if (node.type === "If" && node.else === undefined && node.elif.length === 0) {
     return;
   }
-  const cond = expand(source.slice(node.clause.pos, node.clause.end)).trim();
-  const re =
-    /^(!\s+)?(?:\[{1,2}|test)\s+(!\s+)?["']?(.+?)["']?\s+(==?|!=)\s+["']?(.+?)["']?(?:\s+\]{1,2})?$/;
-  const match = re.exec(cond);
-  if (match === null) {
+  const match = archTestRe.exec(expand(source.slice(node.clause.pos, node.clause.end)).trim());
+  if (match === null || closingBracket[match[2] ?? ""] !== match[7]) {
     return;
   }
-  const [, outerNot, innerNot, left = "", op, right = ""] = match;
-  if (!probe.test(left) && !probe.test(right)) {
+  const [, outerNot, , innerNot, left = "", op, right = ""] = match;
+  const lp = probeOf(left);
+  const [archProbe, lit] =
+    lp === undefined ? [probeOf(right), literalOf(left)] : [lp, literalOf(right)];
+  if (archProbe === undefined || lit === undefined) {
     return;
   }
-  const eq = probe.test(left) ? right === arm64For(left) : left === arm64For(right);
-  const flips =
-    Number(op === "!=") + Number(outerNot !== undefined) + Number(innerNot !== undefined);
-  return flips % 2 === 1 ? !eq : eq;
+  const eq = lit === arm64For(archProbe);
+  const neg = Number(op === "!=") + Number(outerNot !== undefined) + Number(innerNot !== undefined);
+  return neg % 2 === 1 ? !eq : eq;
 }
 
 /** @param {readonly string[]} args @param {(text: string) => ReadonlySet<string>} possibilities */
@@ -669,7 +676,7 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
   const source = shellSource(script);
   let values = cloneValues(initialValues);
   /** @type {Map<string, SyntaxNode>} */
-  const functions = new Map(initialFunctions ?? []);
+  let functions = new Map(initialFunctions ?? []);
   /** @type {Set<string>} */
   const callStack = new Set();
   /** @type {Map<string, Set<string> | undefined>[]} */
@@ -686,13 +693,14 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
 
   /** @param {() => void} callback */
   function isolated(callback) {
-    const before = values;
-    values = cloneValues(before);
+    const [prevValues, prevFunctions] = [values, functions];
+    values = cloneValues(prevValues);
+    functions = new Map(prevFunctions);
     try {
       callback();
       return values;
     } finally {
-      values = before;
+      [values, functions] = [prevValues, prevFunctions];
     }
   }
 
@@ -903,6 +911,10 @@ function analyzeShell(script, initialValues, loc, depth = 0, initialFunctions) {
     for (const clause of [node, ...node.elif]) {
       visit(clause.clause);
       const target = architectureTest(clause, source, expand);
+      if (target === true && branches.length === 0) {
+        visit(clause.then);
+        return;
+      }
       if (target !== false) {
         branches.push(isolated(() => visit(clause.then)));
       }
@@ -1054,12 +1066,8 @@ async function checkShell(files, report) {
     tasks.push(async (o) => {
       workflows.forEach(checkRunnerArchitecture);
       await run(o, shellcheck, ["--version"]);
-      const base = [
-        "-shellcheck",
-        shellcheck,
-        "-ignore",
-        'property "workflow_(sha|repository)" is not defined',
-      ];
+      const ignoreWf = 'property "workflow_(sha|repository)" is not defined';
+      const base = ["-shellcheck", shellcheck, "-ignore", ignoreWf];
       const queued = workflows.filter(validatedQueue);
       const strict = workflows.filter((f) => !queued.includes(f));
       if (strict.length > 0) {
