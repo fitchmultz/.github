@@ -15,13 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  bufferedReporter,
-  readObject,
-  readRecord,
-  spawnCapture,
-  writeJson,
-} from "../scripts/common.mjs";
+import { readObject, readRecord, spawnCapture, writeJson } from "../scripts/common.mjs";
 import { checkQuality } from "../scripts/check-quality.mjs";
 import { tsCommentViolation, tsCommentViolations } from "../scripts/oxlint-ts-comments.mjs";
 
@@ -508,45 +502,39 @@ await test(
   "checkQuality gates format:check on sources+records and flags unlinted scope entries",
   { skip: !hasToolchain && "Requires npm ci devDependencies" },
   async () => {
-    const formatBuffer = bufferedReporter();
+    const capture = () => {
+      let out = "";
+      return {
+        reporter: {
+          write: (/** @type {string} */ text) => {
+            out += text;
+          },
+          log: (/** @type {string} */ line) => {
+            out += `${line}\n`;
+          },
+          error: () => {},
+          errorLine: () => {},
+        },
+        text: () => out,
+      };
+    };
+    const formatBuffer = capture();
     const formatOk = await checkQuality(
       { files: ["README.md"], sources: [], records: ["README.md"], configs: [] },
       "format:check",
       formatBuffer.reporter,
     );
     assert.equal(formatOk, true);
-    let formatOut = "";
-    formatBuffer.replay({
-      write: (text) => {
-        formatOut += text;
-      },
-      log: (line) => {
-        formatOut += `${line}\n`;
-      },
-      error: () => {},
-      errorLine: () => {},
-    });
-    assert.match(formatOut, /^format: exit 0$/m);
+    assert.match(formatBuffer.text(), /^format: exit 0$/m);
 
-    const lintBuffer = bufferedReporter();
+    const lintBuffer = capture();
     const lintOk = await checkQuality(
       { files: ["README.md"], sources: ["README.md"], records: [], configs: [] },
       "lint",
       lintBuffer.reporter,
     );
     assert.equal(lintOk, false);
-    let lintOut = "";
-    lintBuffer.replay({
-      write: (text) => {
-        lintOut += text;
-      },
-      log: (line) => {
-        lintOut += `${line}\n`;
-      },
-      error: () => {},
-      errorLine: () => {},
-    });
-    assert.match(lintOut, /scope: README\.md is outside the lint selection/);
+    assert.match(lintBuffer.text(), /scope: README\.md is outside the lint selection/);
   },
 );
 
