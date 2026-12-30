@@ -448,7 +448,7 @@ function reuseModules(staged, modules) {
     renameSync(modules, destination);
     return true;
   } catch (error) {
-    if (isRecord(error) && error.code === "EXDEV") {
+    if (error instanceof Error && "code" in error && error.code === "EXDEV") {
       return false;
     }
     throw error;

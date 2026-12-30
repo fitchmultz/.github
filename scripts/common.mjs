@@ -1,16 +1,27 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  chmodSync,
+  closeSync,
+  constants,
   cpSync,
   existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readdirSync,
+  readlinkSync,
+  readSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** @import { SpawnSyncOptions } from "node:child_process" */
 
@@ -35,10 +46,10 @@ import { delimiter, dirname, join, resolve } from "node:path";
  * @typedef {{ os: string, node: string, host: "official" | "fork", label: "official" | "fork" }} FleetLane
  */
 
-/** @typedef {Omit<SpawnSyncOptions, "encoding"> & { quiet?: boolean }} RunOptions */
+/** @typedef {Omit<SpawnSyncOptions, "encoding" | "stdio"> & { quiet?: boolean }} RunOptions */
 
 export const codingAgent = "@earendil-works/pi-coding-agent";
-export const defaultNode = "26";
+const defaultNode = "26";
 /**
  * @param {string} os
  * @returns {"darwin" | "linux"}
@@ -74,10 +85,18 @@ function hostLanes(os, node) {
  * @returns {FleetLane[]}
  */
 export function fleetLanes(entry, hostMode = "both") {
+  assert.ok(entry.nodes === undefined || entry.nodes.length > 0, `${entry.repo}: nodes is empty`);
   const primaryOs = entry.os ?? "ubuntu-latest";
   const primary = (entry.nodes ?? [defaultNode]).flatMap((node) => hostLanes(primaryOs, node));
   const extra = (entry.extraPlatforms ?? []).flatMap((os) => hostLanes(os, defaultNode));
-  return [...primary, ...extra].filter((lane) => hostMode === "both" || lane.host === hostMode);
+  /** @type {Map<string, FleetLane>} */
+  const lanes = new Map();
+  for (const lane of [...primary, ...extra]) {
+    if (hostMode === "both" || lane.host === hostMode) {
+      lanes.set(`${lane.os}\0${lane.node}\0${lane.host}`, lane);
+    }
+  }
+  return [...lanes.values()];
 }
 
 /**
@@ -110,26 +129,127 @@ export const awaitsFirstPublication = (entry, name = entry?.npmPackage) =>
   name === entry.npmPackage &&
   name === `@fitchmultz/${entry.repo}` &&
   entry.npmRelease === "automatic";
+
+const MAX_TEXT_BYTES = 32 * 1024 * 1024;
+
+/** @param {string} file */
+function readBoundedText(file) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    assert.ok(stat.isFile(), `${file}: Expected a regular file`);
+    const sizeError = `${file}: Text exceeds ${String(MAX_TEXT_BYTES)} bytes`;
+    assert.ok(stat.size <= MAX_TEXT_BYTES, sizeError);
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const chunks = [];
+    let remaining = MAX_TEXT_BYTES;
+    while (remaining > 0) {
+      const bytes = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+      if (bytes === 0) {
+        break;
+      }
+      chunks.push(decoder.decode(buffer.subarray(0, bytes), { stream: true }));
+      remaining -= bytes;
+    }
+    if (remaining === 0) {
+      // The file can grow after the first fstat; never read past the bound to check for EOF.
+      assert.ok(fstatSync(fd).size <= MAX_TEXT_BYTES, sizeError);
+    }
+    chunks.push(decoder.decode());
+    return chunks.join("");
+  } catch (error) {
+    if (
+      error instanceof TypeError &&
+      "code" in error &&
+      error.code === "ERR_ENCODING_INVALID_ENCODED_DATA"
+    ) {
+      throw new TypeError(`${file}: Invalid UTF-8`, { cause: error });
+    }
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * @param {string} file
  * @returns {unknown}
  */
-export const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
+export function readJson(file) {
+  const source = readBoundedText(file);
+  try {
+    return JSON.parse(source);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`${file}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
+}
 /**
  * @param {string} file
  * @param {unknown} value
  */
-export const writeJson = (file, value) =>
-  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+export function writeJson(file, value) {
+  const json = JSON.stringify(value, null, 2);
+  assert.ok(typeof json === "string", `Cannot serialize JSON for ${file}`);
+  const temporary = join(dirname(file), `.json-${randomUUID()}.tmp`);
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  const mode = stat?.isFile() === true ? stat.mode & 0o777 : undefined;
+  const fd = openSync(temporary, "wx", mode);
+  try {
+    try {
+      writeFileSync(fd, `${json}\n`);
+      if (mode !== undefined) {
+        fchmodSync(fd, mode);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, file);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
 /** @param {string} file */
-export const sha256 = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
+export function sha256(file) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const fd = openSync(file, "r");
+  try {
+    let bytes = readSync(fd, buffer);
+    while (bytes > 0) {
+      hash.update(buffer.subarray(0, bytes));
+      bytes = readSync(fd, buffer);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+/** @param {string} url */
+export const normalizeRepoUrl = (url) =>
+  url
+    .replace(/^git\+/, "")
+    .replace(/\.git\/?$/, "")
+    .replace(/\/$/, "");
+/** @param {NodeJS.ArrayBufferView} bytes */
+export const sha512Sri = (bytes) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 /**
  * Parsed JSON objects keep unknown field values until each field is checked.
  * @param {unknown} value
  * @returns {value is Record<string, unknown>}
  */
-export const isRecord = (value) =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+export function isRecord(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  /** @type {unknown} */
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
 
 /**
  * @param {unknown} value
@@ -152,7 +272,7 @@ export function readArray(value, message = "Expected an array") {
 }
 
 /** @param {string} path */
-export const readObject = (path) => readRecord(readJson(path));
+export const readObject = (path) => readRecord(readJson(path), `${path}: Expected a JSON object`);
 /** @param {unknown} value */
 export const records = (value) => readArray(value).map((item) => readRecord(item));
 /** @param {unknown} value @param {string} [message] */
@@ -186,7 +306,8 @@ export function githubHeaders() {
   /** @type {Record<string, string>} */
   const headers = { Accept: "application/vnd.github+json" };
   const token = process.env.GH_TOKEN;
-  if (token !== undefined && token !== "") {
+  if (token !== undefined) {
+    assert.ok(token.trim() !== "" && !/[^\x20-\x7E]/.test(token), "Invalid GH_TOKEN");
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
@@ -210,13 +331,14 @@ function forwardOutput(text, stream) {
  * @param {RunOptions} [options]
  * @returns {string}
  */
-export function run(command, args, { quiet = false, ...options } = {}) {
+export function run(command, args, { quiet = false, timeout = 600_000, ...options } = {}) {
   console.log(`$ ${command} ${args.join(" ")}`);
   const result = spawnSync(command, args, {
-    encoding: "utf8",
-    timeout: 600_000,
     maxBuffer: 64 * 1024 * 1024,
     ...options,
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout,
   });
   if (!quiet || result.status !== 0) {
     forwardOutput(result.stdout, process.stdout);
@@ -228,7 +350,7 @@ export function run(command, args, { quiet = false, ...options } = {}) {
   if (result.status !== 0) {
     throw new Error(`${command} exited ${String(result.status)} (${result.signal ?? "no signal"})`);
   }
-  return result.stdout;
+  return typeof result.stdout === "string" ? result.stdout : "";
 }
 
 /**
@@ -239,8 +361,8 @@ export function run(command, args, { quiet = false, ...options } = {}) {
  * @property {(line: string) => void} errorLine Write one line to stderr.
  */
 
-/** @type {Reporter} */
-export const consoleReporter = {
+/** @type {Readonly<Reporter>} */
+export const consoleReporter = Object.freeze({
   write: (text) => {
     process.stdout.write(text);
   },
@@ -253,13 +375,13 @@ export const consoleReporter = {
   errorLine: (line) => {
     console.error(line);
   },
-};
+});
 
 /**
  * Buffers stdout and stderr independently so concurrent checks can replay deterministic output.
  * @returns {{ reporter: Reporter, replay: (target: Reporter) => void }}
  */
-export function bufferedReporter() {
+function bufferedReporter() {
   /** @type {string[]} */
   const stdout = [];
   /** @type {string[]} */
@@ -357,35 +479,46 @@ const toFailure = (reason) => (reason instanceof Error ? reason : new Error(Stri
  * @returns {Promise<CapturedResult>}
  */
 export function spawnCapture(command, args, options = {}) {
-  const timeout =
-    options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
+  const { timeout } = options;
+  assert.ok(
+    timeout === undefined ||
+      timeout === 0 ||
+      (Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647),
+    "timeout must be 0 or a positive integer no greater than 2147483647",
+  );
   return new Promise((complete) => {
-    const child = execFile(
-      command,
-      args,
-      {
-        cwd: options.cwd,
-        env: options.env,
-        encoding: "utf8",
-        maxBuffer: 64 * 1024 * 1024,
-        timeout,
-      },
-      (error, stdout, stderr) => {
-        const exitFailure = error !== null && typeof error.code === "number";
-        const failed = error !== null && !exitFailure;
-        complete({
-          status: failed ? null : child.exitCode,
-          signal: child.signalCode,
-          stdout: typeof stdout === "string" ? stdout : "",
-          stderr: typeof stderr === "string" ? stderr : "",
-          error: failed ? error : undefined,
-        });
-      },
-    );
-    const stdin = child.stdin;
-    if (stdin !== null) {
-      stdin.on("error", () => undefined);
-      stdin.end(options.input);
+    /** @type {import("node:child_process").ChildProcess | undefined} */
+    let started;
+    try {
+      const child = execFile(
+        command,
+        args,
+        {
+          cwd: options.cwd,
+          env: options.env,
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+          timeout,
+        },
+        (error, stdout, stderr) => {
+          const exitFailure =
+            error !== null && typeof error.code === "number" && error.killed !== true;
+          const failed = error !== null && !exitFailure;
+          complete({
+            status: failed ? null : child.exitCode,
+            signal: child.signalCode,
+            stdout: typeof stdout === "string" ? stdout : "",
+            stderr: typeof stderr === "string" ? stderr : "",
+            error: failed ? error : undefined,
+          });
+        },
+      );
+      started = child;
+      child.stdin?.on("error", () => undefined).end(options.input);
+    } catch (error) {
+      started?.stdin?.destroy();
+      started?.kill();
+      complete({ status: null, signal: null, stdout: "", stderr: "", error: toFailure(error) });
     }
   });
 }
@@ -416,7 +549,7 @@ function isPublishedMetadata(value) {
     repository.url.length > 0 &&
     isRecord(dist) &&
     typeof dist.integrity === "string" &&
-    dist.integrity.length > 0
+    dist.integrity.startsWith("sha512-")
   );
 }
 
@@ -438,6 +571,23 @@ function parsePublishedMetadata(stdout, name) {
   return metadata;
 }
 
+/** @param {string|null|undefined} stdout @param {string|null|undefined} stderr */
+function isRegistryNotFound(stdout, stderr) {
+  if (/^npm (?:ERR!|error) code E404\r?$/m.test(stderr ?? "")) {
+    return true;
+  }
+  try {
+    /** @type {unknown} */
+    const value = JSON.parse(stdout ?? "");
+    return isRecord(value) && isRecord(value.error) && value.error.code === "E404";
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 /**
  * Reads published `latest` metadata; returns null only for a registry 404 of a channel that
  * awaits its first publication.
@@ -455,15 +605,15 @@ export function publishedMetadata(entry, args, { env, timeout } = {}) {
     timeout,
     maxBuffer: 64 * 1024 * 1024,
   });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status === 0) {
+  if (result.error === undefined && result.status === 0) {
     return parsePublishedMetadata(result.stdout, entry.npmPackage);
   }
   forwardOutput(result.stdout, process.stdout);
   forwardOutput(result.stderr, process.stderr);
-  if (awaitsFirstPublication(entry) && /\bE404\b/.test(`${result.stdout}\n${result.stderr}`)) {
+  if (result.error) {
+    throw result.error;
+  }
+  if (awaitsFirstPublication(entry) && isRegistryNotFound(result.stdout, result.stderr)) {
     return null;
   }
   throw new Error(`npm exited ${String(result.status)} (${result.signal ?? "no signal"})`);
@@ -483,9 +633,11 @@ export function isolatedEnvironment(directory) {
   const globalConfig = join(root, "global.npmrc");
   mkdirSync(join(home, ".pi", "agent"), { recursive: true });
   mkdirSync(tmp, { recursive: true });
+  const hostPath = process.env.PATH;
+  const cache = process.env.npm_config_cache;
   /** @type {NodeJS.ProcessEnv} */
   const env = {
-    PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+    PATH: [dirname(process.execPath), ...(present(hostPath) ? [hostPath] : [])].join(delimiter),
     HOME: home,
     USERPROFILE: home,
     APPDATA: home,
@@ -505,7 +657,7 @@ export function isolatedEnvironment(directory) {
     CI: "true",
     GIT_TERMINAL_PROMPT: "0",
     npm_config_registry: "https://registry.npmjs.org",
-    npm_config_cache: process.env.npm_config_cache ?? join(root, "npm-cache"),
+    npm_config_cache: present(cache) ? resolve(cache) : join(root, "npm-cache"),
     npm_config_audit: "false",
     npm_config_fund: "false",
     npm_config_userconfig: userConfig,
@@ -548,7 +700,158 @@ export function worktreePaths(source, trackedOnly = false) {
     cwd: source,
     quiet: true,
   });
-  return paths.split("\0").filter(Boolean);
+  return [...new Set(paths.split("\0").filter(Boolean))];
+}
+
+/**
+ * Never traverse a worktree symlink as a parent. Replace blockers only in the staged copy.
+ * @param {string} root
+ * @param {string} file
+ * @param {boolean} create
+ */
+function stageParents(root, file, create) {
+  let parent = root;
+  for (const part of file.split("/").slice(0, -1)) {
+    parent = join(parent, part);
+    const entry = lstatSync(parent, { throwIfNoEntry: false });
+    if (entry?.isDirectory() !== true) {
+      if (!create) {
+        return false;
+      }
+      rmSync(parent, { recursive: true, force: true });
+      mkdirSync(parent);
+    }
+  }
+  return true;
+}
+
+/** @param {string} source @param {string} target @param {string} file */
+function stageEntry(source, target, file) {
+  const path = file.replace(/\/$/, "");
+  const src = join(source, path);
+  const dest = join(target, path);
+  const srcStat = stageParents(source, path, false)
+    ? lstatSync(src, { throwIfNoEntry: false })
+    : undefined;
+  if (srcStat === undefined) {
+    if (stageParents(target, path, false)) {
+      rmSync(dest, { recursive: true, force: true });
+    }
+    return;
+  }
+  stageParents(target, path, true);
+  if (srcStat.isSymbolicLink()) {
+    // Copy the link itself without resolving dangling targets or cycles before validation.
+    rmSync(dest, { recursive: true, force: true });
+    symlinkSync(readlinkSync(src), dest);
+    return;
+  }
+  const destStat = lstatSync(dest, { throwIfNoEntry: false });
+  if (
+    destStat &&
+    (destStat.isSymbolicLink() ||
+      destStat.isDirectory() !== srcStat.isDirectory() ||
+      destStat.isFile() !== srcStat.isFile())
+  ) {
+    rmSync(dest, { recursive: true, force: true });
+  }
+  if (srcStat.isDirectory() && path === file && !existsSync(join(src, ".git"))) {
+    // A tracked file can become a directory; Git enumerates its non-ignored children separately.
+    mkdirSync(dest, { recursive: true });
+    return;
+  }
+  cpSync(src, dest, { recursive: true, verbatimSymlinks: true });
+  if (srcStat.isFile() && (srcStat.mode & 0o777) !== (lstatSync(dest).mode & 0o777)) {
+    chmodSync(dest, srcStat.mode & 0o777);
+  }
+}
+
+/** @param {string} root @param {string} link */
+function stagedLinkFrame(root, link) {
+  const destination = readlinkSync(link);
+  assert.ok(
+    !isAbsolute(destination),
+    `Staged symlink ${relative(root, link)} has an absolute target`,
+  );
+  const parts = destination.split(sep).filter((part) => part !== "" && part !== ".");
+  return { link, parts: parts.reverse() };
+}
+
+/** @param {string} path */
+function isStagedSymlink(path) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOTDIR") {
+      // An in-tree path through a regular file is dangling just like a missing path.
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** @param {string} root @param {string} link @param {Map<string, string>} resolved */
+function resolveStagedSymlink(root, link, resolved) {
+  const frames = [stagedLinkFrame(root, link)];
+  const active = new Set([link]);
+  let current = dirname(link);
+  while (frames.length > 0) {
+    const frame = frames.at(-1);
+    assert.ok(frame !== undefined);
+    const part = frame.parts.pop();
+    if (part === undefined) {
+      assert.ok(
+        current !== root,
+        `Staged symlink ${relative(root, frame.link)} resolves to the checkout root`,
+      );
+      resolved.set(frame.link, current);
+      active.delete(frame.link);
+      frames.pop();
+      continue;
+    }
+    if (part === "..") {
+      assert.ok(
+        current !== root,
+        `Staged symlink ${relative(root, frame.link)} escapes the staged checkout`,
+      );
+      current = dirname(current);
+      continue;
+    }
+    const candidate = join(current, part);
+    const cached = resolved.get(candidate);
+    if (cached !== undefined) {
+      current = cached;
+    } else if (isStagedSymlink(candidate)) {
+      assert.ok(!active.has(candidate), `Staged symlink cycle at ${relative(root, candidate)}`);
+      active.add(candidate);
+      // Resolve this link before applying the remaining components of its parent frame.
+      frames.push(stagedLinkFrame(root, candidate));
+    } else {
+      current = candidate;
+    }
+  }
+}
+
+/** @param {string} root */
+function validateStagedSymlinks(root) {
+  const directories = [root];
+  /** @type {Map<string, string>} */
+  const resolved = new Map();
+  while (directories.length > 0) {
+    const directory = directories.pop();
+    assert.ok(directory !== undefined);
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (directory === root && entry.name === ".git" && entry.isDirectory()) {
+        continue;
+      }
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        directories.push(path);
+      } else if (entry.isSymbolicLink() && !resolved.has(path)) {
+        resolveStagedSymlink(root, path, resolved);
+      }
+    }
+  }
 }
 
 /**
@@ -556,14 +859,17 @@ export function worktreePaths(source, trackedOnly = false) {
  * @param {string} target
  */
 export function stageSource(source, target) {
+  const unmerged = run("git", ["ls-files", "--unmerged", "-z"], { cwd: source, quiet: true });
+  assert.ok(unmerged === "", `Cannot stage ${source}: Git index has unmerged entries`);
   run("git", ["clone", "--no-hardlinks", "--quiet", source, target]);
-  for (const file of worktreePaths(source)) {
-    const destination = resolve(target, file);
-    if (!existsSync(join(source, file))) {
-      rmSync(destination, { recursive: true, force: true });
-      continue;
+  const paths = new Set(worktreePaths(source));
+  for (const file of worktreePaths(target, true)) {
+    if (!paths.has(file)) {
+      rmSync(join(target, file), { recursive: true, force: true });
     }
-    mkdirSync(dirname(destination), { recursive: true });
-    cpSync(join(source, file), destination, { recursive: true });
   }
+  for (const file of paths) {
+    stageEntry(source, target, file);
+  }
+  validateStagedSymlinks(realpathSync(target));
 }

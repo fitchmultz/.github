@@ -1,13 +1,5 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
   basename,
   dirname,
@@ -16,6 +8,7 @@ import {
   matchesGlob,
   normalize,
   relative,
+  resolve,
   sep,
 } from "node:path";
 import {
@@ -23,6 +16,7 @@ import {
   readObject,
   readRecord,
   readArray,
+  sha512Sri,
   string,
   run,
   stageSource,
@@ -61,13 +55,18 @@ export function pluginFiles(manifest, paths) {
       : [],
   );
   const allPaths = [...paths()];
+  const pluginPaths = allPaths.filter((path) => basename(path) === "plugin.json");
+  const literalDirs = new Set(pluginPaths.map((path) => dirname(path)));
+  // Brackets and braces were previously literal. Prefer an existing exact declaration.
+  const declarations = patterns.map((pattern) => ({
+    pattern,
+    glob: /[*?[{]/.test(pattern) && (!literalDirs.has(pattern) || /[*?]/.test(pattern)),
+  }));
   const manifests = new Set(
-    allPaths.filter(
-      (path) =>
-        basename(path) === "plugin.json" &&
-        patterns.some((pattern) =>
-          /[*?]/.test(pattern) ? matchesGlob(dirname(path), pattern) : dirname(path) === pattern,
-        ),
+    pluginPaths.filter((path) =>
+      declarations.some(({ pattern, glob }) =>
+        glob ? matchesGlob(dirname(path), pattern) : dirname(path) === pattern,
+      ),
     ),
   );
   const pluginDirs = new Set(
@@ -121,10 +120,13 @@ export function previousPluginVersion(text) {
 /** @param {string} source @param {string} development @param {import("./hosts.mjs").HostIdentity} official @param {NodeJS.ProcessEnv} env */
 export function buildPackage(source, development, official, env) {
   stageSource(source, development);
-  if (existsSync(join(development, ".npmrc"))) {
+  const npmrc = join(development, ".npmrc");
+  const npmrcStat = lstatSync(npmrc, { throwIfNoEntry: false });
+  if (npmrcStat !== undefined) {
+    assert.ok(npmrcStat.isFile(), "Project .npmrc must be a regular file");
     assert.ok(
-      !/auth|password|username|token|otp|certfile|keyfile/i.test(
-        readFileSync(join(development, ".npmrc"), "utf8"),
+      !/auth|password|username|token|otp|certfile|keyfile|:\/\/[^/\s@]+@/i.test(
+        readFileSync(npmrc, "utf8"),
       ),
       "Project npm configuration must not contain credentials",
     );
@@ -147,30 +149,59 @@ export function packPackage(development, destination, env) {
       quiet: true,
     }),
   );
-  const packed = packResult(packedJson);
-  assert.ok(basename(packed.filename) === packed.filename, "Expected a tarball basename");
-  for (const file of readArray(packed.files)) {
+  try {
+    return packResult(packedJson);
+  } catch (error) {
+    for (const rejected of packEntries(packedJson)) {
+      if (isRecord(rejected) && isTarballBasename(rejected.filename)) {
+        rmSync(resolve(development, destination, rejected.filename), { force: true });
+      }
+    }
+    throw error;
+  }
+}
+
+/** @param {unknown} value @returns {readonly unknown[]} */
+function packEntries(value) {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  return isRecord(value) ? Object.values(value) : [];
+}
+
+/** @param {unknown} value @returns {value is string} */
+function isTarballBasename(value) {
+  return (
+    typeof value === "string" &&
+    value !== "" &&
+    value !== "." &&
+    value !== ".." &&
+    !/[/\\\0]/.test(value)
+  );
+}
+
+/** @param {unknown} value @returns {{name: unknown, version: unknown, files: unknown, filename: string, integrity: string}} */
+export function packResult(value) {
+  const results = packEntries(value);
+  assert.equal(results.length, 1);
+  const result = readRecord(results[0]);
+  const { filename } = result;
+  assert.ok(isTarballBasename(filename), "Expected a tarball basename");
+  const files = readArray(result.files);
+  for (const file of files) {
     const path = string(readRecord(file).path);
     assert.ok(
-      !/(^|\/)(\.git|\.pi|\.env[^/]*|\.npmrc|\.artifacts|\.debug|\.dogfood|\.DS_Store)(\/|$)/.test(
+      !/(^|\/)(\.git|\.pi|\.env[^/]*|\.npmrc|\.artifacts|\.debug|\.dogfood|\.DS_Store)(\/|$)/i.test(
         path,
       ),
       `Private/repository state in tarball: ${path}`,
     );
   }
-  return packed;
-}
-
-/** @param {unknown} value */
-export function packResult(value) {
-  const results = Array.isArray(value) ? readArray(value) : Object.values(readRecord(value));
-  assert.equal(results.length, 1);
-  const result = readRecord(results[0]);
   return {
-    name: result.name,
-    version: result.version,
-    files: result.files,
-    filename: string(result.filename),
+    name: string(result.name),
+    version: string(result.version),
+    files,
+    filename,
     integrity: string(result.integrity),
   };
 }
@@ -183,40 +214,105 @@ export function packResult(value) {
 export async function publishedTarball(published, directory) {
   const { tarball, integrity } = readRecord(published.dist ?? {});
   assert.ok(
-    typeof tarball === "string" && typeof integrity === "string" && integrity.startsWith("sha512-"),
+    typeof tarball === "string" &&
+      typeof integrity === "string" &&
+      /^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity) &&
+      integrity.length === 95,
     "Published version has no tarball URL with a sha512 integrity",
   );
-  const response = await releaseFetch("npm", tarball);
+  const url = URL.parse(tarball);
+  assert.ok(url?.protocol === "https:", "Published tarball URL must use HTTPS");
+  const response = await releaseFetch("npm", url, { attemptTimeoutMs: 60_000 });
   assert.ok(response.ok, `Published tarball: HTTP ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
   assert.ok(
-    `sha512-${hash("sha512", bytes, "base64")}` === integrity,
+    sha512Sri(bytes) === integrity,
     "Published tarball differs from its registry integrity",
   );
+  mkdirSync(directory, { recursive: true });
   const file = join(directory, "published.tgz");
   writeFileSync(file, bytes);
   return file;
 }
 
+/** @param {string} inventory */
+function validateTarInventory(inventory) {
+  const seen = new Set();
+  for (const line of inventory.split("\n").filter(Boolean)) {
+    // GNU tar and bsdtar render numeric ownership and timestamps differently.
+    const entry =
+      /^([-d])\S*\s+(?:\d+\/\d+\s+\d+\s+\d{4}-\d\d-\d\d \d\d:\d\d|\d+\s+\d+\s+\d+\s+\d+\s+[A-Za-z]{3} +\d+ +(?:\d\d:\d\d|\d{4})) (.+)$/.exec(
+        line,
+      );
+    const path = entry?.[2];
+    assert.ok(path !== undefined, "Unexpected or unsupported tar entry");
+    // Keep escaped UTF-8 bytes, but reject literal backslashes and escaped ASCII controls.
+    assert.ok(
+      (path === "package" || path.startsWith("package/")) &&
+        !/\\(?:[abfnrtv\\]|0[0-3][0-7]|177)/.test(path) &&
+        !path.split("/").includes(".."),
+      `Invalid tar entry path: ${path}`,
+    );
+    const key = path
+      .split("/")
+      .filter((part) => part !== "" && part !== ".")
+      .join("/");
+    assert.ok(key !== "package" || entry?.[1] === "d", "Tarball package root must be a directory");
+    assert.ok(!seen.has(key), `Duplicate tar entry: ${path}`);
+    seen.add(key);
+  }
+}
+
 // Each packed file's path within the package, mapped to where it was extracted.
 /** @param {string} tarball @param {string} directory @param {NodeJS.ProcessEnv} env */
 function packedFiles(tarball, directory, env) {
-  mkdirSync(directory, { recursive: true });
-  run("tar", ["-xzf", basename(tarball), "-C", directory], {
-    cwd: dirname(tarball),
-    env,
+  const archive = resolve(tarball);
+  const target = resolve(directory);
+  const root = join(target, "package");
+  mkdirSync(target, { recursive: true });
+  rmSync(root, { recursive: true, force: true });
+  const archiveName = `./${basename(archive)}`;
+  const options = {
+    cwd: dirname(archive),
+    env: { ...env, LC_ALL: "C", TAR_OPTIONS: undefined, QUOTING_STYLE: "escape" },
     quiet: true,
-  });
-  const root = join(directory, "package");
-  assert.ok(existsSync(root), "Tarball has no package directory");
+  };
+  validateTarInventory(run("tar", ["--numeric-owner", "-tvzf", archiveName], options));
+  run(
+    "tar",
+    ["--no-same-owner", "--no-same-permissions", "-xzf", archiveName, "-C", target],
+    options,
+  );
+  assert.ok(
+    lstatSync(root, { throwIfNoEntry: false })?.isDirectory() === true,
+    "Tarball has no package directory",
+  );
   return new Map(
     readdirSync(root, { recursive: true, withFileTypes: true })
-      .filter((entry) => !entry.isDirectory())
+      .filter(
+        (entry) =>
+          !entry.isDirectory() || (entry.parentPath === root && entry.name === "package.json"),
+      )
       .map((entry) => {
         const file = join(entry.parentPath, entry.name);
         return [relative(root, file).split(sep).join("/"), file];
       }),
   );
+}
+
+/** @param {unknown} value @returns {unknown} */
+function canonicalManifestValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalManifestValue);
+  }
+  if (isRecord(value)) {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonicalManifestValue(value[key])]),
+    );
+  }
+  return value;
 }
 
 // Ignore project tooling and root-only dependency settings, but keep install hooks.
@@ -228,7 +324,7 @@ function installedManifest(file) {
   delete manifest.overrides;
   delete manifest.packageManager;
   delete manifest.devEngines;
-  if (manifest.scripts !== null && typeof manifest.scripts === "object") {
+  if (isRecord(manifest.scripts)) {
     const scripts = Object.fromEntries(
       Object.entries(manifest.scripts).filter(([name]) => installScripts.has(name)),
     );
@@ -238,15 +334,28 @@ function installedManifest(file) {
       manifest.scripts = scripts;
     }
   }
-  return JSON.stringify(manifest);
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.keys(manifest)
+        .sort()
+        .map((key) => [
+          key,
+          key === "exports" || key === "imports"
+            ? manifest[key]
+            : canonicalManifestValue(manifest[key]),
+        ]),
+    ),
+  );
+}
+
+/** @param {string} candidate @param {string} published */
+function sameFileMode(candidate, published) {
+  const [left, right] = [lstatSync(candidate), lstatSync(published)];
+  return left.isFile() && right.isFile() && (left.mode & 0o111) === (right.mode & 0o111);
 }
 
 /** @param {string} candidate @param {string} published @param {{candidate:unknown,published:unknown}|undefined} versions */
 function sameFile(candidate, published, versions) {
-  const [left, right] = [lstatSync(candidate), lstatSync(published)];
-  if (!left.isFile() || !right.isFile() || (left.mode & 0o111) !== (right.mode & 0o111)) {
-    return false;
-  }
   if (versions) {
     const now = pluginVersion(readFileSync(candidate, "utf8"));
     const before = previousPluginVersion(readFileSync(published, "utf8"));
@@ -266,10 +375,23 @@ function sameFile(candidate, published, versions) {
   return readFileSync(candidate).equals(readFileSync(published));
 }
 
+/** @param {string | undefined} file */
+const nonFileManifest = (file) => file !== undefined && !lstatSync(file).isFile();
+
+/** @param {string} candidate @param {string} published @param {string} path @param {{candidate:unknown,published:unknown}|undefined} versions */
+function samePackedFile(candidate, published, path, versions) {
+  return (
+    sameFileMode(candidate, published) &&
+    (path === "package.json"
+      ? installedManifest(candidate) === installedManifest(published)
+      : sameFile(candidate, published, versions))
+  );
+}
+
 /**
  * Names the first packed file that differs between the `candidate` and `published` tarballs, or returns null when
  * an installation of either is the same package: every file has the same bytes and executable bits, apart from
- * `CHANGELOG.md`, `changelog.d/` and the manifest fields excluded by installedManifest.
+ * `CHANGELOG.md`, top-level changelog fragments, and the manifest fields excluded by installedManifest.
  * Both tarballs are extracted beneath `directory`.
  */
 /** @param {string} candidate @param {string} published @param {string} directory @param {NodeJS.ProcessEnv} env */
@@ -278,6 +400,9 @@ export function packageDifference(candidate, published, directory, env) {
   const released = packedFiles(published, join(directory, "published"), env);
   const manifest = built.get("package.json");
   const previous = released.get("package.json");
+  if (nonFileManifest(manifest) || nonFileManifest(previous)) {
+    return "package.json differs";
+  }
   const current = manifest === undefined ? {} : readObject(manifest);
   const plugins = new Set(pluginFiles(current, () => built.keys()));
   const versions =
@@ -285,18 +410,14 @@ export function packageDifference(candidate, published, directory, env) {
       ? { candidate: current.version, published: readObject(previous).version }
       : undefined;
   for (const path of [...new Set([...built.keys(), ...released.keys()])].sort()) {
-    if (path === "CHANGELOG.md" || path.startsWith("changelog.d/")) {
+    if (path === "CHANGELOG.md" || /^changelog\.d\/[^/]+\.md$/i.test(path)) {
       continue;
     }
     const [now, before] = [built.get(path), released.get(path)];
     if (now === undefined || before === undefined) {
       return `${path} is ${now !== undefined ? "new" : "no longer packed"}`;
     }
-    if (
-      path === "package.json"
-        ? installedManifest(now) !== installedManifest(before)
-        : !sameFile(now, before, plugins.has(path) ? versions : undefined)
-    ) {
+    if (!samePackedFile(now, before, path, plugins.has(path) ? versions : undefined)) {
       return `${path} differs`;
     }
   }

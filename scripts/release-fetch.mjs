@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { addAbortListener } from "node:events";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { BlockList, isIP } from "node:net";
+import { pipeline, Readable } from "node:stream";
 import timers from "node:timers/promises";
+import { callbackify } from "node:util";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
-const TRANSIENT_STATUSES = new Set([429, 502, 503, 504]);
+const TRANSIENT_STATUSES = new Set([408, 429, 502, 503, 504]);
 const RETRY_AFTER_STATUSES = new Set([429, 503]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 20;
+const MAX_ERROR_BODY_BYTES = 4096;
 const RETRY_BASE_DELAY_MS = 500;
 const RETRY_MAX_DELAY_MS = 8_000;
 const RETRY_BUDGET_MS = 30_000;
@@ -17,19 +28,216 @@ const LONG_WEEKDAYS = [
   "Saturday",
 ];
 
-/** @typedef {NonNullable<Parameters<typeof fetch>[1]> & { attemptTimeoutMs?: number | undefined }} ReleaseFetchOptions */
-/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number }} ReleaseRequest */
+const nativeFetch = globalThis.fetch;
+const localAddresses = new BlockList();
+localAddresses.addSubnet("0.0.0.0", 8, "ipv4");
+localAddresses.addSubnet("127.0.0.0", 8, "ipv4");
+localAddresses.addSubnet("169.254.0.0", 16, "ipv4");
+localAddresses.addAddress("::", "ipv6");
+localAddresses.addAddress("::1", "ipv6");
+localAddresses.addSubnet("fe80::", 10, "ipv6");
 
-/** @param {string} service @param {string|URL} input */
-function requestUrl(service, input) {
+/** @typedef {NonNullable<Parameters<typeof fetch>[1]>} FetchOptions */
+/** @typedef {import("node:dns").LookupAllOptions} LookupAllOptions */
+/** @typedef {(hostname: string, options: LookupAllOptions) => Promise<readonly {address: string}[]>} RedirectLookup */
+/** @typedef {FetchOptions & { attemptTimeoutMs?: number | undefined, preserveErrorBody?: boolean, fetch?: typeof fetch, lookup?: RedirectLookup }} ReleaseFetchOptions */
+/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number, fetchImpl: typeof fetch, lookup: RedirectLookup|undefined }} ReleaseRequest */
+
+class InvalidReleaseRequest extends Error {}
+
+/** @param {string} service @param {string|URL} input @param {URL} [base] */
+function requestUrl(service, input, base) {
   // Native fetch echoes invalid or credential-bearing URLs in its errors.
-  assert.ok(URL.canParse(String(input)), `${service} request URL is invalid`);
-  const url = new URL(input);
-  assert.ok(
-    url.username === "" && url.password === "",
-    `${service} request URL must not contain credentials`,
-  );
+  const url = URL.parse(String(input), base?.href);
+  if (url === null) {
+    throw new InvalidReleaseRequest(`${service} request URL is invalid`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new InvalidReleaseRequest(`${service} request URL must use HTTP or HTTPS`);
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new InvalidReleaseRequest(`${service} request URL must not contain credentials`);
+  }
+  if (base?.protocol === "https:" && url.protocol === "http:") {
+    throw new InvalidReleaseRequest(`${service} redirect would downgrade HTTPS to HTTP`);
+  }
   return url;
+}
+
+/** @param {URL} url */
+const addressHostname = (url) => url.hostname.replace(/^\[|\]$/g, "");
+
+/** @param {string} hostname */
+function isLocalAddress(hostname) {
+  const family = isIP(hostname);
+  if (family !== 0) {
+    // BlockList also matches IPv4 rules against IPv4-mapped IPv6 addresses.
+    return localAddresses.check(hostname, family === 4 ? "ipv4" : "ipv6");
+  }
+  const name = hostname.replace(/\.$/, "");
+  return name === "localhost" || name.endsWith(".localhost");
+}
+
+/** @param {RedirectLookup} lookup @param {string} hostname @param {LookupAllOptions} options @param {AbortSignal|null|undefined} signal */
+async function resolveRedirectHost(lookup, hostname, options, signal) {
+  if (!signal) {
+    return await lookup(hostname, options);
+  }
+  signal.throwIfAborted();
+  /** @type {PromiseWithResolvers<undefined>} */
+  const aborted = Promise.withResolvers();
+  const subscription = addAbortListener(signal, () => aborted.resolve(undefined));
+  try {
+    const addresses = await Promise.race([lookup(hostname, options), aborted.promise]);
+    signal.throwIfAborted();
+    return addresses ?? [];
+  } finally {
+    subscription[Symbol.dispose]();
+  }
+}
+
+/** @param {string} service @param {string} hostname */
+function rejectLocalRedirect(service, hostname) {
+  if (isLocalAddress(hostname)) {
+    throw new InvalidReleaseRequest(`${service} redirect target is a local address`);
+  }
+}
+
+/** @param {string} service @param {readonly {address: string}[]} records */
+function validateRedirectAddresses(service, records) {
+  const [first, ...others] = records.map(({ address }) => {
+    rejectLocalRedirect(service, address);
+    const family = isIP(address);
+    if (family === 0) {
+      throw new InvalidReleaseRequest(`${service} redirect target did not resolve to an address`);
+    }
+    return { address, family };
+  });
+  if (first === undefined) {
+    throw new InvalidReleaseRequest(`${service} redirect target did not resolve to an address`);
+  }
+  return { first, addresses: [first, ...others] };
+}
+
+/** @param {ReleaseRequest} request @param {AbortSignal} signal @returns {import("node:net").LookupFunction} */
+function connectionLookup(request, signal) {
+  const lookup = request.lookup ?? dnsLookup;
+  const checkedLookup = callbackify(
+    async (/** @type {string} */ hostname, /** @type {LookupAllOptions} */ options) => {
+      const records = await resolveRedirectHost(lookup, hostname, options, signal);
+      return validateRedirectAddresses(request.service, records);
+    },
+  );
+  return (hostname, options, callback) => {
+    checkedLookup(hostname, { ...options, all: true }, (error, result) => {
+      if (error !== null) {
+        callback(error instanceof Error ? error : new Error(String(error)), "");
+      } else if (options.all === true) {
+        callback(null, result.addresses);
+      } else {
+        callback(null, result.first.address, result.first.family);
+      }
+    });
+  };
+}
+
+const redirectDecoders = new Map([
+  ["br", createBrotliDecompress],
+  ["deflate", createInflate],
+  ["gzip", createGunzip],
+  ["x-gzip", createGunzip],
+]);
+
+/** @param {import("node:http").IncomingMessage} incoming @param {Headers} headers */
+function redirectBody(incoming, headers) {
+  const codings = headers
+    .get("content-encoding")
+    ?.toLowerCase()
+    .split(",")
+    .map((x) => x.trim());
+  if (!codings || !codings.every((coding) => redirectDecoders.has(coding))) {
+    return Readable.toWeb(incoming, { type: "bytes" });
+  }
+  const decoders = codings.reverse().map((coding) => {
+    const decode = redirectDecoders.get(coding);
+    assert.ok(decode);
+    return decode();
+  });
+  const body = decoders.at(-1);
+  assert.ok(body);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  pipeline([incoming, ...decoders], () => {
+    // The output stream carries decompression and transport failures to the consumer.
+  });
+  return Readable.toWeb(body, { type: "bytes" });
+}
+
+/** @param {import("node:http").IncomingMessage} incoming @param {string} method */
+function redirectResponse(incoming, method) {
+  const { statusCode, statusMessage } = incoming;
+  assert.ok(statusCode !== undefined);
+  const headers = new Headers();
+  for (const [name, values] of Object.entries(incoming.headers)) {
+    for (const value of Array.isArray(values) ? values : [values]) {
+      if (value !== undefined) {
+        headers.append(name, value);
+      }
+    }
+  }
+  const noBody = method === "HEAD" || [204, 205, 304].includes(statusCode);
+  if (noBody) {
+    incoming.resume();
+  }
+  return new Response(noBody ? null : redirectBody(incoming, headers), {
+    status: statusCode,
+    statusText: statusMessage ?? "",
+    headers,
+  });
+}
+
+/** @param {ReleaseRequest} request @param {URL} url @param {FetchOptions} options @returns {Promise<Response>} */
+function fetchPinnedRedirect(request, url, options) {
+  const { method, headers, signal, body } = new Request(url, options);
+  if (!headers.has("accept-encoding")) {
+    headers.set("accept-encoding", "identity");
+  }
+  if (!headers.has("user-agent")) {
+    headers.set("user-agent", "node");
+  }
+  const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+  const hostname = addressHostname(url);
+  /** @type {import("node:https").RequestOptions} */
+  const requestOptions = {
+    method,
+    headers: Object.fromEntries(headers),
+    signal,
+    // Each redirect must connect using its own checked DNS answers, even on the same origin.
+    agent: false,
+    lookup: connectionLookup(request, signal),
+    // A request header must not override the URL's TLS identity.
+    servername: isIP(hostname) === 0 ? hostname : "",
+  };
+  return new Promise((resolve, reject) => {
+    const outgoing = send(url, requestOptions, (incoming) => {
+      try {
+        resolve(redirectResponse(incoming, method));
+      } catch (error) {
+        incoming.destroy();
+        reject(error);
+      }
+    });
+    outgoing.on("error", reject);
+    if (body === null) {
+      outgoing.end();
+    } else {
+      pipeline(Readable.fromWeb(body), outgoing, (error) => {
+        if (error) {
+          reject(error);
+        }
+      });
+    }
+  });
 }
 
 /** @param {string} value @returns {number|undefined} */
@@ -148,10 +356,11 @@ function transportError(service, method, url, cause) {
 /**
  * @param {ReleaseRequest} request
  * @param {unknown} cause
+ * @param {AbortSignal|null} [signal]
  */
-function transportFailure(request, cause) {
+function transportFailure(request, cause, signal = request.signal) {
   /** @type {unknown} */
-  const reason = request.signal?.aborted === true ? request.signal.reason : cause;
+  const reason = signal?.aborted === true ? signal.reason : cause;
   return transportError(request.service, request.method, request.url, reason);
 }
 
@@ -170,36 +379,152 @@ async function retryTransportFailure(request, attempt) {
   return await wait(claimBudget(request, exponentialDelay(attempt)), request.signal);
 }
 
-/** @param {Response} response */
-async function bufferResponse(response) {
+/** @param {Response} response @param {string} method */
+async function bufferResponse(response, method) {
   const body = await response.arrayBuffer();
+  const headers = new Headers(response.headers);
+  if (method.toUpperCase() !== "HEAD" && headers.has("content-encoding")) {
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  }
   return new Response(body.byteLength === 0 ? null : body, {
     status: response.status,
     statusText: response.statusText,
-    headers: response.headers,
+    headers,
   });
+}
+
+/** @param {FetchOptions} options @param {number} status @param {boolean} crossOrigin */
+function redirectOptions(options, status, crossOrigin) {
+  const method = (options.method ?? "GET").toUpperCase();
+  const switchToGet =
+    ((status === 301 || status === 302) && method === "POST") ||
+    (status === 303 && method !== "GET" && method !== "HEAD");
+  if (!switchToGet && options.body instanceof ReadableStream) {
+    throw new InvalidReleaseRequest("Cannot replay a streaming request body after a redirect");
+  }
+  if (!switchToGet && !crossOrigin) {
+    return options;
+  }
+  const headers = new Headers(options.headers);
+  if (crossOrigin) {
+    for (const name of ["authorization", "cookie", "proxy-authorization", "host"]) {
+      headers.delete(name);
+    }
+  }
+  if (!switchToGet) {
+    return { ...options, headers };
+  }
+  for (const name of [
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-location",
+    "content-type",
+  ]) {
+    headers.delete(name);
+  }
+  return { ...options, method: "GET", body: null, headers };
+}
+
+/** @param {ReleaseRequest} request @param {FetchOptions} options */
+async function fetchRedirects(request, options) {
+  let url = request.url;
+  const { fetchImpl } = request;
+  if (options.redirect !== undefined && options.redirect !== "follow") {
+    return await fetchImpl(url.href, options);
+  }
+  const publicOrigin = !isLocalAddress(addressHostname(url));
+  const pinRedirects = publicOrigin && fetchImpl === nativeFetch && fetchImpl === globalThis.fetch;
+  let init = { ...options, redirect: /** @type {const} */ ("manual") };
+  for (let hops = 0; ; hops++) {
+    const response =
+      pinRedirects && hops > 0
+        ? await fetchPinnedRedirect(request, url, init)
+        : await fetchImpl(url.href, init);
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
+    const location = response.headers.get("location");
+    if (location === null) {
+      return response;
+    }
+    await discardResponse(response);
+    if (hops >= MAX_REDIRECTS) {
+      throw new InvalidReleaseRequest(`${request.service} exceeded the HTTP redirect limit`);
+    }
+    const target = requestUrl(request.service, location, url);
+    if (publicOrigin) {
+      const hostname = addressHostname(target);
+      rejectLocalRedirect(request.service, hostname);
+      if (!pinRedirects && request.lookup !== undefined && isIP(hostname) === 0) {
+        const records = await resolveRedirectHost(
+          request.lookup,
+          hostname,
+          { all: true },
+          init.signal,
+        );
+        validateRedirectAddresses(request.service, records);
+      }
+    }
+    init = {
+      ...redirectOptions(init, response.status, target.origin !== url.origin),
+      redirect: "manual",
+    };
+    url = target;
+  }
+}
+
+/** @param {URL} url @param {FetchOptions} options */
+function checkRequestOptions(url, options) {
+  const { body, ...withoutBody } = options;
+  const method = (options.method ?? "GET").toUpperCase();
+  try {
+    // Distinguish native construction errors from other TypeErrors thrown by a transport.
+    // A transport can already have consumed a valid streaming upload.
+    return new Request(
+      url.href,
+      body instanceof ReadableStream && method !== "GET" && method !== "HEAD"
+        ? withoutBody
+        : options,
+    );
+  } catch (cause) {
+    return cause;
+  }
 }
 
 /**
  * @param {ReleaseRequest} request
- * @param {string | URL} input
- * @param {NonNullable<Parameters<typeof fetch>[1]>} options
+ * @param {FetchOptions} options
  * @param {number} attempt
  * @returns {Promise<Response|undefined>}
  */
-async function fetchAttempt(request, input, options, attempt) {
+async function fetchAttempt(request, options, attempt) {
   const signal = attemptSignal(request);
   const attemptOptions = signal === undefined ? options : { ...options, signal };
   try {
-    const response = await fetch(input, attemptOptions);
+    const response = await fetchRedirects(request, attemptOptions);
     return response.ok && request.retryable && request.attemptTimeoutMs !== undefined
-      ? await bufferResponse(response)
+      ? await bufferResponse(response, request.method)
       : response;
   } catch (cause) {
+    if (cause instanceof InvalidReleaseRequest) {
+      throw cause;
+    }
+    if (
+      cause instanceof TypeError &&
+      cause.cause === undefined &&
+      signal?.aborted !== true &&
+      request.signal?.aborted !== true &&
+      checkRequestOptions(request.url, attemptOptions) instanceof TypeError
+    ) {
+      // Native request-construction errors can include the raw header value.
+      throw transportFailure(request, new TypeError("Invalid request options or headers"));
+    }
     if (await retryTransportFailure(request, attempt)) {
       return;
     }
-    throw transportFailure(request, cause);
+    throw transportFailure(request, cause, signal);
   }
 }
 
@@ -211,17 +536,51 @@ async function discardResponse(response) {
   });
 }
 
-/** @param {string} service @param {string | URL} input @param {ReleaseFetchOptions} [options] */
-export async function releaseFetch(service, input, options = {}) {
-  const { attemptTimeoutMs, ...fetchOptions } = options;
-  if (attemptTimeoutMs !== undefined) {
-    assert.ok(
-      Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0,
-      `${service} attemptTimeoutMs must be a positive finite number`,
-    );
+/** @param {Response} response */
+async function preserveErrorResponse(response) {
+  if (response.body === null) {
+    return response;
   }
+  const bytes = new Uint8Array(MAX_ERROR_BODY_BYTES);
+  let length = 0;
+  /** @type {ReadableStreamDefaultReader<Uint8Array>} */
+  const reader = response.body.getReader();
+  try {
+    while (length < bytes.length) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        break;
+      }
+      const prefix = chunk.value.subarray(0, bytes.length - length);
+      bytes.set(prefix, length);
+      length += prefix.length;
+    }
+  } catch {
+    // The status and any available prefix remain useful after a failed body read.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return new Response(bytes.subarray(0, length), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/** @param {string} service @param {string | URL} input @param {FetchOptions} fetchOptions @param {number | undefined} attemptTimeoutMs @param {typeof fetch} fetchImpl @param {RedirectLookup | undefined} lookup @returns {ReleaseRequest} */
+function createRequest(service, input, fetchOptions, attemptTimeoutMs, fetchImpl, lookup) {
+  assert.ok(
+    attemptTimeoutMs === undefined ||
+      (Number.isSafeInteger(attemptTimeoutMs) &&
+        attemptTimeoutMs > 0 &&
+        attemptTimeoutMs <= 2_147_483_647),
+    `${service} attemptTimeoutMs must be a positive integer no greater than 2147483647`,
+  );
   const method = fetchOptions.method ?? "GET";
-  const request = {
+  return {
     service,
     method,
     url: requestUrl(service, input),
@@ -229,9 +588,23 @@ export async function releaseFetch(service, input, options = {}) {
     signal: fetchOptions.signal,
     attemptTimeoutMs,
     remainingBudgetMs: RETRY_BUDGET_MS,
+    fetchImpl,
+    lookup,
   };
+}
+
+/** @param {string} service @param {string | URL} input @param {ReleaseFetchOptions} [options] */
+export async function releaseFetch(service, input, options = {}) {
+  const {
+    attemptTimeoutMs,
+    fetch: fetchImpl = globalThis.fetch,
+    lookup,
+    preserveErrorBody = false,
+    ...fetchOptions
+  } = options;
+  const request = createRequest(service, input, fetchOptions, attemptTimeoutMs, fetchImpl, lookup);
   for (let attempt = 0; ; attempt++) {
-    const response = await fetchAttempt(request, input, fetchOptions, attempt);
+    const response = await fetchAttempt(request, fetchOptions, attempt);
     if (response === undefined) {
       continue;
     }
@@ -239,6 +612,13 @@ export async function releaseFetch(service, input, options = {}) {
       return response;
     }
     const delay = responseDelay(request, response, attempt);
+    if (delay === undefined && preserveErrorBody) {
+      const preserved = await preserveErrorResponse(response);
+      if (request.signal?.aborted === true) {
+        throw transportFailure(request, request.signal.reason);
+      }
+      return preserved;
+    }
     await discardResponse(response);
     if (delay === undefined) {
       return response;
