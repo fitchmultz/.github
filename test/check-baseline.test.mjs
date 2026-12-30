@@ -849,6 +849,7 @@ await test(
       { run: `sudo -u root -E -- ${docker}` },
       { run: `sudo -Eu root ${docker}` },
       { run: `sudo -E ${curl}` },
+      { run: 'cmd=/usr/bin/cu; command -p -- "${cmd}rl/" https://example.org/amd64' },
       { run: `command -p -- ${curl}` },
       { run: `command -- ${curl}` },
       { run: `command -u ${curl}` },
@@ -883,6 +884,7 @@ await test(
       { run: `if [[ "$RUNNER_ARCH" == "$WANTED" ]]; then ${arm}; else ${curl}; fi` },
       { run: `if [ "$RUNNER_ARCH" = ARM64 ]]; then ${arm}; else ${curl}; fi` },
       { run: `if [ '$(uname -m)' = aarch64 ]; then ${arm}; else ${curl}; fi` },
+      { run: `if [ release-arch = arm64 ]; then ${arm}; else ${curl}; fi` },
       {
         run: `arch=ARM64; if [[ "$RUNNER_ARCH" == "\${arch:=amd64}" ]]; then ${arm}; else ${curl}; fi`,
       },
@@ -929,6 +931,7 @@ await test(
       { run: `if ! [ "$(uname -m)" = aarch64 ]; then ${curl}; else ${arm}; fi` },
       { run: `if [[ ! "$(uname -m)" == aarch64 ]]; then ${curl}; else ${arm}; fi` },
       { run: `if test "$(uname -m)" = aarch64; then ${arm}; else ${curl}; fi` },
+      { run: `if test "$(arch)" = aarch64; then ${arm}; else ${curl}; fi` },
       { run: `if test "$(uname -m)" = "\${arch:-"aarch64"}"; then ${arm}; else ${curl}; fi` },
       { if: "success() && runner.arch == 'X64'", run: docker },
       {
@@ -996,14 +999,30 @@ await test(
       'if [ -f f1 ]; then a=arm64; else a=amd64; fi; if [ -f f2 ]; then url="https://example.org/safe"; else url="https://example.org/tool-$a"; fi; curl "$url"',
       x86,
     );
+    check(
+      'if [ -f foo ]; then a=arm64; else a=amd64; fi; if [ -f bar ]; then url="https://example.org/prefix$a"; else url="https://example.org/tool-$a"; fi; curl "$url"',
+      x86,
+    );
+    const x = "if [ -f foo ]; then x=a; else x=b; fi";
+    const y = "if [ -f bar ]; then y=c; else y=d; fi";
+    const double = 'a="$a$a"\n'.repeat(30);
+    check(`${x}; ${y}; a="$x$y"\n${double}curl "https://example.org/$a"`);
+    check(`${x}; y="-amd64"; a="$x$y"\n${double}curl "https://example.org/$a"`, x86);
+    check(`a=x\n${double}curl "https://example.org/$a"\nif [ "$a" = aarch64 ]; then :; else :; fi`);
+    check(
+      'p="--url=http"; if [ -f foo ]; then a=am; else a=ar; fi; curl "${p}s://example.org/${a}d64"',
+      x86,
+    );
 
     const repeated = "$a-".repeat(30);
     const arch = "if [ -f flag ]; then a=amd64; else a=arm64; fi";
     check(`${arch}; curl "https://example.org/${repeated}"`, x86);
     check(`${arch}; url="https://example.org/${repeated}"; curl "$url"`, x86);
     check(`if [ -f flag ]; then a=x; else a=y; fi; echo "${"$a".repeat(30)}"`);
+    // The matcher conservatively treats repeated choices as independent possibilities.
     check(
       'if [ -f flag ]; then a=""; else a=64; fi; curl "https://example.org/tool-${a:-amd}${a}"',
+      x86,
     );
     check('echo "$(curl https://example.org/tool-amd64)"', x86);
 
@@ -1030,6 +1049,25 @@ await test(
       `if [ -f first ]; then a=arm64-; else a=amd64-; fi\n${transform.repeat(30)}curl "https://example.org/tool-$a"`,
       x86,
     );
+
+    for (const target of [
+      "https://amd64.example.org/arm64",
+      "https://example.org/prefixamd64",
+      "https://example.org/amd640",
+      "https://example.org/foo bar/amd64",
+    ]) {
+      check(`curl "${target}"`);
+    }
+    for (const target of [
+      "https://example.org/amd640/x64",
+      "https://example.org/amd64_foo",
+      "https://example.org/x86-64.tar.gz",
+      "HTTPS://EXAMPLE.ORG?AMD64",
+    ]) {
+      check(`curl "${target}"`, x86);
+    }
+    check("wget --expand-url=https://example.org/amd64");
+    check("curl --expand-url=https://example.org/amd64", x86);
   },
 );
 

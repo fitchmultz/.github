@@ -184,51 +184,12 @@ const shellSource = (text) =>
     .replaceAll(/\$\{\{\s*env\.(\w+)\s*\}\}/gi, "$${$1}")
     .replaceAll(/\$\{\{.*?\}\}/gs, "EXPRESSION");
 
-// curl -O takes no value, unlike wget -O. A short option's value may be attached.
-const longDownloadOpt =
-  /^--(?:header|referer|user-agent|data(?:-[\w-]+)?|output(?:-document|-file)?|post-data|body-data|cookie|proxy|request|form|json|url-query|proxy-header|write-out|dump-header|upload-file)$/;
-
-/** @param {string} cmd @param {string} opt */
-const takesDownloadOpt = (cmd, opt) =>
-  opt.startsWith("--")
-    ? longDownloadOpt.test(opt)
-    : opt.search(cmd === "curl" ? /[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/ : /[aABDeilnoOPQRtTUwX]/) ===
-      opt.length - 1;
-
-/** @param {string} cmd @param {readonly Set<string>[]} args */
-function* downloadTargets(cmd, args) {
-  let options = true;
-  let skip = false;
-  for (const values of args) {
-    if (skip) {
-      skip = false;
-      continue;
-    }
-    for (const arg of values) {
-      const urlOpt = options ? /^--(expand-)?url=(.*)$/.exec(arg) : null;
-      if (!options || !arg.startsWith("-")) {
-        yield arg;
-      } else if (urlOpt?.[2] !== undefined && (urlOpt[1] === undefined || cmd === "curl")) {
-        yield urlOpt[2];
-      }
-    }
-    // Only a definite flag affects how the following arguments are read.
-    const single = onlyValue(values);
-    if (options && single?.startsWith("-") === true) {
-      options = single !== "--";
-      skip = options && takesDownloadOpt(cmd, single);
-    }
-  }
-}
-
 /** @typedef {{ readonly type: "literal", readonly value: string }} Literal */
 /** @typedef {{ readonly type: "concat", readonly parts: readonly Expr[] }} Concatenation */
 /** @typedef {{ readonly type: "choice", readonly options: readonly [Expr, ...Expr[]] }} Choice */
 /** @typedef {{ readonly type: "fallback", readonly expr: Expr, readonly fallback: string }} Fallback */
 /** @typedef {Literal | Concatenation | Choice | Fallback} Expr */
 /** @typedef {Map<string, Expr>} Values */
-/** @param {Set<string>} words */
-const onlyValue = (words) => (words.size === 1 ? words.values().next().value : undefined);
 
 const variableName = /^[A-Za-z_]\w*$/;
 
@@ -335,70 +296,157 @@ function wordExpr(word, values) {
   );
 }
 
-/** @param {Expr} expr @param {Map<Choice, number>} overrides @param {Map<Expr, string>} memo @returns {string} */
-function render(expr, overrides, memo) {
-  const cached = memo.get(expr);
+/** @typedef {(ch: string) => bigint} CharStep */
+/** @typedef {{ readonly stateCount: number, readonly startMask: bigint, readonly acceptMask: bigint, readonly stepChar: (state: number, ch: string) => bigint }} Nfa */
+
+/** @param {number} state */
+const bit = (state) => 1n << BigInt(state);
+
+/** @param {readonly (CharStep | undefined)[]} edges @param {bigint} acceptMask @param {bigint} [startMask] @returns {Nfa} */
+const machine = (edges, acceptMask, startMask = bit(0)) => ({
+  stateCount: edges.length,
+  startMask,
+  acceptMask,
+  stepChar: (state, ch) => edges[state]?.(ch) ?? 0n,
+});
+
+/** @param {string} text @param {number} [start] @param {number} [end] */
+function literalSteps(text, start = 0, end = start + text.length) {
+  return text.split("").map((expected, i) => {
+    const next = bit(i === text.length - 1 ? end : start + i + 1);
+    return (/** @type {string} */ ch) => (ch === expected ? next : 0n);
+  });
+}
+
+/** @param {string} text */
+const exactNfa = (text) => machine([...literalSteps(text), undefined], bit(text.length));
+
+/** @type {WeakMap<Expr, boolean>} */
+const nullable = new WeakMap();
+
+/** @param {Expr} expr @returns {boolean} */
+function canBeEmpty(expr) {
+  const cached = nullable.get(expr);
   if (cached !== undefined) {
     return cached;
   }
-  let result;
-  switch (expr.type) {
-    case "literal":
-      result = expr.value;
-      break;
-    case "concat":
-      result = expr.parts.map((part) => render(part, overrides, memo)).join("");
-      break;
-    case "choice":
-      result = render(expr.options[overrides.get(expr) ?? 0] ?? expr.options[0], overrides, memo);
-      break;
-    case "fallback": {
-      const value = render(expr.expr, overrides, memo);
-      result = value === "" ? expr.fallback : value;
-      break;
-    }
-  }
-  memo.set(expr, result);
+  const result =
+    (expr.type === "literal" && expr.value === "") ||
+    (expr.type === "concat" && expr.parts.every(canBeEmpty)) ||
+    (expr.type === "choice" && expr.options.some(canBeEmpty)) ||
+    (expr.type === "fallback" && expr.fallback === "" && canBeEmpty(expr.expr));
+  nullable.set(expr, result);
   return result;
 }
 
-/** @param {Expr} root */
-function expandExpr(root) {
-  /** @type {Map<Choice, number>} */
-  const overrides = new Map();
-  const renderRoot = () => render(root, overrides, new Map());
-  const expanded = new Set([renderRoot()]);
-  /** @type {Set<Expr>} */
-  const seen = new Set();
-  /** @param {Expr} expr */
-  function collect(expr) {
-    if (seen.has(expr)) {
-      return;
-    }
-    seen.add(expr);
-    if (expr.type === "choice") {
-      // Keep the path to this choice active while visiting its alternatives, including
-      // choices reachable only through a non-default arm. Never revisit a shared node.
-      for (const [index, option] of expr.options.entries()) {
-        overrides.set(expr, index);
-        if (index !== 0) {
-          expanded.add(renderRoot());
-        }
-        collect(option);
-      }
-      overrides.delete(expr);
-    } else if (expr.type === "concat") {
-      expr.parts.forEach(collect);
-    } else if (expr.type === "fallback") {
-      collect(expr.expr);
-    }
+/** @type {WeakMap<Expr, boolean>} */
+const ambiguous = new WeakMap();
+
+/** @param {Expr} expr @returns {boolean} */
+function hasChoice(expr) {
+  const cached = ambiguous.get(expr);
+  if (cached !== undefined) {
+    return cached;
   }
-  collect(root);
-  return expanded;
+  const result =
+    expr.type === "choice" ||
+    (expr.type === "concat" && expr.parts.some(hasChoice)) ||
+    (expr.type === "fallback" && hasChoice(expr.expr));
+  ambiguous.set(expr, result);
+  return result;
 }
 
-/** @param {Word} word @param {Values} values */
-const expandWord = (word, values) => expandExpr(wordExpr(word, values));
+/** @param {Expr} root @param {Nfa} nfa */
+function matchNfa(root, nfa) {
+  /** @type {Map<Expr, (bigint | undefined)[]>} */
+  const memo = new Map();
+
+  /** @param {bigint} mask @param {(state: number) => bigint} step */
+  function advance(mask, step) {
+    let next = 0n;
+    for (
+      let state = 0, bits = mask;
+      state < nfa.stateCount && bits !== 0n;
+      state += 1, bits >>= 1n
+    ) {
+      if ((bits & 1n) !== 0n) {
+        const successors = step(state);
+        next |= successors;
+      }
+    }
+    return next;
+  }
+
+  /** @param {string} text @param {number} state */
+  function stepText(text, state) {
+    let active = bit(state);
+    for (let i = 0; active !== 0n && i < text.length; i += 1) {
+      active = advance(active, (s) => nfa.stepChar(s, text.charAt(i)));
+    }
+    return active;
+  }
+
+  /** @param {readonly Expr[]} parts @param {number} state */
+  function stepConcat(parts, state) {
+    let active = 0n;
+    let stillEmpty = true;
+    for (const part of parts) {
+      const emptyPart = canBeEmpty(part);
+      let next = advance(active, (s) => stepNonEmpty(part, s));
+      if (emptyPart) {
+        next |= active;
+      }
+      if (stillEmpty) {
+        const successors = stepNonEmpty(part, state);
+        next |= successors;
+      }
+      active = next;
+      stillEmpty &&= emptyPart;
+      if (active === 0n && !stillEmpty) {
+        break;
+      }
+    }
+    return active;
+  }
+
+  /** @param {Expr} expr @param {number} state @returns {bigint} */
+  function stepNonEmpty(expr, state) {
+    const entries = memo.get(expr) ?? [];
+    const cached = entries[state];
+    if (cached !== undefined) {
+      return cached;
+    }
+    let result;
+    switch (expr.type) {
+      case "literal":
+        result = expr.value === "" ? 0n : stepText(expr.value, state);
+        break;
+      case "concat":
+        result = stepConcat(expr.parts, state);
+        break;
+      case "choice":
+        result = 0n;
+        for (const option of expr.options) {
+          const successors = stepNonEmpty(option, state);
+          result |= successors;
+        }
+        break;
+      case "fallback":
+        result =
+          stepNonEmpty(expr.expr, state) |
+          (canBeEmpty(expr.expr) && expr.fallback !== "" ? stepText(expr.fallback, state) : 0n);
+        break;
+    }
+    entries[state] = result;
+    memo.set(expr, entries);
+    return result;
+  }
+
+  // Track empty paths separately so a fallback cannot retain its empty input.
+  const reached = advance(nfa.startMask, (state) => stepNonEmpty(root, state));
+  const emptyPaths = canBeEmpty(root) ? nfa.startMask : 0n;
+  return ((reached | emptyPaths) & nfa.acceptMask) !== 0n;
+}
 
 /** @param {string} text */
 const escapeGlob = (text) => text.replaceAll(/[*?[\]{}()!]/g, (ch) => `[${ch}]`);
@@ -422,17 +470,190 @@ function caseGlobPattern(word) {
   );
 }
 
-const probe =
-  /^(?:\$\(\s*(?:uname\s+-m|dpkg\s+--print-architecture)\s*\)|\$RUNNER_ARCH|\$\{RUNNER_ARCH\})$/;
-const x86UrlPattern =
-  /^https?:\/\/[^/\s"'?#]+[/?#][^\s"']*(?<![a-z0-9])(?:x86_64|x86-64|amd64|x64)(?![a-z0-9])/i;
-/** @param {string} selector */
-function arm64For(selector) {
-  if (selector.includes("RUNNER_ARCH")) {
-    return "ARM64";
+const HTTP_START = 19;
+const PATH_BOUNDARY = 29;
+const PATH_ALNUM = 30;
+const PENDING_BOUNDARY = 41;
+const ACCEPTED = 42;
+const hostChar = /[^/\s"'?#]/;
+const alnum = /[a-z0-9]/;
+
+/** @param {string} ch @param {boolean} leftBoundary */
+function stepUrlPath(ch, leftBoundary) {
+  if (/[\s"']/.test(ch)) {
+    return 0n;
   }
-  return selector.includes("uname") ? "aarch64" : "arm64";
+  const continuing = bit(alnum.test(ch) ? PATH_ALNUM : PATH_BOUNDARY);
+  return leftBoundary
+    ? continuing | (ch === "a" ? bit(31) : 0n) | (ch === "x" ? bit(35) : 0n)
+    : continuing;
 }
+
+/** @type {readonly CharStep[]} */
+const downloadEdges = [
+  // 0–18: case-sensitive curl/wget option prefixes.
+  ...literalSteps("--url=", 0, HTTP_START),
+  ...literalSteps("--expand-url=", 6, HTTP_START),
+  // 19–30: scheme, nonempty host, and path/query/fragment boundary.
+  ...literalSteps("http", HTTP_START),
+  (ch) => (ch === "s" ? bit(24) : literalColon(ch)),
+  literalColon,
+  ...literalSteps("//", 25),
+  (ch) => (hostChar.test(ch) ? bit(28) : 0n),
+  (ch) => (hostChar.test(ch) ? bit(28) : urlPathStart(ch)),
+  (ch) => stepUrlPath(ch, true),
+  (ch) => stepUrlPath(ch, false),
+  // 31–42: architecture tokens and their right boundary.
+  ...literalSteps("md64", 31, PENDING_BOUNDARY),
+  (ch) => (ch === "8" ? bit(36) : shortX86(ch)),
+  ...literalSteps("6", 36),
+  (ch) => (ch === "_" || ch === "-" ? bit(38) : 0n),
+  ...literalSteps("64", 38, PENDING_BOUNDARY),
+  ...literalSteps("4", 40, PENDING_BOUNDARY),
+  (ch) => (alnum.test(ch) ? 0n : bit(ACCEPTED)),
+  () => bit(ACCEPTED),
+];
+
+/** @param {string} ch */
+function literalColon(ch) {
+  return ch === ":" ? bit(25) : 0n;
+}
+/** @param {string} ch */
+function urlPathStart(ch) {
+  return /[/?#]/.test(ch) ? bit(PATH_BOUNDARY) : 0n;
+}
+/** @param {string} ch */
+function shortX86(ch) {
+  return ch === "6" ? bit(40) : 0n;
+}
+
+/** @param {"plain" | "wget" | "curl"} mode @returns {Nfa} */
+function x86DownloadNfa(mode) {
+  return {
+    stateCount: downloadEdges.length,
+    startMask: bit(HTTP_START) | (mode === "plain" ? 0n : bit(0)) | (mode === "curl" ? bit(6) : 0n),
+    acceptMask: bit(PENDING_BOUNDARY) | bit(ACCEPTED),
+    stepChar: (state, ch) =>
+      downloadEdges[state]?.(state >= HTTP_START && /[A-Z]/.test(ch) ? ch.toLowerCase() : ch) ?? 0n,
+  };
+}
+
+const downloadNfas = {
+  plain: x86DownloadNfa("plain"),
+  wget: x86DownloadNfa("wget"),
+  curl: x86DownloadNfa("curl"),
+};
+const doubleDashNfa = exactNfa("--");
+const startsWithDashNfa = machine([(ch) => (ch === "-" ? bit(1) : 0n), () => bit(1)], bit(1));
+
+/** @param {RegExp} takesValue @param {boolean} [allowDash] */
+function shortValueNfa(takesValue, allowDash = false) {
+  const next = (/** @type {string} */ ch) => (takesValue.test(ch) ? bit(3) : bit(2));
+  return machine(
+    [
+      (ch) => (ch === "-" ? bit(1) : 0n),
+      (ch) => (ch === "-" ? 0n : next(ch)),
+      (ch) => (!allowDash && ch === "-" ? 0n : next(ch)),
+      undefined,
+    ],
+    bit(3),
+  );
+}
+
+// curl -O takes no value, unlike wget -O. An attached value must not consume the next argument.
+const shortDownloadOpts = {
+  curl: shortValueNfa(/[AbcCdDeEFHhKmoPQrTtuUwXxyYz]/, true),
+  wget: shortValueNfa(/[aABDeilnoOPQRtTUwX]/, true),
+};
+/** @param {string} names */
+const longOptions = (names) => names.split(" ").map((name) => exactNfa(`--${name}`));
+const longDownloadOpts = longOptions(
+  "header referer user-agent data output output-document output-file post-data body-data cookie proxy request form json url-query proxy-header write-out dump-header upload-file",
+);
+const dataOption = "--data-";
+const dataOptionNfa = machine(
+  [
+    ...literalSteps(dataOption),
+    (ch) => (/[\w-]/.test(ch) ? bit(dataOption.length + 1) : 0n),
+    (ch) => (/[\w-]/.test(ch) ? bit(dataOption.length + 1) : 0n),
+  ],
+  bit(dataOption.length + 1),
+);
+
+/** @param {"curl" | "wget"} cmd @param {Expr} arg */
+function isDownloadOpt(cmd, arg) {
+  return (
+    matchNfa(arg, startsWithDashNfa) &&
+    (matchNfa(arg, shortDownloadOpts[cmd]) ||
+      matchNfa(arg, dataOptionNfa) ||
+      longDownloadOpts.some((nfa) => matchNfa(arg, nfa)))
+  );
+}
+
+/** @param {"curl" | "wget"} cmd @param {readonly Expr[]} args */
+function hasX86DownloadTarget(cmd, args) {
+  let options = true;
+  let skip = false;
+  for (const arg of args) {
+    if (skip) {
+      skip = false;
+      continue;
+    }
+    if (matchNfa(arg, downloadNfas[options ? cmd : "plain"])) {
+      return true;
+    }
+    if (options && !hasChoice(arg)) {
+      options = !matchNfa(arg, doubleDashNfa);
+      skip = options && isDownloadOpt(cmd, arg);
+    }
+  }
+  return false;
+}
+
+/** @param {number} state @param {CharStep | undefined} next @returns {CharStep} */
+const skipSpace = (state, next) => (ch) => (/\s/.test(ch) ? bit(state) : (next?.(ch) ?? 0n));
+
+/** @param {string} command @param {string} [arg] */
+function commandProbeNfa(command, arg) {
+  /** @type {(CharStep | undefined)[]} */
+  const edges = literalSteps("$(");
+  const [first, ...rest] = literalSteps(command, edges.length);
+  edges.push(skipSpace(edges.length, first), ...rest);
+  if (arg !== undefined) {
+    const argStart = edges.length + 1;
+    const [firstArg, ...restArg] = literalSteps(arg, argStart);
+    edges.push(
+      (ch) => (/\s/.test(ch) ? bit(argStart) : 0n),
+      skipSpace(argStart, firstArg),
+      ...restArg,
+    );
+  }
+  const close = edges.length;
+  edges.push(
+    skipSpace(close, (ch) => (ch === ")" ? bit(close + 1) : 0n)),
+    undefined,
+  );
+  return machine(edges, bit(close + 1));
+}
+
+/** @type {readonly [string, readonly Nfa[]][]} */
+const architectureProbes = [
+  ["ARM64", [exactNfa("$RUNNER_ARCH"), exactNfa("${RUNNER_ARCH}")]],
+  ["aarch64", [commandProbeNfa("uname", "-m"), commandProbeNfa("arch")]],
+  ["arm64", [commandProbeNfa("dpkg", "--print-architecture")]],
+];
+
+/** @param {Expr} expr */
+function probeArm64(expr) {
+  if (hasChoice(expr)) {
+    return;
+  }
+  return architectureProbes.find(([, probes]) => probes.some((nfa) => matchNfa(expr, nfa)))?.[0];
+}
+
+/** @param {string} ch */
+const archLiteral = (ch) => (/[A-Za-z0-9._-]/.test(ch) ? bit(1) : 0n);
+const archLiteralNfa = machine([archLiteral, archLiteral], bit(1));
 
 /** @param {Command} command */
 function commandComparison(command) {
@@ -503,15 +724,16 @@ function archOperand(word, values) {
   if (word.parts?.some((part) => part.type === "Glob") === true) {
     return;
   }
-  const value = onlyValue(expandWord(word, values));
-  if (
-    value !== undefined &&
-    probe.test(value) &&
-    word.parts?.every((part) => part.type === "SingleQuoted") === true
-  ) {
+  const expr = wordExpr(word, values);
+  if (hasChoice(expr)) {
     return;
   }
-  return value;
+  const singleQuoted = word.parts?.every((part) => part.type === "SingleQuoted") === true;
+  return {
+    expr,
+    arm: singleQuoted ? undefined : probeArm64(expr),
+    isLiteral: matchNfa(expr, archLiteralNfa),
+  };
 }
 
 /** @param {CompoundList} clause @param {Values} values */
@@ -526,49 +748,79 @@ function architectureTest(clause, values) {
   if (a === undefined || b === undefined) {
     return;
   }
-  const [selector, architecture] = probe.test(a) ? [a, b] : [b, a];
-  if (!probe.test(selector) || !/^[A-Za-z0-9._-]+$/.test(architecture)) {
+  const [probeSide, archSide] = a.arm === undefined ? [b, a] : [a, b];
+  if (probeSide.arm === undefined || !archSide.isLiteral) {
     return;
   }
   return (
-    (arm64For(selector) === architecture) !== ((negations + Number(operator === "!=")) % 2 === 1)
+    matchNfa(archSide.expr, exactNfa(probeSide.arm)) !==
+    ((negations + Number(operator === "!=")) % 2 === 1)
   );
 }
 
-const sudoOptWithVal =
-  /^-(?:[^-ugCDhprtTU]*[ugCDhprtTU]|-(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user))$/;
-const envOptWithVal =
-  /^-(?:[^-uC]*[uC]|-(?:unset|chdir|block-signal|default-signal|ignore-signal|argv0))$/;
+const containsVvNfa = machine([(ch) => (/[vV]/.test(ch) ? bit(1) : bit(0)), () => bit(1)], bit(1));
+const envAssignNfa = machine(
+  [
+    (ch) => (/[A-Za-z_]/.test(ch) ? bit(1) : 0n),
+    (ch) => (ch === "=" ? bit(2) : envNamePart(ch)),
+    () => bit(2),
+  ],
+  bit(2),
+);
 
-/** @param {string} wrapper @param {Set<string>[]} args */
+/** @param {string} ch */
+function envNamePart(ch) {
+  return /\w/.test(ch) ? bit(1) : 0n;
+}
+
+const sudoOpts = [
+  shortValueNfa(/[ugCDhprtTU]/),
+  ...longOptions("user group close-from chdir host prompt role type command-timeout other-user"),
+];
+const envOpts = [
+  shortValueNfa(/[uC]/),
+  ...longOptions("unset chdir block-signal default-signal ignore-signal argv0"),
+];
+const commandNames = ["curl", "wget", "docker", "sudo", "env", "command"];
+const basenameNfas = commandNames.map((name) => ({
+  name,
+  nfa: machine(
+    [
+      (ch) => (ch === "/" ? bit(0) | bit(1) : bit(0)),
+      ...literalSteps(name, 1),
+      (ch) => (ch === "/" ? bit(name.length + 1) : 0n),
+    ],
+    bit(name.length + 1),
+    bit(0) | bit(1),
+  ),
+}));
+
+/** @param {string} wrapper @param {Expr[]} args */
 function stripWrapper(wrapper, args) {
-  const takesValue = wrapper === "sudo" ? sudoOptWithVal : envOptWithVal;
-  while (args[0] !== undefined) {
-    const opt = onlyValue(args[0]) ?? "";
-    if (!opt.startsWith("-")) {
-      break;
-    }
+  const opts = wrapper === "sudo" ? sudoOpts : envOpts;
+  while (args[0] !== undefined && !hasChoice(args[0]) && matchNfa(args[0], startsWithDashNfa)) {
+    const opt = args[0];
     args.shift();
-    if (opt === "--") {
+    if (matchNfa(opt, doubleDashNfa)) {
       break;
     }
     if (wrapper === "command") {
-      if (/[vV]/.test(opt)) {
+      if (matchNfa(opt, containsVvNfa)) {
         return false;
       }
-    } else if (takesValue.test(opt)) {
+    } else if (opts.some((nfa) => matchNfa(opt, nfa))) {
       args.shift();
     }
   }
   if (wrapper !== "command") {
-    while (args[0] !== undefined && /^[A-Za-z_]\w*=/.test(onlyValue(args[0]) ?? "")) {
+    while (args[0] !== undefined && !hasChoice(args[0]) && matchNfa(args[0], envAssignNfa)) {
       args.shift();
     }
   }
   return true;
 }
 
-/** @param {string} name @param {Set<string>[]} args */
+/** @param {string} name @param {Expr[]} args */
 function unwrapExecution(name, args) {
   let command = name;
   while (command === "sudo" || command === "env" || command === "command") {
@@ -576,9 +828,33 @@ function unwrapExecution(name, args) {
       return;
     }
     const next = args.shift();
-    command = next === undefined ? "" : path.basename(onlyValue(next) ?? "");
+    if (next === undefined || hasChoice(next)) {
+      return;
+    }
+    const matched = basenameNfas.find(({ nfa }) => matchNfa(next, nfa));
+    if (matched === undefined) {
+      return;
+    }
+    command = matched.name;
   }
   return { command, args };
+}
+
+const platformEqAmd64Nfa = exactNfa("--platform=linux/amd64");
+const platformFlagNfa = exactNfa("--platform");
+const linuxAmd64Nfa = exactNfa("linux/amd64");
+
+/** @param {readonly Expr[]} args */
+function selectsAmd64Platform(args) {
+  const end = args.findIndex((arg) => !hasChoice(arg) && matchNfa(arg, doubleDashNfa));
+  const flags = end < 0 ? args : args.slice(0, end);
+  return flags.some((arg, i) => {
+    const next = flags[i + 1];
+    return (
+      matchNfa(arg, platformEqAmd64Nfa) ||
+      (next !== undefined && matchNfa(arg, platformFlagNfa) && matchNfa(next, linuxAmd64Nfa))
+    );
+  });
 }
 
 /** @param {string} source @param {string} loc */
@@ -619,10 +895,9 @@ function checkHomeCommands(script, env, loc) {
 
   /** @param {Case} node */
   function visitCase(node) {
-    const selector = onlyValue(expandWord(node.word, values));
+    const arm = probeArm64(wordExpr(node.word, values));
     const patterns = node.items.map((item) => item.pattern.map(caseGlobPattern));
-    if (selector !== undefined && probe.test(selector)) {
-      const arm = arm64For(selector);
+    if (arm !== undefined) {
       const index = patterns.findIndex((group) => group.some((p) => path.matchesGlob(arm, p)));
       const branch = node.items[index];
       if (branch !== undefined) {
@@ -663,30 +938,20 @@ function checkHomeCommands(script, env, loc) {
   /** @param {Command} node */
   function checkCommand(node) {
     const name = path.basename(node.name?.value ?? "");
-    if (!["curl", "wget", "docker", "sudo", "env", "command"].includes(name)) {
+    if (!commandNames.includes(name)) {
       return;
     }
     const invocation = unwrapExecution(
       name,
-      node.args.map((arg) => (arg.type === "Word" ? expandWord(arg, values) : new Set([arg.text]))),
+      node.args.map((arg) => (arg.type === "Word" ? wordExpr(arg, values) : literal(arg.text))),
     );
     if (invocation === undefined) {
       return;
     }
     const { command, args } = invocation;
     const download =
-      (command === "curl" || command === "wget") &&
-      [...downloadTargets(command, args)].some((url) => x86UrlPattern.test(url));
-    const end = args.findIndex((arg) => onlyValue(arg) === "--");
-    const flags = end < 0 ? args : args.slice(0, end);
-    const docker =
-      command === "docker" &&
-      flags.some(
-        (arg, i) =>
-          arg.has("--platform=linux/amd64") ||
-          (arg.has("--platform") && flags[i + 1]?.has("linux/amd64") === true),
-      );
-    if (download || docker) {
+      (command === "curl" || command === "wget") && hasX86DownloadTarget(command, args);
+    if (download || (command === "docker" && selectsAmd64Platform(args))) {
       throw new Error(
         `${loc}: home-linux-isolated can run on ARM64. Select the ${download ? "download" : "Docker platform"} by architecture or pin X64 in runs-on.`,
       );
