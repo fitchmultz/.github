@@ -848,15 +848,15 @@ async function main() {
   // Resolve the current default branch independently of the trigger's webhook payload.
   const defaultBranch = readRecord(await github("")).default_branch;
   const issues = await listIssues(github);
-  const issueHighWater = maxRunId(
+  const infraRunId = maxRunId(
     ...issues
-      .filter((issue) => markerRepo(issue.body) !== undefined)
+      .filter((issue) => markerRepo(issue.body) === "infrastructure")
       .map((issue) => recordedRunId(issue.body)),
   );
   const workflowHighWater = await latestFleetRunId(github, defaultBranch);
-  const highWaterRunId = maxRunId(issueHighWater, workflowHighWater);
+  const fleetWatermark = maxRunId(infraRunId, workflowHighWater);
   for (const report of reports) {
-    await updateReport(github, issues, report, runUrl, currentRunId, highWaterRunId);
+    await updateReport(github, issues, report, runUrl, currentRunId, fleetWatermark);
   }
   const canRetire =
     selection === "all" &&
@@ -864,7 +864,7 @@ async function main() {
     present(defaultBranch) &&
     process.env.GITHUB_REF === `refs/heads/${defaultBranch}`;
   if (canRetire) {
-    await retireRemovedIssues(github, issues, runUrl, currentRunId, highWaterRunId);
+    await retireRemovedIssues(github, issues, runUrl, currentRunId, fleetWatermark);
   }
 }
 

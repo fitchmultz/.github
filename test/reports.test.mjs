@@ -1291,7 +1291,7 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     "equal run ID must remain permitted for same-run retry",
   );
 
-  // Completed workflow_dispatch runs are not guaranteed full-fleet and must not block unrelated repos.
+  // Completed workflow_dispatch runs and single-repo trackers for another repo must not block an unrelated repo.
   const dispatchDoesNotBlock = runCanary({
     artifacts: [
       { path: "official/qualification.json", data: { ...pass, result: "failed", error: "boom" } },
@@ -1300,7 +1300,15 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
     conclusion: "failure",
     selection: "fitchmultz/pi-fitch-kit",
     runId: "100",
-    issuesPages: [[]],
+    issuesPages: [
+      [
+        {
+          number: 201,
+          state: "open",
+          body: `${reportKey("macuse")}\nLatest qualification: https://github.com/fitchmultz/.github/actions/runs/200`,
+        },
+      ],
+    ],
     workflowRuns: [
       { id: 200, status: "completed", conclusion: "success", event: "workflow_dispatch" },
     ],
@@ -1309,7 +1317,7 @@ await test("monotonic BigInt run-ID guard skips stale reruns and permits equal/n
   assert.equal(
     dispatchDoesNotBlock.calls.filter((call) => call.method === "POST").length,
     1,
-    "workflow_dispatch runs must not falsely block an unrelated repo",
+    "workflow_dispatch runs and another repo's tracker must not falsely block an unrelated repo",
   );
 
   // Invalid GITHUB_RUN_ID fails closed before any GitHub API calls.
