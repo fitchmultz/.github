@@ -580,12 +580,8 @@ function stageSourceFiles(staged, sourceFiles, copy) {
   for (const file of sourceLinks) {
     const src = join(root, file);
     const dest = join(staged, file);
-    if (needsDirectSymlink(staged, src)) {
-      mkdirSync(dirname(dest), { recursive: true });
-      symlinkSync(src, dest);
-    } else {
-      cpSync(src, dest, copy);
-    }
+    mkdirSync(dirname(dest), { recursive: true });
+    symlinkSync(needsDirectSymlink(staged, src) ? src : readlinkSync(src), dest);
   }
 }
 
