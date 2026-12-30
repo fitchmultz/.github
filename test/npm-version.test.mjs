@@ -158,6 +158,30 @@ await test("the signed version commit synchronizes the declared Roam plugin with
   assert.equal(versionOnly(f.source, parent, bump), true);
 });
 
+await test("version-only checks accept large note-only ranges with literal Git paths", (t) => {
+  const { writer, first } = fixture(t);
+  const blob = git(writer, "rev-parse", `${first}:CHANGELOG.md`);
+  const name = `${"note".repeat(34)}-[1]\t\n.md`;
+  const entries = Array.from(
+    { length: 16_384 },
+    (_, index) => `100644 blob ${blob}\t${index}-${name}\0`,
+  ).join("");
+  /** @param {string} input */
+  const tree = (input) => {
+    const result = spawnSync("git", ["mktree", "-z"], { cwd: writer, input, encoding: "utf8" });
+    success(result);
+    return result.stdout.trim();
+  };
+  const fragments = tree(entries);
+  const root = tree(
+    `${git(writer, "ls-tree", "-z", first)}040000 tree ${fragments}\tchangelog.d\0`,
+  );
+  const next = git(writer, "commit-tree", root, "-p", first, "-m", "Add release-note fragments");
+  t.mock.method(console, "log", () => {});
+  assert.equal(versionOnly(writer, first, next), true);
+  assert.equal(versionOnly(writer, next, first), true);
+});
+
 await test("fixing a malformed plugin is a release change, but a malformed target is invalid", (t) => {
   const f = fixture(t);
   const path = join(f.writer, "package.json");

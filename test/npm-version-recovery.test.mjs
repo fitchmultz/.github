@@ -805,7 +805,27 @@ await test("version-only changes cannot disguise type or mode changes or unrelat
   git(writer, "add", ".");
   git(writer, "commit", "-m", "Replace a fragment with a symlink");
   assert.equal(versionOnly(writer, base, "HEAD"), false);
+  const symlink = git(writer, "rev-parse", "HEAD");
+  rmSync(link);
+  symlinkSync("../package.json", link);
+  git(writer, "add", ".");
+  git(writer, "commit", "-m", "Retarget the fragment symlink");
+  assert.equal(versionOnly(writer, symlink, "HEAD"), false);
   git(writer, "reset", "--hard", base);
+
+  git(writer, "update-index", "--add", "--cacheinfo", `160000,${base},changelog.d/link.md`);
+  git(writer, "commit", "-m", "Add a submodule with a fragment name");
+  assert.equal(versionOnly(writer, base, "HEAD"), false);
+  assert.equal(versionOnly(writer, "HEAD", base), false);
+  git(writer, "reset", "--hard", base);
+
+  write(join(writer, "roam/package.json"), { version: "4.0.0" });
+  git(writer, "add", "roam/package.json");
+  git(writer, "commit", "-m", "Add a declared plugin package manifest");
+  assert.equal(versionOnly(writer, base, "HEAD"), false);
+  assert.equal(versionOnly(writer, "HEAD", base), false);
+  git(writer, "reset", "--hard", base);
+
   write(project, { ...read(project), packages: { "": { version: "changed" } } });
   git(writer, "add", "package.json");
   git(writer, "commit", "-m", "Change a nested field of the main manifest");
@@ -900,6 +920,8 @@ await test("malformed changelog sections and supersession markers fail before ve
   const carriedEnd = "<!-- npm-release:carried:end -->";
   const recovery = { ...releaseNotes, supersededVersion: "4.0.0" };
   const cases = /** @type {const} */ ([
+    ["```md\n", releaseNotes, /Unclosed fenced code block/],
+    ["# Changes\n\n~~~~md\n## Example\n~~~", releaseNotes, /Unclosed fenced code block/],
     ["## [v4.0.1] - yesterday\n", releaseNotes, /already has a heading/],
     ["## Unreleased\n\n## [UNRELEASED]\n", releaseNotes, /Duplicate changelog heading/],
     [`## Unreleased\n\n${pending}`, releaseNotes, /embedded npm-release markers/],
@@ -940,6 +962,20 @@ await test("malformed changelog sections and supersession markers fail before ve
     readFileSync(path, "utf8"),
     /<!-- npm-release:carried:start -->\n### Carried\n\n~~~md\n## Literal\n~~~\n\nCurated note\n<!-- npm-release:carried:end -->/,
   );
+});
+
+await test("an unclosed committed fragment aborts reconciliation before staging version metadata", (t) => {
+  const f = fixture(t);
+  const dir = join(f.writer, "changelog.d");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "unclosed.md"), "~~~md\n## A literal example\n");
+  const main = f.advance("Add an unclosed fragment fence");
+  const result = f.reconcile();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Unclosed fenced code block/);
+  assert.equal(f.ref(), main);
+  assert.match(readFileSync(join(f.source, "package.json"), "utf8"), /"version": "4\.0\.0"/);
+  assert.equal(readFileSync(f.output, "utf8"), "");
 });
 
 await test("staging and formatting reject symlinks without changing release metadata or external targets", (t) => {

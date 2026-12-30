@@ -38,6 +38,8 @@ const carriedEnd = "<!-- npm-release:carried:end -->";
 const npmFiles = ["package.json", "package-lock.json", "CHANGELOG.md"];
 const reservedMarker = /<!--\s*npm-release:(?:unreleased|carried):(?:start|end)\s*-->/;
 const levelTwo = /^ {0,3}##[ \t]+/;
+const regularGitMode = /^100(?:644|755)$/;
+const rawDiffHeader = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADM])$/;
 
 /** @param {string} text */
 function* outsideFences(text) {
@@ -56,6 +58,7 @@ function* outsideFences(text) {
       yield { line, index };
     }
   }
+  assert.ok(fence === "", "Unclosed fenced code block in changelog or release notes");
 }
 
 // Note content nests under its version heading; a level-2 heading would end the version section.
@@ -402,19 +405,45 @@ export function treeFileModes(source, ref, paths = []) {
   );
 }
 
+/** @param {string} before @param {string} after @param {string} status */
+function regularModeChange(before, after, status) {
+  switch (status) {
+    case "A":
+      return before === "000000" && regularGitMode.test(after);
+    case "D":
+      return regularGitMode.test(before) && after === "000000";
+    case "M":
+      return before === after && regularGitMode.test(before);
+    default:
+      return false;
+  }
+}
+
+/** @param {string} source @param {string} from @param {string} to */
+function versionChanges(source, from, to) {
+  const fields = git(source, ["diff", "--raw", "-z", "--no-renames", from, to, "--"]).split("\0");
+  if (fields.pop() !== "" || fields.length % 2 !== 0) {
+    return null;
+  }
+  /** @type {Map<string,string>} */
+  const changed = new Map();
+  for (let index = 0; index < fields.length; index += 2) {
+    const [, before = "", after = "", status = ""] = rawDiffHeader.exec(fields[index] ?? "") ?? [];
+    const path = fields[index + 1];
+    if (!present(path) || !regularModeChange(before, after, status)) {
+      return null;
+    }
+    changed.set(path, status);
+  }
+  return changed;
+}
+
 // A bot bump can repair a stale version. When comparing against a published
 // release, that repair must reach the installable-package comparison.
 /** @param {string} source @param {string} from @param {string} to @param {string} [publishedVersion] */
 export function versionOnly(source, from, to, publishedVersion) {
-  const changed = new Set(
-    run("git", ["diff", "--name-only", "--no-renames", "-z", from, to], {
-      cwd: source,
-      quiet: true,
-    })
-      .split("\0")
-      .filter(Boolean),
-  );
-  if (!regularChanges(source, from, to, changed)) {
+  const changed = versionChanges(source, from, to);
+  if (!changed) {
     return false;
   }
   const target = manifestAt(source, to, "package.json");
@@ -430,21 +459,12 @@ export function versionOnly(source, from, to, publishedVersion) {
     if (plugin && plugin.version !== target.version) {
       return false;
     }
-    if (changed.delete(file)) {
-      if (
-        git(source, [
-          "--literal-pathspecs",
-          "diff",
-          "--summary",
-          "--no-renames",
-          from,
-          to,
-          "--",
-          file,
-        ]) !== ""
-      ) {
+    const status = changed.get(file);
+    if (status !== undefined) {
+      if (status !== "M") {
         return false;
       }
+      changed.delete(file);
       const before = previousPluginVersion(pluginAt(from));
       if (
         !before ||
@@ -457,7 +477,7 @@ export function versionOnly(source, from, to, publishedVersion) {
       }
     }
   }
-  return [...changed].every((file) => {
+  return [...changed.keys()].every((file) => {
     if (file === "CHANGELOG.md" || changelogFragment(file)) {
       return true;
     }
@@ -484,31 +504,4 @@ export function versionOnly(source, from, to, publishedVersion) {
     const before = unversioned(from);
     return before !== null && before === unversioned(to);
   });
-}
-
-/** @param {string} source @param {string} from @param {string} to @param {Set<string>} changed */
-function regularChanges(source, from, to, changed) {
-  const paths = [...changed];
-  if (paths.length === 0) {
-    return true;
-  }
-  const summary = git(source, [
-    "--literal-pathspecs",
-    "diff",
-    "--summary",
-    "--no-renames",
-    from,
-    to,
-    "--",
-    ...paths,
-  ]);
-  if (
-    summary !== "" &&
-    !summary.split("\n").every((line) => /^\s*(?:create|delete) mode 100(?:644|755) /.test(line))
-  ) {
-    return false;
-  }
-  const before = treeFileModes(source, from, paths);
-  const after = treeFileModes(source, to, paths);
-  return paths.every((file) => before.has(file) || after.has(file));
 }
