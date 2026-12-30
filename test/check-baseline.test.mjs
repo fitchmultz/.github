@@ -921,6 +921,7 @@ await test(
       {
         run: 'if [ -f flag ]; then plat=linux/amd64; else plat=linux/arm64; fi; opt="--platform=$plat"; docker build "$opt" .',
       },
+      { run: `a=x\n${'a="$a$a"\n'.repeat(30)}curl "https://example.org/$a"` },
     ];
     for (const step of failingSteps) {
       workflow([step]);
@@ -993,6 +994,7 @@ curl -fsSLO "https://github.com/cli/cli/releases/download/v\${GH_VERSION}/\${gh_
       { run: 'VAR=amd64\necho "$VAR"\ncurl "https://example.org/$$VAR"' },
       { run: 'arch=vamd64; curl "https://example.org/tool-${arch#v}"' },
       { run: "docker run my-image -- --platform linux/amd64" },
+      { run: `a=x\n${'a="$a$a"\n'.repeat(30)}echo "$a"` },
     ]);
     run(0);
   },

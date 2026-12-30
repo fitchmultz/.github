@@ -186,6 +186,9 @@ const shellSource = (text) =>
 
 // Workflow scripts are trusted repository files; track definite single-string values directly
 // and reject variables that diverge across non-architecture branches at download/Docker sinks.
+// Linux execve() rejects single arguments over MAX_ARG_STRLEN (32 * 4 KiB = 128 KiB,
+// include/uapi/linux/binfmts.h), so stop materializing definite values past that kernel bound.
+const MAX_ARG_STRLEN = 128 * 1024;
 const BRANCHED = Symbol("branched");
 const BRANCHED_PLATFORM = Symbol("branched-platform");
 /** @typedef {string | typeof BRANCHED | typeof BRANCHED_PLATFORM} Value */
@@ -223,31 +226,46 @@ const unquote = (part) =>
 /** @param {WordPart} part */
 const partText = (part) => ("value" in part ? part.value : part.text);
 
+/** @param {WordPart} part @param {Values} values @returns {Value} */
+function expandPart(part, values) {
+  const ref = variableReference(part);
+  if (ref === undefined) {
+    return partText(part);
+  }
+  const bound = values.get(ref.name);
+  if (typeof bound !== "string") {
+    return bound ?? ref.fallback ?? part.text;
+  }
+  return bound === "" ? (ref.fallback ?? bound) : bound;
+}
+
 /** @param {Word} word @param {Values} values @returns {Value} */
 function expandWord(word, values) {
   if (word.parts === undefined) {
-    return word.value;
+    return word.value.length > MAX_ARG_STRLEN ? BRANCHED : word.value;
   }
+  /** @type {string[]} */
   const text = [];
+  let length = 0;
   let branched = false;
   for (const part of word.parts.flatMap(unquote)) {
-    const ref = variableReference(part);
-    if (ref === undefined) {
-      text.push(partText(part));
-      continue;
-    }
-    const bound = values.get(ref.name);
-    if (bound === BRANCHED_PLATFORM) {
+    const piece = expandPart(part, values);
+    if (piece === BRANCHED_PLATFORM) {
       return BRANCHED_PLATFORM;
     }
-    if (bound === BRANCHED) {
-      if (text.join("").startsWith("--platform=")) {
+    if (piece === BRANCHED) {
+      if (!branched && text.join("").startsWith("--platform=")) {
         return BRANCHED_PLATFORM;
       }
       branched = true;
-      continue;
+    } else if (!branched) {
+      length += piece.length;
+      if (length > MAX_ARG_STRLEN) {
+        branched = true;
+      } else {
+        text.push(piece);
+      }
     }
-    text.push(bound === "" ? (ref.fallback ?? bound) : (bound ?? ref.fallback ?? part.text));
   }
   return branched ? BRANCHED : text.join("");
 }
