@@ -250,6 +250,12 @@ await test("only a merged main PR for this repository and merge commit can suppl
     { merged_at: "" },
     { merged_at: true },
     { base: { ...pull.base, ref: "next" } },
+    { base: { ref: "main" } },
+    { base: { ...pull.base, repo: null } },
+    { base: { ...pull.base, repo: plan.repository } },
+    { base: { ...pull.base, repo: {} } },
+    { base: { ...pull.base, repo: { full_name: null } } },
+    { base: { ...pull.base, repo: { full_name: true } } },
     { base: { ...pull.base, repo: { full_name: "fitchmultz/other" } } },
     { merge_commit_sha: plan.releaseSource },
     { head: { sha: "not-a-sha" } },
@@ -262,14 +268,13 @@ await test("only a merged main PR for this repository and merge commit can suppl
     );
     assert.deepEqual(result, uncovered(noPr), JSON.stringify(patch));
   }
-  for (const repo of [undefined, { full_name: plan.repository.toUpperCase() }]) {
-    const result = await releaseCoverage(
-      plan,
-      (path) => (path === pullPath ? [{ ...pull, base: { ...pull.base, repo } }] : api(path)),
-      () => receipt,
-    );
-    assert.deepEqual(result, covered);
-  }
+  const repo = { full_name: plan.repository.toUpperCase() };
+  const result = await releaseCoverage(
+    plan,
+    (path) => (path === pullPath ? [{ ...pull, base: { ...pull.base, repo } }] : api(path)),
+    () => receipt,
+  );
+  assert.deepEqual(result, covered);
 });
 
 await test("associated PRs paginate and every distinct merged head is searched", async (t) => {
@@ -310,8 +315,6 @@ await test("associated PRs paginate and every distinct merged head is searched",
 await test("run pages are searched to a match and incomplete inspection is reported", async (t) => {
   const { plan, receipt, api, runPath, workflow } = fixture(t);
   const runQuery = runPath();
-  /** @type {string[]} */
-  const pages = [];
   assert.deepEqual(
     await releaseCoverage(
       plan,
@@ -328,24 +331,35 @@ await test("run pages are searched to a match and incomplete inspection is repor
     ),
     covered,
   );
-  assert.deepEqual(
-    await releaseCoverage(
-      plan,
-      (path) => {
-        if (!path.startsWith(runQuery)) {
-          return api(path);
-        }
-        pages.push(path);
-        return { workflow_runs: fullPage };
-      },
-      unused,
-    ),
-    uncovered(truncated),
-  );
-  assert.deepEqual(pages, [
+  const cappedQueries = [
     runQuery,
     ...Array.from({ length: 9 }, (_, i) => `${runQuery}&page=${i + 2}`),
-  ]);
+  ];
+  for (const { total_count, reason } of [
+    { total_count: undefined, reason: truncated },
+    { total_count: 1000, reason: noRun },
+    { total_count: 1001, reason: truncated },
+  ]) {
+    /** @type {string[]} */
+    const pages = [];
+    const page = { workflow_runs: fullPage, ...(total_count === undefined ? {} : { total_count }) };
+    assert.deepEqual(
+      await releaseCoverage(
+        plan,
+        (path) => {
+          if (!path.startsWith(runQuery)) {
+            return api(path);
+          }
+          pages.push(path);
+          return page;
+        },
+        unused,
+      ),
+      uncovered(reason),
+      `total_count: ${String(total_count)}`,
+    );
+    assert.deepEqual(pages, cappedQueries);
+  }
   assert.deepEqual(
     await releaseCoverage(
       plan,

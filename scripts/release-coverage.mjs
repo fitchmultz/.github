@@ -211,10 +211,7 @@ function mergedHead(pr, repository, parent) {
     return;
   }
   const fullName = isRecord(pr.base.repo) ? pr.base.repo.full_name : undefined;
-  if (
-    fullName !== undefined &&
-    (!present(fullName) || fullName.toLowerCase() !== repository.toLowerCase())
-  ) {
+  if (!present(fullName) || fullName.toLowerCase() !== repository.toLowerCase()) {
     return;
   }
   const head = isRecord(pr.head) ? pr.head.sha : undefined;
@@ -325,12 +322,12 @@ async function findHeadReceipt({ workflowPath, lanes }, expected, api, receiptFo
         return run.id;
       }
     }
-    if (runs.length < pageSize) {
+    if (runs.length < pageSize || (total > 0 && inspected === total)) {
       inspection.truncated ||= total > inspected;
       return;
     }
   }
-  inspection.truncated = true;
+  inspection.truncated ||= total === 0 || total > inspected;
   return;
 }
 
