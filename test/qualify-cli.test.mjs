@@ -349,10 +349,37 @@ await test("checkResources enforces Pi 1.12 overrides, glob exclusions, literal 
     ["themes/shared.json"],
     ["themes/*.json"],
     ["themes/b.json", "+themes/shared.json"],
+    ["themes"],
   ]) {
     setPi({ themes });
     assert.throws(() => checkResources(pkg), /escapes package directory/);
   }
+  rmSync(join(pkg, "themes", "shared.json"));
+
+  // Directory entries expand files, reject empty directories, and respect ! exclusions
+  mkdirSync(join(pkg, "empty-themes"));
+  setPi({ themes: ["empty-themes"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: empty-themes/);
+  setPi({ themes: ["themes", "!themes/*.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+
+  // !pattern is glob-only (does not match literal [cb].json), while -path is an exact exclusion
+  mkdirSync(join(pkg, "literal"));
+  writeFileSync(join(pkg, "literal", "[cb].json"), "{}\n");
+  setPi({ themes: ["literal/[cb].json", "!literal/[cb].json"] });
+  checkResources(pkg);
+  setPi({ themes: ["literal/[cb].json", "-literal/[cb].json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes/);
+
+  // Skill-directory exact -/+ overrides match <dir>/SKILL.md
+  mkdirSync(join(pkg, "skills", "demo"), { recursive: true });
+  writeFileSync(join(pkg, "skills", "demo", "SKILL.md"), "# Demo\n");
+  setPi({ skills: ["skills/*/SKILL.md", "-skills/demo"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged skills/);
+  setPi({ skills: ["skills/*/SKILL.md", "!skills/*/SKILL.md", "+skills/demo"] });
+  checkResources(pkg);
+  setPi({ skills: ["skills/*/SKILL.md", "!skills/*/SKILL.md", "+skills/demo", "-skills/demo"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged skills/);
 });
 
 await test("probeCli clears stale observation.json, logs command timeoutMs, includes signal/stderr, and annotates JSONL parse errors", (t) => {

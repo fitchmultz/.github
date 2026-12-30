@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fs, { cpSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, matchesGlob, relative, resolve, sep } from "node:path";
+import fs, {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isOutsideDirectory,
@@ -33,20 +42,68 @@ function assertContainedPath(root, realRoot, resolved, kind, pattern) {
   }
 }
 
-/** @param {string} root @param {string} candidate @param {string} pattern */
-function matchesBangExclude(root, candidate, pattern) {
+/** @param {string} root @param {string} target @param {string} normalized */
+function matchesGlobTarget(root, target, normalized) {
+  const relPosix = relative(root, target).split(sep).join("/");
+  return (
+    matchesGlob(relPosix, normalized) ||
+    (!normalized.includes("/") && matchesGlob(basename(target), normalized))
+  );
+}
+
+/** @param {string} root @param {string} candidate @param {string} pattern @param {string} kind */
+function matchesBangExclude(root, candidate, pattern, kind) {
   if (pattern === "") {
     return false;
   }
-  if (resolve(root, pattern) === candidate) {
+  const normalized = pattern.replace(/^\.[\\/]/, "").replaceAll("\\", "/");
+  if (matchesGlobTarget(root, candidate, normalized)) {
     return true;
   }
-  const relPosix = relative(root, candidate).split(sep).join("/");
-  const normalized = pattern.replace(/^\.[\\/]/, "").replaceAll("\\", "/");
   return (
-    matchesGlob(relPosix, normalized) ||
-    (!normalized.includes("/") && matchesGlob(basename(candidate), normalized))
+    kind === "skills" &&
+    basename(candidate) === "SKILL.md" &&
+    matchesGlobTarget(root, dirname(candidate), normalized)
   );
+}
+
+/** @param {string} candidate @param {string} target @param {string} kind */
+function matchesExactOverride(candidate, target, kind) {
+  return (
+    candidate === target ||
+    (kind === "skills" && basename(candidate) === "SKILL.md" && dirname(candidate) === target)
+  );
+}
+
+/** @param {string} root @param {string} realRoot @param {string} directory @param {string} kind @param {string} entry @returns {string[]} */
+function collectDirectoryFiles(root, realRoot, directory, kind, entry) {
+  /** @type {string[]} */
+  const files = [];
+  const visited = new Set([realpathSync.native(directory)]);
+  const pending = [directory];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    assert.ok(current !== undefined);
+    for (const child of readdirSync(current, { withFileTypes: true })) {
+      if (child.name.startsWith(".") || child.name === "node_modules") {
+        continue;
+      }
+      const fullPath = join(current, child.name);
+      assertContainedPath(root, realRoot, fullPath, kind, entry);
+      assert.ok(existsSync(fullPath), `Missing packaged ${kind}: ${entry}`);
+      const stats = statSync(fullPath);
+      if (stats.isDirectory()) {
+        const realDir = realpathSync.native(fullPath);
+        if (!visited.has(realDir)) {
+          visited.add(realDir);
+          pending.push(fullPath);
+        }
+      } else if (stats.isFile()) {
+        files.push(fullPath);
+      }
+    }
+  }
+  return files;
 }
 
 /** @param {string} root @param {string} realRoot @param {string} kind @param {readonly string[]} sourceEntries */
@@ -62,7 +119,15 @@ function collectResourceCandidates(root, realRoot, kind, sourceEntries) {
     for (const resolved of matches) {
       assertContainedPath(root, realRoot, resolved, kind, entry);
       assert.ok(existsSync(resolved), `Missing packaged ${kind}: ${entry}`);
-      candidates.add(resolved);
+      if (statSync(resolved).isDirectory()) {
+        const files = collectDirectoryFiles(root, realRoot, resolved, kind, entry);
+        assert.ok(files.length > 0, `Missing packaged ${kind}: ${entry}`);
+        for (const file of files) {
+          candidates.add(file);
+        }
+      } else {
+        candidates.add(resolved);
+      }
     }
   }
   return candidates;
@@ -82,11 +147,9 @@ function checkResourceKind(root, realRoot, kind, patterns) {
   const forceIncludes = patterns
     .filter((pattern) => pattern.startsWith("+"))
     .map((pattern) => pattern.slice(1));
-  const forceExcludes = new Set(
-    patterns
-      .filter((pattern) => pattern.startsWith("-") && pattern.length > 1)
-      .map((pattern) => resolve(root, pattern.slice(1))),
-  );
+  const forceExcludes = patterns
+    .filter((pattern) => pattern.startsWith("-") && pattern.length > 1)
+    .map((pattern) => resolve(root, pattern.slice(1)));
   for (const target of forceIncludes) {
     assert.ok(target !== "", `Missing packaged ${kind}: +${target}`);
     assertContainedPath(root, realRoot, resolve(root, target), kind, `+${target}`);
@@ -97,23 +160,25 @@ function checkResourceKind(root, realRoot, kind, patterns) {
   const enabled = new Set(candidates);
   for (const candidate of candidates) {
     if (
-      bangExcludes.some((excludePattern) => matchesBangExclude(root, candidate, excludePattern))
+      bangExcludes.some((excludePattern) =>
+        matchesBangExclude(root, candidate, excludePattern, kind),
+      )
     ) {
       enabled.delete(candidate);
     }
   }
   for (const target of forceIncludes) {
     const resolved = resolve(root, target);
-    if (
-      candidates.has(resolved) ||
-      ([...candidates].some((candidate) => !isOutsideDirectory(candidate, resolved)) &&
-        existsSync(resolved))
-    ) {
-      enabled.add(resolved);
+    for (const candidate of candidates) {
+      if (matchesExactOverride(candidate, resolved, kind)) {
+        enabled.add(candidate);
+      }
     }
   }
-  for (const excluded of forceExcludes) {
-    enabled.delete(excluded);
+  for (const candidate of enabled) {
+    if (forceExcludes.some((excluded) => matchesExactOverride(candidate, excluded, kind))) {
+      enabled.delete(candidate);
+    }
   }
   assert.ok(enabled.size > 0, `Missing packaged ${kind}: ${patterns.join(", ")}`);
 }
