@@ -614,7 +614,7 @@ function jsonValue(node) {
 export function readRawTsconfig(file) {
   try {
     const raw = readFileSync(resolve(root, file), "utf8").replace(/^\uFEFF/, "");
-    const parsed = parseSync("tsconfig.js", `(${raw}\n)`);
+    const parsed = parseSync("tsconfig.js", `(${raw}\n)`, { sourceType: "module" });
     const [statement] = parsed.program.body;
     if (
       parsed.errors.length > 0 ||
@@ -624,7 +624,7 @@ export function readRawTsconfig(file) {
       return;
     }
     let { expression } = statement;
-    while (expression.type === "ParenthesizedExpression") {
+    if (expression.type === "ParenthesizedExpression") {
       expression = expression.expression;
     }
     return expression.type === "ObjectExpression" ? jsonObject(expression) : undefined;

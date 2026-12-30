@@ -847,11 +847,19 @@ await test(
 
     const failingSteps = [
       { run: `sudo -u root -E -- ${docker}` },
+      { run: `sudo -Eu root ${docker}` },
       { run: `sudo -E ${curl}` },
       { run: `command -p -- ${curl}` },
       { run: `command -- ${curl}` },
+      { run: `command -u ${curl}` },
       { run: `env -i -u FOO BAR=1 ${curl}` },
+      { run: `env -iu FOO ${curl}` },
       { run: `sudo -u root env -u X command -- ${docker}` },
+      {
+        run: 'if [ -f flag ]; then opt="-o"; else opt="https://example.org/tool-arm64.tar.gz"; fi; curl "$opt" https://example.org/tool-amd64.tar.gz',
+      },
+      { run: 'export URL=https://example.org/tool-linux-amd64.tar.gz; curl -fsSL "$URL"' },
+      { run: 'readonly URL=https://example.org/tool-linux-amd64.tar.gz; curl -fsSL "$URL"' },
       {
         run: 'if [ -f flag ]; then arch=amd64; else arch=arm64; fi\ncurl "https://example.org/tool-${arch}.tar.gz"',
       },
@@ -907,6 +915,9 @@ await test(
 
     workflow([
       { uses: "./.github/actions/fetch" },
+      {
+        run: 'if [ -f flag ]; then opt="--"; else opt="-s"; fi; curl "$opt" --output https://example.org/tool-amd64.tar.gz https://example.org/tool-arm64.tar.gz',
+      },
       { run: `command -v curl ${curl}\ncommand -V docker ${docker}\ncommand -pv curl ${curl}` },
       { run: "curl https://example.org/box64/tool\ncurl https://example.org/x640/tool" },
       { run: `if [ "$(uname -m)" != aarch64 ]; then ${curl}; else ${arm}; fi` },

@@ -208,13 +208,15 @@ function* downloadTargets(cmd, args) {
       const urlOpt = options ? /^--(expand-)?url=(.*)$/.exec(arg) : null;
       if (!options || !arg.startsWith("-")) {
         yield arg;
-      } else if (arg === "--") {
-        options = false;
       } else if (urlOpt?.[2] !== undefined && (urlOpt[1] === undefined || cmd === "curl")) {
         yield urlOpt[2];
-      } else {
-        skip = takesDownloadOpt(cmd, arg);
       }
+    }
+    // Only a definite flag affects how the following arguments are read.
+    const single = onlyValue(values);
+    if (options && single?.startsWith("-") === true) {
+      options = single !== "--";
+      skip = options && takesDownloadOpt(cmd, single);
     }
   }
 }
@@ -330,9 +332,9 @@ function architectureTest(condition, values) {
 }
 
 const sudoOptWithVal =
-  /^-(?:[ugCDhprtTU]|-(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user))$/;
+  /^-(?:[^-ugCDhprtTU]*[ugCDhprtTU]|-(?:user|group|close-from|chdir|host|prompt|role|type|command-timeout|other-user))$/;
 const envOptWithVal =
-  /^-(?:[uC]|-(?:unset|chdir|block-signal|default-signal|ignore-signal|argv0))$/;
+  /^-(?:[^-uC]*[uC]|-(?:unset|chdir|block-signal|default-signal|ignore-signal|argv0))$/;
 
 /** @param {string} wrapper @param {Set<string>[]} args */
 function stripWrapper(wrapper, args) {
@@ -346,10 +348,11 @@ function stripWrapper(wrapper, args) {
     if (opt === "--") {
       break;
     }
-    if (wrapper === "command" && /[vV]/.test(opt)) {
-      return false;
-    }
-    if (takesValue.test(opt)) {
+    if (wrapper === "command") {
+      if (/[vV]/.test(opt)) {
+        return false;
+      }
+    } else if (takesValue.test(opt)) {
       args.shift();
     }
   }
@@ -490,9 +493,11 @@ function checkHomeCommands(script, env, loc) {
       visitCase(node);
     } else if (node.type === "Command" && node.name !== undefined) {
       checkCommand(node);
-      // Prefix and argument assignments are not standalone assignments.
+      const declarations = ["export", "readonly"].includes(node.name.value) ? node.args : [];
       forEachChild(node, (child) =>
-        child.type === "Assignment" ? forEachChild(child, visit) : visit(child),
+        child.type === "Assignment" && !declarations.includes(child)
+          ? forEachChild(child, visit)
+          : visit(child),
       );
     } else {
       if (

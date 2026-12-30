@@ -51,6 +51,8 @@ await test(
     });
     for (const raw of [
       "[]",
+      '<!-- comment\n{"a":1}',
+      '({"a":1})',
       '{ "a": }',
       "{ a: 1 }",
       '{ "a": foo() }',
