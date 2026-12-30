@@ -58,11 +58,16 @@ function checkResourceKind(realRoot, kind, entries) {
       forcedPaths.push(relative(realRoot, resolved).split(sep).join("/"));
     }
   }
+  /** @param {string} relPath @param {string} resolvedPath */
+  const isExcluded = (relPath, resolvedPath) =>
+    exactExcludes.has(resolvedPath) ||
+    bangExcludes.some((ex) => matchesGlob(relPath, ex.replace(/^\.[\\/]/, "")));
   for (const pattern of entries.filter(
     (p) => !p.startsWith("!") && !p.startsWith("-") && !p.startsWith("+"),
   )) {
     const resolved = resolveEntry(realRoot, pattern, kind, pattern);
-    const literalMatch = existsSync(resolved);
+    const literalRel = relative(realRoot, resolved).split(sep).join("/");
+    const literalMatch = existsSync(resolved) && !isExcluded(literalRel, resolved);
     if (literalMatch) {
       assertPackagedPath(realRoot, resolved, kind, pattern);
     }
@@ -70,11 +75,7 @@ function checkResourceKind(realRoot, kind, entries) {
     const matches = fs
       .globSync(pattern, { cwd: realRoot })
       .map((match) => match.split(sep).join("/"))
-      .filter(
-        (match) =>
-          !exactExcludes.has(resolve(realRoot, match)) &&
-          !bangExcludes.some((ex) => matchesGlob(match, ex.replace(/^\.[\\/]/, ""))),
-      )
+      .filter((match) => !isExcluded(match, resolve(realRoot, match)))
       .map((match) => resolve(realRoot, match));
     for (const match of matches) {
       assert.ok(existsSync(match), `Missing packaged ${kind}: ${pattern}`);

@@ -251,7 +251,7 @@ await test("probe-copy failure preserves root and records secondaryErrors withou
   assert.match(String(first.error), /fixture probe copy denied/);
 });
 
-await test("rerun removes stale output/probes before copying fresh probes", (t) => {
+await test("rerun removes stale output/probes even when no fresh probes were produced", (t) => {
   const { root, output } = failedPostReport(t, {
     seedProbe: true,
     seedStaleOutputProbe: true,
@@ -259,6 +259,13 @@ await test("rerun removes stale output/probes before copying fresh probes", (t) 
   assert.equal(existsSync(root), false);
   assert.equal(existsSync(join(output, "probes", "stale.txt")), false);
   assert.equal(existsSync(join(output, "probes", "fresh.txt")), true);
+
+  const earlyFail = failedPostReport(t, {
+    seedProbe: false,
+    seedStaleOutputProbe: true,
+  });
+  assert.equal(existsSync(earlyFail.root), false);
+  assert.equal(existsSync(join(earlyFail.output, "probes")), false);
 });
 
 await test("post-report cleanup failure records preservedRoot and secondaryErrors without masking primary failure", (t) => {
@@ -308,10 +315,14 @@ await test("checkResources enforces +path/-path overrides, literal and glob matc
   setPi({ themes: ["themes/*.json", "!themes/[dl]ark.json"] });
   assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\*\.json/);
 
-  // Literal [cb].json passes via existsSync and exact -path excludes only literal [cb].json
+  // Literal [cb].json passes via existsSync, exact -path excludes both glob and literal matches
   writeFileSync(join(pkg, "themes", "[cb].json"), "{}\n");
   setPi({ themes: ["themes/[cb].json"] });
   checkResources(pkg);
+  setPi({ themes: ["themes/dark.json", "-themes/dark.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/dark\.json/);
+  setPi({ themes: ["themes/dark.json", "!themes/*.json"] });
+  assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/dark\.json/);
   rmSync(join(pkg, "themes", "dark.json"));
   setPi({ themes: ["themes/*.json", "-themes/[cb].json"] });
   assert.throws(() => checkResources(pkg), /Missing packaged themes: themes\/\*\.json/);

@@ -325,11 +325,13 @@ function recordFinalizationFailure(failedPhase, error) {
 }
 
 function finalize() {
-  if (report !== undefined && existsSync(join(root, "probes"))) {
+  if (report !== undefined) {
     try {
       const probesOutput = join(output, "probes");
       rmSync(probesOutput, { recursive: true, force: true });
-      cpSync(join(root, "probes"), probesOutput, { recursive: true });
+      if (existsSync(join(root, "probes"))) {
+        cpSync(join(root, "probes"), probesOutput, { recursive: true });
+      }
     } catch (error) {
       report.preservedRoot = root;
       recordFinalizationFailure("probe-copy", error);
