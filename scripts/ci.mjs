@@ -1,6 +1,12 @@
-import { isRecord, readArray } from "./common.mjs";
+import {
+  appendGitHubOutput,
+  appendStepSummary,
+  FULL_SHA_PATTERN,
+  isRecord,
+  readMatch,
+  REPO_SLUG_PATTERN,
+} from "./common.mjs";
 import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 
 const help = `Usage:
@@ -14,7 +20,8 @@ Manual dispatch always requires the full fleet and needs no base/head.
 check requires SCOPE, HOSTS, TESTS and CONFIGURATION=success, plus an explicit
 FLEET_REQUIRED=true|false. FLEET_REPOSITORY must be set: empty for false, or
 all or a comma-separated list of fitchmultz/<repo> for true. Each <repo> must
-contain one or more ASCII letters, digits, dots, underscores, or hyphens.
+contain one or more ASCII letters, digits, dots, underscores, or hyphens,
+and cannot be "." or "..".
 FLEET must be success, or skipped when not required or on a main push with EVENT=push.
 Both commands write their decision to GITHUB_STEP_SUMMARY when set.
 
@@ -107,13 +114,13 @@ function readFleet(revision) {
   }
   const seen = new Set();
   const entries = [];
-  for (const entry of readArray(parsed)) {
+  for (const entry of parsed) {
     if (!isRecord(entry)) {
       return null;
     }
     if (
       typeof entry.repo !== "string" ||
-      !/^[A-Za-z0-9._-]+$/.test(entry.repo) ||
+      !REPO_SLUG_PATTERN.test(entry.repo) ||
       seen.has(entry.repo)
     ) {
       return null;
@@ -142,8 +149,7 @@ const darwinRunner = (os) => typeof os === "string" && os.startsWith("macos-");
 
 /** @param {ReturnType<typeof compatibilityEntry>} entry */
 const hasDarwinLanes = ({ os, extraPlatforms }) =>
-  darwinRunner(os) ||
-  (Array.isArray(extraPlatforms) && readArray(extraPlatforms).some(darwinRunner));
+  darwinRunner(os) || (Array.isArray(extraPlatforms) && extraPlatforms.some(darwinRunner));
 
 /** @param {{event?:string,base?:string,head?:string}} values */
 function scope(values) {
@@ -181,11 +187,9 @@ function scope(values) {
 }
 /** @param {string} name @param {string|undefined} value */
 function verifiedRevision(name, value) {
-  if (value === undefined || !/^[a-f0-9]{40}$/.test(value)) {
-    throw new Error(`${name} must be a full commit SHA`);
-  }
-  git("rev-parse", "--verify", `${value}^{commit}`);
-  return value;
+  const revision = readMatch(value, FULL_SHA_PATTERN, `${name} must be a full commit SHA`);
+  git("rev-parse", "--verify", `${revision}^{commit}`);
+  return revision;
 }
 /** @param {string[]} files @param {ReturnType<typeof diffFleet>} fleetDiff @param {string} head */
 function changedScope(files, fleetDiff, head) {
@@ -285,7 +289,13 @@ function fleetSelection() {
   if (
     required === "true" &&
     repository !== "all" &&
-    !/^fitchmultz\/[A-Za-z0-9._-]+(?:,fitchmultz\/[A-Za-z0-9._-]+)*$/.test(repository)
+    !repository
+      .split(",")
+      .every(
+        (name) =>
+          name.startsWith("fitchmultz/") &&
+          REPO_SLUG_PATTERN.test(name.slice("fitchmultz/".length)),
+      )
   ) {
     throw new Error(
       `FLEET_REPOSITORY must be all or a comma-separated list of fitchmultz/<repo> when FLEET_REQUIRED=true (received ${JSON.stringify(repository)})`,
@@ -301,7 +311,7 @@ function check() {
   const allowSkip = required === "false" || process.env.EVENT === "push";
   if (fleet !== "success" && !(allowSkip && fleet === "skipped")) {
     throw new Error(
-      `Fleet must succeed${required === "false" ? " or be intentionally skipped" : ""} (received ${JSON.stringify(fleet)})`,
+      `Fleet must succeed${allowSkip ? " or be intentionally skipped" : ""} (received ${JSON.stringify(fleet)})`,
     );
   }
   if (pushSkip) {
@@ -314,19 +324,21 @@ function check() {
 }
 /** @param {string} repository */
 function fleetPassed(repository) {
-  return repository === "all" || repository === ""
+  if (repository === "") {
+    return "Automation passed. No fleet qualification was required.";
+  }
+  return repository === "all"
     ? "Automation passed, including full fleet qualification."
     : `Automation passed, including targeted fleet qualification (${repository}).`;
 }
 
 /** @param {ReturnType<typeof scope>} plan */
 function reportScope(plan) {
-  if (process.env.GITHUB_OUTPUT !== undefined && process.env.GITHUB_OUTPUT !== "") {
-    appendFileSync(
-      process.env.GITHUB_OUTPUT,
-      `fleet-required=${plan.fleetRequired}\nfleet-repository=${plan.fleetRepository}\nfleet-platforms=${plan.fleetPlatforms}\n`,
-    );
-  }
+  appendGitHubOutput({
+    "fleet-required": plan.fleetRequired,
+    "fleet-repository": plan.fleetRepository,
+    "fleet-platforms": plan.fleetPlatforms,
+  });
   console.log(JSON.stringify(plan, null, 2));
   let runnerScope = "Linux only";
   if (plan.fleetPlatforms === "fleet-pr") {
@@ -362,9 +374,7 @@ function main() {
       summary = check();
       console.log(summary);
     }
-    if (process.env.GITHUB_STEP_SUMMARY !== undefined && process.env.GITHUB_STEP_SUMMARY !== "") {
-      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
-    }
+    appendStepSummary(summary);
   }
 }
 if (import.meta.main) {

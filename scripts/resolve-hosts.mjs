@@ -1,20 +1,19 @@
-import { errorMessage } from "./common.mjs";
-import { appendFileSync } from "node:fs";
+import { appendGitHubOutput, errorMessage } from "./common.mjs";
 import { parseArgs } from "node:util";
 import { resolveHostTargets } from "./hosts.mjs";
 
-const { values } = parseArgs({
-  options: {
-    host: { type: "string" },
-    "official-version": { type: "string" },
-    "fork-ref": { type: "string" },
-    help: { type: "boolean", short: "h" },
-  },
-});
 try {
+  const { values } = parseArgs({
+    options: {
+      host: { type: "string" },
+      "official-version": { type: "string" },
+      "fork-ref": { type: "string" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
   if (values.help === true) {
     console.log(
-      `Usage: node scripts/resolve-hosts.mjs [options]\n\nResolve the latest stable official Pi cohort and maintained fork main once.\nExact inputs propagate identities already resolved earlier in the same run.\n\nOptions:\n  --host both|official|fork Resolve both hosts (default) or just the selected host\n  --official-version X.Y.Z  Official identity already resolved for this run\n  --fork-ref SHA            Fork identity already resolved for this run\n  -h, --help                Show this help\n\nExamples:\n  node scripts/resolve-hosts.mjs\n  node scripts/resolve-hosts.mjs --host fork\n\nWrites official-version/fork-ref to GITHUB_OUTPUT when set, and prints JSON.\nExit codes: 0 = resolved, 1 = invalid input or unavailable host/cohort.`,
+      `Usage: node scripts/resolve-hosts.mjs [options]\n\nResolve the latest stable official Pi cohort and maintained fork main once.\nExact inputs propagate identities already resolved earlier in the same run.\n\nOptions:\n  --host both|official|fork Resolve both hosts (default) or just the selected host\n  --official-version X.Y.Z  Official identity already resolved for this run\n  --fork-ref SHA            Fork identity already resolved for this run\n  -h, --help                Show this help\n\nExamples:\n  node scripts/resolve-hosts.mjs\n  node scripts/resolve-hosts.mjs --host fork\n\nWrites official-version, fork-ref, and official-installer-sha256 to GITHUB_OUTPUT when set, and prints JSON.\nExit codes: 0 = resolved, 1 = invalid input or unavailable host/cohort.`,
     );
   } else {
     const targets = await resolveHostTargets({
@@ -24,12 +23,11 @@ try {
       officialInstallerCache: process.env.PI_OFFICIAL_INSTALLER_CACHE,
       officialInstallerSha256: process.env.PI_OFFICIAL_INSTALLER_SHA256,
     });
-    if (process.env.GITHUB_OUTPUT !== undefined && process.env.GITHUB_OUTPUT !== "") {
-      appendFileSync(
-        process.env.GITHUB_OUTPUT,
-        `official-version=${targets.officialVersion}\nfork-ref=${targets.forkRef}\nofficial-installer-sha256=${targets.officialInstallerSha256 ?? ""}\n`,
-      );
-    }
+    appendGitHubOutput({
+      "official-version": targets.officialVersion,
+      "fork-ref": targets.forkRef,
+      "official-installer-sha256": targets.officialInstallerSha256 ?? "",
+    });
     console.log(JSON.stringify(targets, null, 2));
   }
 } catch (error) {

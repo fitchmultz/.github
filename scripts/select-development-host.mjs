@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { writeJson } from "./common.mjs";
-import { prepareHost, selectDevelopmentHost } from "./hosts.mjs";
+import { exactVersionPattern, prepareHost, selectDevelopmentHost } from "./hosts.mjs";
 
 const help = `Usage: node scripts/select-development-host.mjs --source PATH --directory PATH --version X.Y.Z
 
@@ -44,12 +45,17 @@ if (values.help === true) {
   );
   assert.match(
     version,
-    /^\d+\.\d+\.\d+$/,
+    exactVersionPattern,
     "--version must be the exact official X.Y.Z release already resolved for this run",
   );
   const hostDirectory = resolve(directory);
+  const sourceDirectory = realpathSync.native(source);
+  assert.ok(
+    !existsSync(hostDirectory) || realpathSync.native(hostDirectory) !== sourceDirectory,
+    "--source and --directory must be different directories",
+  );
   const host = await prepareHost(hostDirectory, "official", version, process.env);
-  const selected = selectDevelopmentHost(resolve(source), host, process.env);
+  const selected = selectDevelopmentHost(sourceDirectory, host, process.env);
   writeJson(join(hostDirectory, "host.json"), { provenance: host.provenance, ...selected });
   console.log(JSON.stringify(selected));
 }

@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,9 +18,15 @@ import { pathToFileURL } from "node:url";
 import { officialHost } from "./fixtures/official-host.mjs";
 import {
   codingAgent,
+  FORK_INSTALL_FILES,
   isolatedEnvironment,
+  NPM_REGISTRY,
   readObject,
   readRecord,
+  sha256,
+  sha256Hex,
+  sha512Sri,
+  string,
   writeJson,
 } from "../scripts/common.mjs";
 import { checkResources } from "../scripts/cli-probe.mjs";
@@ -20,6 +36,7 @@ import {
   prepareHost,
   resolveHostTargets,
   selectDevelopmentHost,
+  verifyForkArtifact,
   writeDevelopmentManifest,
 } from "../scripts/hosts.mjs";
 
@@ -118,11 +135,7 @@ await test("verified official installer cache eliminates redundant fetches and f
   const version = "9.8.7";
   const official = officialHost(version);
   const cachePath = join(root, "official-installer.json");
-  let fetchCount = 0;
-  t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
-    fetchCount++;
-    return official(url);
-  });
+  const fetch = t.mock.method(globalThis, "fetch", official);
   const first = await resolveHostTargets({
     host: "official",
     officialVersion: version,
@@ -130,9 +143,9 @@ await test("verified official installer cache eliminates redundant fetches and f
   });
   assert.equal(first.officialVersion, version);
   assert.match(first.officialInstallerSha256 ?? "", /^[a-f0-9]{64}$/);
-  assert.ok(fetchCount > 0);
+  assert.ok(fetch.mock.callCount() > 0);
 
-  fetchCount = 0;
+  fetch.mock.resetCalls();
   const cached = await resolveHostTargets({
     host: "official",
     officialVersion: version,
@@ -141,7 +154,34 @@ await test("verified official installer cache eliminates redundant fetches and f
   });
   assert.equal(cached.officialVersion, version);
   assert.equal(cached.officialInstallerSha256, first.officialInstallerSha256);
-  assert.equal(fetchCount, 0, "Cached official installer should not re-fetch");
+  assert.equal(fetch.mock.callCount(), 0, "Cached official installer should not re-fetch");
+
+  const forkRef = "b".repeat(40);
+  assert.deepEqual(
+    await resolveHostTargets({
+      host: "fork",
+      forkRef,
+      officialInstallerCache: cachePath,
+      officialInstallerSha256: first.officialInstallerSha256,
+    }),
+    { officialVersion: "", forkRef },
+  );
+  const cache = {
+    host: "official",
+    officialVersion: version,
+    officialInstallerCache: cachePath,
+    officialInstallerSha256: first.officialInstallerSha256,
+  };
+  await assert.rejects(
+    resolveHostTargets({ ...cache, officialVersion: "9.8.8" }),
+    /Cached official installer version mismatch/,
+  );
+  const bundle = readObject(cachePath);
+  writeJson(cachePath, { ...bundle, schema: 2 });
+  await assert.rejects(
+    resolveHostTargets({ ...cache, officialInstallerSha256: sha256(cachePath) }),
+    /Unsupported cached official installer schema/,
+  );
 
   writeFileSync(cachePath, '{"tampered":true}\n');
   await assert.rejects(
@@ -153,7 +193,17 @@ await test("verified official installer cache eliminates redundant fetches and f
     }),
     /Cached official installer digest mismatch/,
   );
-  assert.equal(fetchCount, 0);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  rmSync(cachePath);
+  await assert.rejects(
+    resolveHostTargets({ ...cache, officialInstallerSha256: "not-a-digest" }),
+    /Invalid official installer cache digest/,
+  );
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(await resolveHostTargets(cache), first);
+  assert.ok(fetch.mock.callCount() > 0, "Missing cache should use the verified publication");
+  assert.equal(sha256(cachePath), first.officialInstallerSha256);
 });
 
 await test("installer source lock reports the final HTTP error after bounded retries", async (t) => {
@@ -178,28 +228,77 @@ await test("installer source lock reports the final HTTP error after bounded ret
 });
 
 await test("the official target includes the recursively published cohort at one exact stable version", async (t) => {
-  const agent = metadata(codingAgent, { "@earendil-works/pi-ai": "^0.86.1", chalk: "6.0.0" });
+  const agent = {
+    ...metadata(codingAgent, { "@earendil-works/pi-ai": "^0.86.1", chalk: "6.0.0" }),
+    gitHead: "c".repeat(40),
+  };
   const ai = metadata("@earendil-works/pi-ai", { "@earendil-works/pi-agent-core": "^0.86.1" });
-  const core = metadata("@earendil-works/pi-agent-core");
+  const core = metadata("@earendil-works/pi-agent-core", { [codingAgent]: "^0.86.1" });
   const responses = new Map([
-    [`${codingAgent}/latest`, agent],
-    [`${ai.name}/0.86.1`, ai],
-    [`${core.name}/0.86.1`, core],
+    [`${NPM_REGISTRY}${encodeURIComponent(codingAgent)}/latest`, agent],
+    [`${NPM_REGISTRY}${encodeURIComponent(ai.name)}/0.86.1`, ai],
+    [`${NPM_REGISTRY}${encodeURIComponent(core.name)}/0.86.1`, core],
   ]);
+  /** @type {string[]} */
   const requests = [];
   t.mock.method(globalThis, "fetch", async (/** @type {string|URL} */ url) => {
-    const key = decodeURIComponent(new URL(url).pathname.slice(1));
+    const key = String(url);
     requests.push(key);
     assert.ok(responses.has(key), `Unexpected metadata request: ${key}`);
     return Response.json(responses.get(key));
   });
   const release = await officialRelease();
-  assert.deepEqual(release.cohort, {
-    [codingAgent]: "0.86.1",
-    [ai.name]: "0.86.1",
-    [core.name]: "0.86.1",
+  assert.deepEqual(release, {
+    version: agent.version,
+    integrity: agent.dist.integrity,
+    tarball: agent.dist.tarball,
+    gitHead: agent.gitHead,
+    cohort: {
+      [codingAgent]: agent.version,
+      [ai.name]: ai.version,
+      [core.name]: core.version,
+    },
+    packages: { [codingAgent]: agent, [ai.name]: ai, [core.name]: core },
   });
-  assert.equal(requests.length, 3);
+  assert.deepEqual(requests, [...responses.keys()]);
+});
+
+await test("malformed cohort members stop official resolution with their package identity", async (t) => {
+  const name = "@earendil-works/pi-ai";
+  const agent = metadata(codingAgent, { [name]: "^0.86.1" });
+  const member = metadata(name);
+  const url = `${NPM_REGISTRY}${encodeURIComponent(name)}/0.86.1`;
+  /** @type {[unknown, RegExp][]} */
+  const cases = [
+    [{ ...member, name: "@earendil-works/unexpected" }, /Unexpected cohort package: .*pi-ai/],
+    [{ ...member, version: "0.86.2" }, /Unexpected cohort release: .*pi-ai/],
+    [{ ...member, dependencies: [] }, /Invalid cohort dependencies: .*pi-ai/],
+    [
+      { ...member, dist: { ...member.dist, tarball: "" } },
+      /Missing cohort integrity or tarball: .*pi-ai/,
+    ],
+    [
+      { ...member, dist: { ...member.dist, integrity: null } },
+      /Missing cohort integrity or tarball: .*pi-ai/,
+    ],
+  ];
+  for (const [body, message] of cases) {
+    await t.test(String(message), async (subtest) => {
+      subtest.mock.method(globalThis, "fetch", async (/** @type {string} */ request) =>
+        request === url ? Response.json(body) : Response.json(agent),
+      );
+      await assert.rejects(officialRelease(), message);
+    });
+  }
+  await t.test("invalid JSON identifies the URL", async (subtest) => {
+    subtest.mock.method(globalThis, "fetch", async (/** @type {string} */ request) =>
+      request === url ? new Response("{") : Response.json(agent),
+    );
+    await assert.rejects(
+      officialRelease(),
+      (error) => error instanceof SyntaxError && error.message.includes(url),
+    );
+  });
 });
 
 await test("an incompletely published cohort stops before extension qualification", async (t) => {
@@ -216,7 +315,24 @@ await test("a prerelease cannot become the required official target", async (t) 
     throw new Error("must not fetch");
   });
   await assert.rejects(officialRelease("0.87.0-beta.1"), /exact stable/);
+  await assert.rejects(officialRelease("00.86.1"), /exact stable/);
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+await test("exact npm metadata must match the requested release", async (t) => {
+  const url = `${NPM_REGISTRY}${encodeURIComponent(codingAgent)}/0.86.1`;
+  let status = 200;
+  const fetch = t.mock.method(globalThis, "fetch", async (/** @type {string} */ request) => {
+    assert.equal(request, url);
+    return Response.json({ ...metadata(codingAgent), version: "0.86.2" }, { status });
+  });
+  await assert.rejects(
+    officialRelease("0.86.1"),
+    /Unexpected official release: .*@0\.86\.1 returned 0\.86\.2/,
+  );
+  status = 404;
+  await assert.rejects(officialRelease("0.86.1"), /pi-coding-agent@0\.86\.1: HTTP 404/);
+  assert.equal(fetch.mock.callCount(), 2);
 });
 
 await test("development pins outside the loader aliases change only when the host supplies them", (t) => {
@@ -231,11 +347,24 @@ await test("development pins outside the loader aliases change only when the hos
     { [codingAgent]: "file:/official/agent" },
     { [codingAgent]: "file:/fork/agent", [durable]: "file:/fork/durable" },
   ]) {
-    writeJson(file, { devDependencies, peerDependencies });
+    const overrides = {
+      [codingAgent]: "1.0.0",
+      [`${codingAgent}@1.0.0`]: { typebox: "1.0.0" },
+      [`${durable}@1.12.0`]: { "is-number": "7.0.0" },
+      "is-number@^6.0.0": "7.0.0",
+    };
+    writeJson(file, { devDependencies, peerDependencies, overrides });
     writeDevelopmentManifest(file, host);
     const selected = readObject(file);
     assert.deepEqual(selected.devDependencies, { ...devDependencies, ...host });
     assert.deepEqual(selected.peerDependencies, peerDependencies);
+    assert.deepEqual(selected.overrides, {
+      "is-number@^6.0.0": "7.0.0",
+      ...(host[durable] === undefined
+        ? { [`${durable}@1.12.0`]: overrides[`${durable}@1.12.0`] }
+        : {}),
+      ...host,
+    });
   }
 });
 
@@ -338,9 +467,16 @@ export default [build, required, optional, shared, sharedPeer];`,
       Object.keys(developmentPackages).map((name) => [name, `file:./${name}`]),
     ),
   });
+  const originalManifest = readFileSync(join(development, "package.json"));
+  const originalLock = '{"name":"retained-lock","lockfileVersion":3}\n';
+  writeFileSync(join(development, "package-lock.json"), originalLock);
 
+  const graphLink = join(dist, "graph-link");
+  symlinkSync("cli.js", graphLink, "file");
   const prepared = hostIdentity(host, env);
   const selected = selectDevelopmentHost(development, prepared, env);
+  assert.deepEqual(readFileSync(join(development, "package.json")), originalManifest);
+  assert.equal(readFileSync(join(development, "package-lock.json"), "utf8"), originalLock);
   const installed = realpathSync.native(join(development, "node_modules"));
   const imports = readRecord(await import(pathToFileURL(join(installed, chord, entry)).href));
   assert.deepEqual(imports.default, [
@@ -367,6 +503,13 @@ export default [build, required, optional, shared, sharedPeer];`,
   }
   assert.deepEqual(selected, prepared);
   assert.equal(hostIdentity(host, env).runtimeGraphSha256, prepared.runtimeGraphSha256);
+  assert.throws(
+    () => selectDevelopmentHost(host, prepared, env),
+    /--source and --directory must be different/,
+  );
+  rmSync(graphLink);
+  writeFileSync(graphLink, "link:cli.js");
+  assert.notEqual(hostIdentity(host, env).runtimeGraphSha256, prepared.runtimeGraphSha256);
 });
 
 // These failure cases stop before host identity can be read.
@@ -407,7 +550,7 @@ await test("failed native host selection restores metadata and preserves caller-
     () =>
       selectDevelopmentHost(
         root,
-        unavailableHost(root, { [codingAgent]: join(root, "absent-package.tgz") }),
+        unavailableHost(tmpdir(), { [codingAgent]: join(root, "absent-package.tgz") }),
         isolatedEnvironment(root),
       ),
     /npm exited/,
@@ -464,7 +607,7 @@ await test("host-provided Pi packages in dependencies or non-wildcard peerDepend
     writeJson(file, manifest);
     const original = readFileSync(file, "utf8");
     assert.throws(
-      () => selectDevelopmentHost(root, unavailableHost(root, {}), isolatedEnvironment(root)),
+      () => selectDevelopmentHost(root, unavailableHost(tmpdir(), {}), isolatedEnvironment(root)),
       pattern,
       label,
     );
@@ -494,34 +637,210 @@ await test("host-provided Pi packages in dependencies or non-wildcard peerDepend
   checkResources(validRoot);
 });
 
-await test("official installer provenance fails closed before installation", async (t) => {
-  for (const fault of /** @type {const} */ ([
-    "missing asset",
-    "asset digest",
-    "source origin",
-    "cohort version",
-    "cohort declarations",
+await test("official installer follows annotated tags to the pinned source commit", async (t) => {
+  for (const [fault, tags] of /** @type {const} */ ([
+    ["annotated tag", ["b"]],
+    ["chained tags", ["b", "c"]],
   ])) {
+    await t.test(fault, async (subtest) => {
+      const fetch = subtest.mock.method(globalThis, "fetch", officialHost("9.8.7", fault));
+      assert.deepEqual(await resolveHostTargets({ host: "official" }), {
+        officialVersion: "9.8.7",
+        forkRef: "",
+      });
+      assert.deepEqual(
+        fetch.mock.calls
+          .map((call) => string(call.arguments[0]))
+          .filter((url) => url.includes("/git/tags/")),
+        tags.map(
+          (tag) => `https://api.github.com/repos/earendil-works/pi/git/tags/${tag.repeat(40)}`,
+        ),
+      );
+      assert.ok(fetch.mock.calls.some((call) => call.arguments[0] === sourceLock));
+    });
+  }
+});
+
+await test("official installer provenance fails closed before installation", async (t) => {
+  const faults = {
+    "missing asset": /Missing\/ambiguous official installer asset/,
+    "duplicate asset": /Missing\/ambiguous official installer asset/,
+    "asset URL": /installer asset URL mismatch: pi-coding-agent-install-package-lock.json/,
+    "asset digest": /Changed official installer asset/,
+    "malformed asset digest": /Invalid official installer asset digest/,
+    "source origin": /differs from its release's source lock: package\.json at a{40}/,
+    "sums mismatch": /Official SHA256SUMS mismatch/,
+    "cohort version": /Official lock version mismatch/,
+    "cohort declarations": /Official lock declaration mismatch/,
+    "malformed tag SHA": /Official release tag must identify a source commit/,
+    "tag cycle": /annotated tag cycle/,
+    draft: /Official release is a draft/,
+    prerelease: /Official release is a prerelease/,
+  };
+  for (const [fault, expected] of Object.entries(faults)) {
     await t.test(fault, async (subtest) => {
       const root = mkdtempSync(join(tmpdir(), "pi-official-origin-"));
       subtest.after(() => rmSync(root, { recursive: true, force: true }));
       const version = "0.86.1";
-      subtest.mock.method(globalThis, "fetch", officialHost(version, fault));
-      const expected = {
-        "missing asset": /Missing\/ambiguous official installer asset/,
-        "asset digest": /Changed official installer asset/,
-        "source origin": /differs from its release's source lock/,
-        "cohort version": /Official lock version mismatch/,
-        "cohort declarations": /Official lock declaration mismatch/,
-      };
+      const fetch = subtest.mock.method(globalThis, "fetch", officialHost(version, fault));
       await assert.rejects(
         resolveHostTargets({ officialVersion: version, forkRef: "b".repeat(40) }),
-        expected[fault],
+        expected,
       );
+      const host = join(root, "host");
       await assert.rejects(
-        prepareHost(join(root, "host"), "official", version, isolatedEnvironment(root)),
-        expected[fault],
+        prepareHost(host, "official", version, isolatedEnvironment(root), {}),
+        expected,
       );
+      assert.equal(existsSync(host), false);
+      mkdirSync(host);
+      await assert.rejects(
+        prepareHost(host, "official", version, isolatedEnvironment(root), {}),
+        expected,
+      );
+      assert.equal(existsSync(join(host, "package.json")), false);
+      assert.equal(existsSync(join(host, "package-lock.json")), false);
+      const requests = fetch.mock.calls.map((call) => string(call.arguments[0]));
+      if (fault === "malformed tag SHA") {
+        assert.ok(!requests.some((url) => url.includes("/git/tags/")));
+      }
+      if (fault === "malformed asset digest" || fault === "asset URL") {
+        assert.ok(
+          !requests.some((url) => url.endsWith("/pi-coding-agent-install-package-lock.json")),
+        );
+      }
     });
   }
+});
+
+await test("fork receipts verify the clean native artifact, installer inputs, and both archive digests", async (t) => {
+  const ref = "a".repeat(40);
+  const bytes = Buffer.alloc(64 * 1024 + 3, "a");
+  const file = "tarballs/coding-agent.tgz";
+  const pkg = {
+    name: codingAgent,
+    version: "0.86.1",
+    file,
+    sha256: sha256Hex(bytes),
+    integrity: sha512Sri(bytes),
+  };
+  const artifact = {
+    name: pkg.name,
+    version: pkg.version,
+    tarball: file,
+    integrity: pkg.integrity,
+  };
+  /** @type {{label: string, message?: RegExp, dirty?: boolean, packages?: object[], artifacts?: object[], omitInstallFile?: boolean, changeInstallFile?: boolean}[]} */
+  const cases = [
+    { label: "valid" },
+    {
+      label: "duplicate package",
+      packages: [pkg, pkg],
+      artifacts: [artifact, artifact],
+      message: /Duplicate fork artifact package: .*pi-coding-agent/,
+    },
+    {
+      label: "archive path escape",
+      packages: [{ ...pkg, file: "tarballs/../coding-agent.tgz" }],
+      message: /Fork archive must stay in its artifact directory/,
+    },
+    {
+      label: "archive SHA-256",
+      packages: [{ ...pkg, sha256: "0".repeat(64) }],
+      message: /Changed fork artifact: .*pi-coding-agent/,
+    },
+    {
+      label: "archive SHA-512",
+      packages: [{ ...pkg, integrity: "sha512-wrong" }],
+      artifacts: [{ ...artifact, integrity: "sha512-wrong" }],
+      message: /Changed fork artifact integrity: .*pi-coding-agent/,
+    },
+    {
+      label: "missing installer input",
+      omitInstallFile: true,
+      message: /Fork artifact must carry source and consumer installer inputs/,
+    },
+    {
+      label: "changed installer input",
+      changeInstallFile: true,
+      message: /Changed fork install input: package\.json/,
+    },
+    {
+      label: "dirty source",
+      dirty: true,
+      message: /Fork artifacts do not identify the exact clean source/,
+    },
+    {
+      label: "package count",
+      artifacts: [artifact, { ...artifact, name: "@earendil-works/pi-ai" }],
+      message: /Fork package count differs from manifest/,
+    },
+  ];
+  for (const {
+    label,
+    message,
+    dirty = false,
+    packages = [pkg],
+    artifacts = [artifact],
+    omitInstallFile,
+    changeInstallFile,
+  } of cases) {
+    await t.test(label, (subtest) => {
+      const root = mkdtempSync(join(tmpdir(), "pi-fork-artifact-"));
+      subtest.after(() => rmSync(root, { recursive: true, force: true }));
+      mkdirSync(join(root, "tarballs"));
+      writeFileSync(join(root, file), bytes);
+      mkdirSync(join(root, "install-lock"));
+      const installFiles = Object.fromEntries(
+        FORK_INSTALL_FILES.filter(
+          (input) => !(omitInstallFile === true && input === "package.json"),
+        ).map((input) => {
+          const path = join(root, input);
+          writeJson(path, {});
+          return [input, sha256(path)];
+        }),
+      );
+      if (changeInstallFile === true) {
+        writeJson(join(root, "package.json"), { unexpected: true });
+      }
+      const manifest = join(root, "manifest.json");
+      writeJson(manifest, { source: { commit: ref, dirty }, packages: artifacts });
+      const receipt = { ref, artifactManifestSha256: sha256(manifest), installFiles, packages };
+      writeJson(join(root, "receipt.json"), receipt);
+      if (message === undefined) {
+        assert.deepEqual(verifyForkArtifact(root), receipt);
+      } else {
+        assert.throws(() => verifyForkArtifact(root), message);
+      }
+    });
+  }
+});
+
+await test("resolve-hosts CLI documents outputs, writes pinned fork identities offline, and rejects unknown flags", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-resolve-hosts-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "output");
+  const cachePath = join(root, "installer.json");
+  /** @param {...string} args */
+  const invoke = (...args) =>
+    spawnSync(process.execPath, ["scripts/resolve-hosts.mjs", ...args], {
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_OUTPUT: output, PI_OFFICIAL_INSTALLER_CACHE: cachePath },
+    });
+  const help = invoke("--help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /official-installer-sha256/);
+  const invalid = invoke("--unknown");
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /Unknown option '--unknown'/);
+  assert.equal(existsSync(output), false);
+  const ref = "b".repeat(40);
+  const resolved = invoke("--host", "fork", "--fork-ref", ref);
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.deepEqual(JSON.parse(resolved.stdout), { officialVersion: "", forkRef: ref });
+  assert.equal(
+    readFileSync(output, "utf8"),
+    `official-version=\nfork-ref=${ref}\nofficial-installer-sha256=\n`,
+  );
+  assert.equal(existsSync(cachePath), false);
 });

@@ -1,18 +1,19 @@
 import fleet from "../fleet.json" with { type: "json" };
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import timers from "node:timers/promises";
-import { codingAgent, readRecord, records, string } from "../scripts/common.mjs";
+import { codingAgent, readRecord, records, sha256, string } from "../scripts/common.mjs";
 import { resolveMatrix } from "../scripts/resolve-matrix.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
 
 /** @import { FleetEntry } from "../scripts/common.mjs" */
 /**
  * @typedef {{official?:boolean, fault?:string, main?:object, mainStatus?:number,
- *   manifests?:Record<string,object>, inventory?:readonly FleetEntry[],
+ *   manifests?:Record<string,object>, inventory?:readonly FleetEntry[], sourceCommit?:object, manifestFile?:object,
  *   pullRequest?:(url: URL) => Response}} FixtureOptions
  */
 
@@ -20,6 +21,18 @@ const sourceSha = "a".repeat(40);
 const forkSha = "b".repeat(40);
 const mainSha = "c".repeat(40);
 const mainUrl = "https://api.github.com/repos/fitchmultz/pi/commits/main";
+const sourceCommitResponse = { sha: sourceSha, commit: { tree: { sha: "d".repeat(40) } } };
+
+/** @param {string} output @returns {Record<string, string>} */
+function readOutputs(output) {
+  return Object.fromEntries(
+    readFileSync(output, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+  );
+}
 
 /** @param {NodeJS.ProcessEnv} environment */
 function applyEnvironment(environment) {
@@ -44,11 +57,14 @@ async function resolveFixture(
     mainStatus = 200,
     manifests = {},
     inventory,
+    sourceCommit = sourceCommitResponse,
+    manifestFile,
     pullRequest,
   } = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "pi-resolve-"));
   const output = join(root, "output");
+  writeFileSync(output, "");
   /** @type {NodeJS.ProcessEnv} */
   const env = {
     REPOSITORY: "all",
@@ -105,9 +121,12 @@ async function resolveFixture(
       `Unexpected GitHub request: ${String(url)}`,
     );
     if (match[2].startsWith("commits/")) {
-      return Response.json({ sha: sourceSha, commit: { tree: { sha: "d".repeat(40) } } });
+      return Response.json(sourceCommit);
     }
     assert.equal(parsed.searchParams.get("ref"), sourceSha);
+    if (manifestFile) {
+      return Response.json(manifestFile);
+    }
     if (manifest) {
       return Response.json({ content: Buffer.from(JSON.stringify(manifest)).toString("base64") });
     }
@@ -120,8 +139,10 @@ async function resolveFixture(
   const log = t.mock.method(console, "log", () => {
     /* Capture CLI output through GITHUB_OUTPUT. */
   });
-  const warn = t.mock.method(console, "warn", () => {
-    /* Expected scoped-PR lookup errors retain macOS. */
+  /** @type {string[]} */
+  const warnings = [];
+  const warn = t.mock.method(console, "warn", (/** @type {string} */ warning) => {
+    warnings.push(warning);
   });
   try {
     applyEnvironment(env);
@@ -132,16 +153,11 @@ async function resolveFixture(
       assert.ok(caught instanceof Error);
       error = caught;
     }
-    /** @type {Record<string,string>} */
-    const outputs = Object.fromEntries(
-      (existsSync(output) ? readFileSync(output, "utf8").trim().split("\n") : []).map((line) => [
-        line.slice(0, line.indexOf("=")),
-        line.slice(line.indexOf("=") + 1),
-      ]),
-    );
+    const outputs = readOutputs(output);
     return {
       error,
       requests,
+      warnings,
       outputs,
       lanes:
         outputs.matrix !== undefined ? records(readRecord(JSON.parse(outputs.matrix)).include) : [],
@@ -184,6 +200,9 @@ await test("default and explicit both preserve all fleet repositories and requir
     assert.equal(run.requests.filter((url) => url === mainUrl).length, 1);
   }
   assert.equal(result.outputs.forkRef, mainSha);
+  assert.equal(result.outputs.officialVersion, "9.8.7");
+  assert.equal(result.outputs.officialInstallerSha256, "");
+  assert.equal(result.outputs.testedTree, "");
   assert.deepEqual(readRecord(JSON.parse(string(result.outputs["static-matrix"]))), {
     include: [],
   });
@@ -290,10 +309,14 @@ await test("an individual PR qualifies latest rather than selecting its stale lo
 });
 
 await test("resolved identities stay frozen across later jobs instead of resolving a newer host mid-run", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-matrix-cache-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cache = join(root, "installer.json");
   const result = await resolveFixture(t, {
     OFFICIAL_VERSION: "9.8.6",
     FORK_REF: forkSha,
     SOURCE_REF: "main",
+    PI_OFFICIAL_INSTALLER_CACHE: cache,
   });
   passed(result);
   assert.equal(result.lanes.length, 28);
@@ -304,6 +327,8 @@ await test("resolved identities stay frozen across later jobs instead of resolvi
       .every((lane) => lane.version === "9.8.6"),
   );
   assert.equal(result.outputs.forkRef, forkSha);
+  assert.equal(result.outputs.officialVersion, "9.8.6");
+  assert.equal(result.outputs.officialInstallerSha256, sha256(cache));
   assert.equal(
     result.requests.filter((url) => url.endsWith("/latest") || url === mainUrl).length,
     0,
@@ -500,6 +525,30 @@ await test("an unsplit macOS-only package cannot qualify with an empty runtime m
   const linux = await resolveFixture(t, { ...prEnvironment, PLATFORMS: "linux" }, options);
   assert.match(linux.error?.message ?? "", /No qualification jobs .* with platforms: linux/);
   assert.deepEqual(linux.outputs, {});
+
+  const manifests = {
+    "pi-fitch-kit": { scripts: { "check:static": "lint", "check:runtime": "test" } },
+  };
+  for (const PLATFORMS of ["auto", "linux"]) {
+    const split = await resolveFixture(
+      t,
+      { ...prEnvironment, PLATFORMS },
+      { ...options, manifests },
+    );
+    assert.ifError(split.error);
+    assert.deepEqual(split.lanes, []);
+    assert.deepEqual(
+      records(readRecord(JSON.parse(string(split.outputs["static-matrix"]))).include),
+      [
+        {
+          repository: "fitchmultz/pi-fitch-kit",
+          repo: "pi-fitch-kit",
+          ref: sourceSha,
+          os: "macos-latest",
+        },
+      ],
+    );
+  }
 });
 
 await test("invalid platform selectors fail before resolving hosts or emitting outputs", async (t) => {
@@ -566,25 +615,30 @@ await test("auto restores both macOS lanes for Darwin changes on later PR pages,
 });
 
 await test("auto skips macOS only with a complete non-matching PR file list for the tested commit", async (t) => {
-  const result = await resolveFixture(t, prEnvironment, {
-    inventory: scopedInventory,
-    pullRequest: (url) => {
-      if (url.href === filesUrl(1)) {
-        return nextFiles(docsPage, 2);
-      }
-      if (url.href === filesUrl(2)) {
-        return Response.json([{ filename: "native/cli/README.md" }]);
-      }
-      assert.equal(url.href, pullUrl);
-      return Response.json({ changed_files: 101, merge_commit_sha: sourceSha });
-    },
-  });
-  passed(result);
-  assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), linuxLanes);
-  assert.deepEqual(
-    result.requests.filter((url) => url.includes("/pulls/")),
-    [filesUrl(1), filesUrl(2), pullUrl],
-  );
+  for (const pr of [
+    { merge_commit_sha: sourceSha },
+    { merge_commit_sha: mainSha, head: { sha: sourceSha } },
+  ]) {
+    const result = await resolveFixture(t, prEnvironment, {
+      inventory: scopedInventory,
+      pullRequest: (url) => {
+        if (url.href === filesUrl(1)) {
+          return nextFiles(docsPage, 2);
+        }
+        if (url.href === filesUrl(2)) {
+          return Response.json([{ filename: "native/cli/README.md" }]);
+        }
+        assert.equal(url.href, pullUrl);
+        return Response.json({ changed_files: 101, ...pr });
+      },
+    });
+    passed(result);
+    assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), linuxLanes);
+    assert.deepEqual(
+      result.requests.filter((url) => url.includes("/pulls/")),
+      [filesUrl(1), filesUrl(2), pullUrl],
+    );
+  }
 });
 
 await test("auto matches wildcard Darwin paths through hidden files and directories", async (t) => {
@@ -648,6 +702,18 @@ await test("auto keeps macOS when PR file evidence is unavailable, truncated, or
     });
     passed(result);
     assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), allLanes, name);
+    const warning = new Map([
+      ["unavailable", "HTTP 403"],
+      ["missing previous name", "previous PR file name"],
+    ]).get(name);
+    if (warning === undefined) {
+      assert.deepEqual(result.warnings, [], name);
+    } else {
+      assert.equal(result.warnings.length, 1, name);
+      const message = result.warnings[0] ?? "";
+      assert.match(message, /^Could not scope macOS for fitchmultz\/pi-fitch-kit#42: /);
+      assert.ok(message.includes(warning), name);
+    }
   }
 
   const capped = await resolveFixture(t, prEnvironment, {
@@ -705,6 +771,7 @@ await test("comma-separated repository selection resolves only the listed reposi
     ["pi-fitch-kit", "pi-zai-mcp"],
   );
   assert.equal(result.lanes.length, 4);
+  assert.equal(result.outputs.testedTree, "");
 });
 
 await test("unlisted caller repositories derive lanes from their own package.json when ALLOW_UNLISTED=true", async (t) => {
@@ -761,4 +828,189 @@ await test("unlisted caller repositories derive lanes from their own package.jso
       { os: "macos-latest", node: "26", host: "fork" },
     ],
   );
+});
+await test("unsupported runner OS values cannot enter any platform mode, including static jobs", async (t) => {
+  const os = "windows-latest";
+  for (const PLATFORMS of ["all", "auto", "linux", "fleet-pr"]) {
+    const result = await resolveFixture(
+      t,
+      { REPOSITORY: "fitchmultz/pi-fitch-kit", PLATFORMS, HOST: "fork", FORK_REF: forkSha },
+      { inventory: [{ repo: "pi-fitch-kit", os }] },
+    );
+    assert.match(result.error?.message ?? "", /Unsupported runner OS: windows-latest/);
+    assert.deepEqual(result.outputs, {});
+  }
+  const result = await resolveFixture(
+    t,
+    { REPOSITORY: "fitchmultz/pi-fitch-kit", DOCS_ONLY: "true" },
+    {
+      inventory: [{ repo: "pi-fitch-kit", staticOs: os }],
+      manifests: {
+        "pi-fitch-kit": { scripts: { "check:static": "lint", "check:runtime": "test" } },
+      },
+    },
+  );
+  assert.match(result.error?.message ?? "", /Unsupported runner OS: windows-latest/);
+  assert.deepEqual(result.outputs, {});
+});
+
+await test("empty Darwin path lists match nothing, and ! and # prefixes are literal", async (t) => {
+  /** @type {[string[], string, string[]][]} */
+  const cases = [
+    [[], "native/cli.swift", linuxLanes],
+    [["#native.yml"], "#native.yml", allLanes],
+    [["!native.yml"], "!native.yml", allLanes],
+    [["!native.yml"], "docs/README.md", linuxLanes],
+  ];
+  for (const [darwinPaths, filename, lanes] of cases) {
+    const result = await resolveFixture(t, prEnvironment, {
+      inventory: [{ repo: "pi-fitch-kit", extraPlatforms: ["macos-latest"], darwinPaths }],
+      pullRequest: (url) =>
+        url.href === filesUrl(1)
+          ? Response.json([{ filename }])
+          : Response.json({ changed_files: 1, merge_commit_sha: sourceSha }),
+    });
+    passed(result);
+    assert.deepEqual(platformLabels(result.lanes, "pi-fitch-kit"), lanes);
+    assert.deepEqual(result.warnings, []);
+  }
+});
+
+await test("unlisted selection permits only a single valid slug and never overrides a listed entry", async (t) => {
+  for (const REPOSITORY of [
+    "fitchmultz/pi-fitch-kit,fitchmultz/unknown",
+    "fitchmultz/..",
+    "fitchmultz/.",
+  ]) {
+    const result = await resolveFixture(t, { REPOSITORY, ALLOW_UNLISTED: "true" });
+    assert.match(result.error?.message ?? "", /No applicable fleet repository/);
+    assert.deepEqual(result.outputs, {});
+    assert.deepEqual(result.requests, []);
+  }
+  const listed = await resolveFixture(
+    t,
+    { REPOSITORY: "fitchmultz/pi-fitch-kit", ALLOW_UNLISTED: "true" },
+    { manifests: { "pi-fitch-kit": { os: ["darwin"] } } },
+  );
+  passed(listed);
+  assert.deepEqual(platformLabels(listed.lanes, "pi-fitch-kit"), linuxLanes);
+});
+
+await test("invalid or duplicate inventory repositories fail before selecting any targets", async (t) => {
+  for (const [inventory, expected] of /** @type {[FleetEntry[], RegExp][]} */ ([
+    [
+      [{ repo: "pi-fitch-kit" }, { repo: "pi-fitch-kit" }],
+      /Duplicate fleet.json repository: pi-fitch-kit/,
+    ],
+    [[{ repo: "pi-fitch-kit" }, { repo: ".." }], /Invalid fleet.json repository slug/],
+  ])) {
+    const result = await resolveFixture(
+      t,
+      { REPOSITORY: "fitchmultz/pi-fitch-kit" },
+      { inventory },
+    );
+    assert.match(result.error?.message ?? "", expected);
+    assert.deepEqual(result.outputs, {});
+    assert.deepEqual(result.requests, []);
+  }
+});
+
+await test("matrix rejects unfrozen source identities and malformed package metadata before emitting outputs", async (t) => {
+  const REPOSITORY = "fitchmultz/pi-fitch-kit";
+  const SOURCE_REF = "feature/planning";
+  /** @type {[FixtureOptions, string, string][]} */
+  const cases = [
+    [{ sourceCommit: { ...sourceCommitResponse, sha: "main" } }, "Invalid commit SHA", SOURCE_REF],
+    [
+      { sourceCommit: { ...sourceCommitResponse, commit: { tree: { sha: null } } } },
+      "Invalid tree SHA",
+      SOURCE_REF,
+    ],
+    [{ manifestFile: { content: " \n" } }, "Invalid package.json content", sourceSha],
+    [
+      { manifestFile: { content: "e30=", encoding: "utf8" } },
+      "Invalid package.json content",
+      sourceSha,
+    ],
+    [
+      { manifestFile: { content: Buffer.from("{").toString("base64"), encoding: "base64" } },
+      "Invalid package.json",
+      sourceSha,
+    ],
+    [{ manifests: { "pi-fitch-kit": { scripts: [] } } }, "Invalid package.json scripts", sourceSha],
+  ];
+  for (const [options, diagnostic, ref] of cases) {
+    const result = await resolveFixture(
+      t,
+      { REPOSITORY, SOURCE_REF, HOST: "fork", FORK_REF: forkSha },
+      options,
+    );
+    assert.ok(
+      result.error?.message.startsWith(`${diagnostic} for ${REPOSITORY}@${ref}`) === true,
+      result.error?.message,
+    );
+    assert.deepEqual(result.outputs, {});
+    if (ref === SOURCE_REF) {
+      assert.deepEqual(result.requests, [
+        `https://api.github.com/repos/${REPOSITORY}/commits/feature%2Fplanning`,
+      ]);
+    }
+  }
+});
+
+await test("resolve-matrix CLI freezes a source and emits the pinned fork lane offline", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-matrix-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "output");
+  const repository = "fitchmultz/pi-fitch-kit";
+  const api = `https://api.github.com/repos/${repository}`;
+  const responses = {
+    [`${api}/commits/main`]: sourceCommitResponse,
+    [`${api}/contents/package.json?ref=${sourceSha}`]: { content: "e30=", encoding: "base64" },
+  };
+  const preload = `
+    const responses = ${JSON.stringify(responses)};
+    globalThis.fetch = async (url) => {
+      if (!Object.hasOwn(responses, url)) throw new Error("Unexpected request: " + url);
+      return Response.json(responses[url]);
+    };
+  `;
+  const result = spawnSync(
+    process.execPath,
+    [`--import=data:text/javascript,${encodeURIComponent(preload)}`, "scripts/resolve-matrix.mjs"],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        REPOSITORY: repository,
+        GITHUB_OUTPUT: output,
+        HOST: "fork",
+        FORK_REF: forkSha,
+        PLATFORMS: "all",
+        DOCS_ONLY: "false",
+        SOURCE_REF: "",
+        GH_TOKEN: undefined,
+      },
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const outputs = readOutputs(output);
+  assert.deepEqual(readRecord(JSON.parse(result.stdout)), { targets: outputs, lanes: 1 });
+  assert.deepEqual(readRecord(JSON.parse(string(outputs.matrix))).include, [
+    {
+      repository,
+      repo: "pi-fitch-kit",
+      ref: sourceSha,
+      os: "ubuntu-latest",
+      node: "26",
+      host: "fork",
+      label: "fork",
+      hasStatic: false,
+      version: "",
+    },
+  ]);
+  assert.equal(outputs.forkRef, forkSha);
+  assert.equal(outputs.testedTree, sourceCommitResponse.commit.tree.sha);
+  assert.equal(outputs.officialVersion, "");
+  assert.equal(outputs.officialInstallerSha256, "");
 });
