@@ -77,7 +77,7 @@ await test("static selects only a different, exact npm pin before installing and
     assert.equal(
       output,
       install
-        ? `install --prefix ${cwd}/package-manager --no-save --ignore-scripts npm@12.2.0\n`
+        ? `install --prefer-offline --prefix ${cwd}/package-manager --no-save --ignore-scripts npm@12.2.0\n`
         : "",
     );
     assert.equal(
@@ -116,6 +116,17 @@ await test("fork-package cache keys hash every pack-fork script input instead of
       );
     }
   }
+});
+
+await test("fork-package only restores npm tarballs when the packaged host cache misses", () => {
+  const job = compatibilityJob("fork-package");
+  const cacheGate = "if: steps.package-cache.outputs.cache-hit != 'true'";
+  assert.doesNotMatch(job, /^\s+cache:/m);
+  assert.ok(job.indexOf("id: package-cache") < job.indexOf(cacheGate));
+  assert.match(
+    job,
+    /- name: Cache npm tarballs only when rebuilding the fork\n        if: steps\.package-cache\.outputs\.cache-hit != 'true'\n        uses: actions\/cache@[a-f0-9]{40}[^\n]*\n        with:\n          path: \.npm-fork-cache\/_cacache\n/,
+  );
 });
 
 await test("fork checkout uses runner temp even from a .github workspace, and checks the resolved temp path", async (t) => {
