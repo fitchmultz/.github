@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -48,6 +49,7 @@ import {
   packedManifest,
   releaseEvidence,
   releaseNotes,
+  sha256File,
 } from "./npm-release-evidence.mjs";
 import { history, isVersionCommit } from "./npm-version.mjs";
 import { isAncestor } from "./npm-version-files.mjs";
@@ -768,15 +770,21 @@ async function publish() {
     const ref = existingRef(api, tag, candidate.source);
     const npmEnv = data ? { ...runnerEnv } : configureBootstrapAuth(root, runnerEnv);
 
-    const forkArchiveBytes = deterministicTgz(forkDirectory, [
-      "receipt.json",
-      "manifest.json",
-      ...Object.keys(readRecord(forkReceipt.installFiles)),
-      ...records(forkReceipt.packages).map((pkg) => string(pkg.file)),
-    ]);
-    const forkArchiveSha256 = digestBytes("sha256", forkArchiveBytes, "hex");
+    const forkArchive = join(root, "fork-host.tgz");
+    deterministicTgz(
+      forkDirectory,
+      [
+        "receipt.json",
+        "manifest.json",
+        ...Object.keys(readRecord(forkReceipt.installFiles)),
+        ...records(forkReceipt.packages).map((pkg) => string(pkg.file)),
+      ],
+      forkArchive,
+      env,
+    );
+    const forkArchiveSha256 = await sha256File(forkArchive);
     const forkAsset = `fork-host-${forkArchiveSha256}.tgz`;
-    writeFileSync(join(root, forkAsset), forkArchiveBytes);
+    renameSync(forkArchive, join(root, forkAsset));
     if (!ref) {
       assert.ok(
         present(process.env.RELEASE_TAG_TOKEN),

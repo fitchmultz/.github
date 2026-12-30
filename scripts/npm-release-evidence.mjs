@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
-import { hash as digestBytes } from "node:crypto";
-import { cpSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { createHash, hash as digestBytes } from "node:crypto";
+import {
+  cpSync,
+  createReadStream,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
-import { gzipSync } from "node:zlib";
 import {
   isRecord,
   readObject,
@@ -81,61 +88,59 @@ function validateExtractPath(path) {
   );
 }
 
-/** @param {string} rootDir @param {readonly string[]} members @returns {Buffer} */
-export function deterministicTgz(rootDir, members) {
+/** @param {string} member */
+function validateDeterministicMember(member) {
+  assert.ok(
+    member !== "" &&
+      !isAbsolute(member) &&
+      !member.startsWith("-") &&
+      !member.split("/").includes("..") &&
+      !/[\\\x00-\x1f\x7f]/.test(member),
+    `Unsafe archive member path: ${member}`,
+  );
+}
+
+/** @param {string} path @returns {Promise<string>} */
+export async function sha256File(path) {
+  const hash = createHash("sha256");
+  await pipeline(createReadStream(path), hash);
+  return hash.digest("hex");
+}
+
+/** @param {string} rootDir @param {readonly string[]} members @param {string} destination @param {NodeJS.ProcessEnv} env */
+export function deterministicTgz(rootDir, members, destination, env) {
   const uniqueSorted = [...new Set(members)].sort((a, b) => {
     if (a < b) {
       return -1;
     }
     return a > b ? 1 : 0;
   });
-  /** @type {Buffer[]} */
-  const chunks = [];
+  assert.ok(uniqueSorted.length > 0, "Archive must include at least one member");
   for (const member of uniqueSorted) {
-    const content = readFileSync(join(rootDir, member));
-    assert.ok(content.length < 0o100000000000, `Archive member exceeds ustar size: ${member}`);
-    const header = Buffer.alloc(512);
-    let name = member;
-    let prefix = "";
-    if (Buffer.byteLength(member, "utf8") > 100) {
-      const split = member.lastIndexOf("/", 155);
-      assert.ok(split > 0, `Archive path too long: ${member}`);
-      prefix = member.slice(0, split);
-      name = member.slice(split + 1);
-      assert.ok(
-        Buffer.byteLength(prefix, "utf8") <= 155 && Buffer.byteLength(name, "utf8") <= 100,
-        `Archive path too long: ${member}`,
-      );
-    }
-    header.write(name, 0, 100, "utf8");
-    header.write("0000644\0", 100, 8, "ascii");
-    header.write("0000000\0", 108, 8, "ascii");
-    header.write("0000000\0", 116, 8, "ascii");
-    header.write(`${content.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
-    header.write("00000000000\0", 136, 12, "ascii");
-    header.fill(0x20, 148, 156);
-    header.write("0", 156, 1, "ascii");
-    header.write("ustar\0", 257, 6, "ascii");
-    header.write("00", 263, 2, "ascii");
-    if (prefix !== "") {
-      header.write(prefix, 345, 155, "utf8");
-    }
-    let checksum = 0;
-    for (const byte of header) {
-      checksum += byte;
-    }
-    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
-    chunks.push(header, content);
-    const remainder = content.length % 512;
-    if (remainder !== 0) {
-      chunks.push(Buffer.alloc(512 - remainder));
-    }
+    validateDeterministicMember(member);
   }
-  chunks.push(Buffer.alloc(1024));
-  const compressed = gzipSync(Buffer.concat(chunks));
-  compressed.writeUInt32LE(0, 4);
-  compressed[9] = 0x03;
-  return compressed;
+  const tarEnv = { ...env };
+  delete tarEnv.TAR_OPTIONS;
+  run(
+    "tar",
+    [
+      "--format=ustar",
+      "--mtime=@0",
+      "--owner=0",
+      "--group=0",
+      "--numeric-owner",
+      "--mode=0644",
+      "-I",
+      "gzip -n",
+      "-cf",
+      destination,
+      "-C",
+      rootDir,
+      "--",
+      ...uniqueSorted,
+    ],
+    { cwd: dirname(destination), env: tarEnv, quiet: true },
+  );
 }
 
 /** @param {string} tarball @param {NodeJS.ProcessEnv} [env] */

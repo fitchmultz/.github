@@ -17,7 +17,7 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import timers from "node:timers/promises";
@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import {
   codingAgent,
+  isolatedEnvironment,
   writeJson,
   readObject,
   readRecord,
@@ -39,9 +40,17 @@ import {
   deterministicTgz,
   packedManifest,
   releaseNotes,
+  sha256File,
 } from "../scripts/npm-release-evidence.mjs";
 const cliPath = fileURLToPath(new URL("../scripts/npm-release.mjs", import.meta.url));
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+const gnuTarDir =
+  process.platform === "darwin" && existsSync("/opt/homebrew/opt/gnu-tar/libexec/gnubin/tar")
+    ? "/opt/homebrew/opt/gnu-tar/libexec/gnubin"
+    : undefined;
+/** @param {string} [current] */
+const gnuTarPath = (current = process.env.PATH ?? "") =>
+  gnuTarDir === undefined ? current : `${gnuTarDir}${delimiter}${current}`;
 const repository = "fitchmultz/pi-oracle";
 const name = "pi-oracle";
 const repositoryUrl = `git+https://github.com/${repository}.git`;
@@ -159,6 +168,7 @@ async function invoke(
   const argv = process.argv;
   const exitCode = process.exitCode;
   const env = {
+    PATH: gnuTarPath(),
     GITHUB_REPOSITORY: repo,
     GITHUB_OUTPUT: context.output,
     GH_TOKEN: undefined,
@@ -1119,6 +1129,7 @@ function publicationBoundary(
           "runner context must not reach artifact inspection",
         );
         assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+        assert.equal(env.TAR_OPTIONS, undefined);
       }
       if (command !== "gh" && command !== "npm") {
         return nativeSpawnSync(command, args, options);
@@ -2300,26 +2311,59 @@ await test("packedManifest rejects non-package entries, parent traversal, duplic
   assert.throws(() => packedManifest(globPlugin), /Unsafe archive extraction path/);
 });
 
-await test("deterministicTgz produces byte-identical archives across mtime changes and extracts cleanly", (t) => {
+await test("deterministicTgz streams byte-identical archives across mtime changes, strips TAR_OPTIONS, rejects unsafe members, and extracts cleanly", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "npm-release-det-tgz-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, "tarballs"), { recursive: true });
-  writeFileSync(join(root, "receipt.json"), '{"ref":"aaa"}\n');
-  writeFileSync(join(root, "manifest.json"), '{"packages":[]}\n');
-  writeFileSync(join(root, "tarballs/pkg.tgz"), "tarball-bytes");
+  const sourceDir = join(root, "src");
+  mkdirSync(join(sourceDir, "tarballs"), { recursive: true });
+  writeFileSync(join(sourceDir, "receipt.json"), '{"ref":"aaa"}\n');
+  writeFileSync(join(sourceDir, "manifest.json"), '{"packages":[]}\n');
+  writeFileSync(join(sourceDir, "tarballs/pkg.tgz"), "tarball-bytes");
 
-  const first = deterministicTgz(root, ["tarballs/pkg.tgz", "receipt.json", "manifest.json"]);
-  utimesSync(join(root, "receipt.json"), 1_700_000_000, 1_700_000_000);
-  utimesSync(join(root, "manifest.json"), 1_800_000_000, 1_800_000_000);
-  const second = deterministicTgz(root, ["manifest.json", "receipt.json", "tarballs/pkg.tgz"]);
-  assert.equal(
-    createHash("sha256").update(first).digest("hex"),
-    createHash("sha256").update(second).digest("hex"),
+  const baseEnv = {
+    ...isolatedEnvironment(join(root, "isolated")),
+    PATH: gnuTarPath(),
+    TAR_OPTIONS: "--nonexistent-tar-option",
+  };
+  const firstPath = join(root, "first.tgz");
+  const secondPath = join(root, "second.tgz");
+  deterministicTgz(
+    sourceDir,
+    ["tarballs/pkg.tgz", "receipt.json", "manifest.json"],
+    firstPath,
+    baseEnv,
   );
-  const archive = join(root, "fork-host.tgz");
-  writeFileSync(archive, first);
-  const listed = exec("tar", ["-tzf", archive], root).split("\n");
+  utimesSync(join(sourceDir, "receipt.json"), 1_700_000_000, 1_700_000_000);
+  utimesSync(join(sourceDir, "manifest.json"), 1_800_000_000, 1_800_000_000);
+  deterministicTgz(
+    sourceDir,
+    ["manifest.json", "receipt.json", "tarballs/pkg.tgz", "receipt.json"],
+    secondPath,
+    baseEnv,
+  );
+  assert.deepEqual(readFileSync(firstPath), readFileSync(secondPath));
+  assert.equal(await sha256File(firstPath), await sha256File(secondPath));
+
+  const listed = exec("tar", ["-tzf", firstPath], root).split("\n");
   assert.deepEqual(listed, ["manifest.json", "receipt.json", "tarballs/pkg.tgz"]);
+  const extracted = join(root, "extracted");
+  mkdirSync(extracted);
+  exec("tar", ["-xzf", firstPath, "-C", extracted], root);
+  assert.equal(readFileSync(join(extracted, "receipt.json"), "utf8"), '{"ref":"aaa"}\n');
+  assert.equal(readFileSync(join(extracted, "manifest.json"), "utf8"), '{"packages":[]}\n');
+  assert.equal(readFileSync(join(extracted, "tarballs/pkg.tgz"), "utf8"), "tarball-bytes");
+
+  assert.throws(
+    () => deterministicTgz(sourceDir, [], join(root, "empty.tgz"), baseEnv),
+    /at least one member/,
+  );
+  for (const badMember of ["", "/etc/passwd", "-bad", "../escape", "sub/../escape", "bad\\path"]) {
+    assert.throws(
+      () => deterministicTgz(sourceDir, [badMember], join(root, "bad.tgz"), baseEnv),
+      /Unsafe archive member path/,
+      badMember,
+    );
+  }
 });
 
 await test("publish captures exact GitHub API payloads, enforces asset idempotency/tamper, annotated tag safety, and token guards", async (t) => {
@@ -3026,4 +3070,73 @@ await test("workflow and composite action definitions enforce concurrency, artif
   );
   const emitIndex = planRun.indexOf("printf 'automation-ref=%s\\n' \"$RESOLVED_AUTOMATION_REF\"");
   assert.ok(planIndex >= 0 && resolveIndex > planIndex && emitIndex > resolveIndex);
+});
+
+await test("npm-release-prepare.yml rejects an invalid explicit packageManager instead of falling back to automation/package.json", (t) => {
+  const prepareWorkflow = readRecord(
+    parseYaml(readFileSync(join(repoRoot, ".github/workflows/npm-release-prepare.yml"), "utf8")),
+  );
+  const prepareSteps = records(readRecord(readRecord(prepareWorkflow.jobs).prepare).steps);
+  const buildNpmStep = prepareSteps.find(
+    (step) => step.name === "Use the package's reviewed build npm",
+  );
+  assert.ok(buildNpmStep);
+  const script = string(buildNpmStep.run);
+
+  const root = mkdtempSync(join(tmpdir(), "npm-prepare-pm-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const binDir = join(root, "bin");
+  mkdirSync(binDir);
+  mkdirSync(join(root, "automation"));
+  mkdirSync(join(root, "extension"));
+  writeJson(join(root, "automation/package.json"), { packageManager: "npm@12.2.3" });
+  const npmLog = join(root, "npm.log");
+  writeFileSync(
+    join(binDir, "npm"),
+    `#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then
+  echo "10.0.0"
+  exit 0
+fi
+printf '%s|%s\\n' "\${npm_config_ignore_scripts:-}" "$*" >> "${npmLog}"
+`,
+    { mode: 0o755 },
+  );
+  /** @param {Record<string,unknown>} extManifest */
+  const runStep = (extManifest) => {
+    writeFileSync(npmLog, "");
+    writeJson(join(root, "extension/package.json"), extManifest);
+    return spawnSync("bash", ["-e", "-c", script], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+      },
+    });
+  };
+
+  // Omitted packageManager falls back to automation/package.json
+  const fallback = runStep({ name: "pi-oracle", version: "1.0.0" });
+  assert.equal(fallback.status, 0, fallback.stderr);
+  assert.match(
+    readFileSync(npmLog, "utf8"),
+    /^true\|exec --yes --package=npm@12\.2\.3 -- npm install --global --ignore-scripts npm@12\.2\.3$/m,
+  );
+
+  // Explicit valid packageManager is honored
+  const validPin = runStep({ name: "pi-oracle", version: "1.0.0", packageManager: "npm@11.8.0" });
+  assert.equal(validPin.status, 0, validPin.stderr);
+  assert.match(
+    readFileSync(npmLog, "utf8"),
+    /^true\|exec --yes --package=npm@11\.8\.0 -- npm install --global --ignore-scripts npm@11\.8\.0$/m,
+  );
+
+  // Invalid explicit packageManager fails closed instead of falling back
+  for (const invalid of ["npm@11.8.x", "pnpm@9.0.0", "", 123, { version: "11.8.0" }]) {
+    const failed = runStep({ name: "pi-oracle", version: "1.0.0", packageManager: invalid });
+    assert.equal(failed.status, 1, `expected failure for ${JSON.stringify(invalid)}`);
+    assert.match(failed.stderr, /Invalid packageManager:/);
+    assert.equal(readFileSync(npmLog, "utf8"), "");
+  }
 });
