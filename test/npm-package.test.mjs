@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -218,11 +219,13 @@ await test("package comparison observes manifest kind and executable bits and ex
 });
 
 await test("package comparison preserves group and other executable bits under a restrictive umask", (t) => {
-  const { pack, diff } = archiveFixture(workspace(t));
+  const root = workspace(t);
+  const { pack, diff } = archiveFixture(root);
+  const name = " script 👋 ";
   const archiveWithMode = (/** @type {number} */ mode) =>
     pack((pkg) => {
       writeJson(join(pkg, "package.json"), { name: "fixture" });
-      const script = join(pkg, "script");
+      const script = join(pkg, name);
       writeFileSync(script, "same bytes");
       chmodSync(script, mode);
     });
@@ -230,7 +233,44 @@ await test("package comparison preserves group and other executable bits under a
   const published = archiveWithMode(0o744);
   const previous = process.umask(0o077);
   try {
-    assert.equal(diff(candidate, published), "script differs");
+    assert.equal(diff(candidate, published), `${name} differs`);
+    for (const side of ["candidate", "published"]) {
+      assert.equal(lstatSync(join(root, "extracted", side, "package", name)).mode & 0o7777, 0o700);
+    }
+  } finally {
+    process.umask(previous);
+  }
+});
+
+await test("tar metadata contributes only execute bits without restoring unsafe file permissions", (t) => {
+  const root = workspace(t);
+  const { pack, diff } = archiveFixture(root);
+  const modes = /** @type {const} */ ([
+    ["setuid", 0o4755, 0o755],
+    ["setuid-without-execute", 0o4644, 0o644],
+    ["setgid", 0o2755, 0o755],
+    ["setgid-without-execute", 0o2644, 0o644],
+    ["sticky", 0o1755, 0o755],
+    ["sticky-without-execute", 0o1744, 0o744],
+    ["world-writable", 0o777, 0o755],
+  ]);
+  const archive = (/** @type {1 | 2} */ column) =>
+    pack((pkg) => {
+      for (const entry of modes) {
+        const file = join(pkg, entry[0]);
+        writeFileSync(file, "same bytes");
+        chmodSync(file, entry[column]);
+      }
+    });
+  const candidate = archive(1);
+  const published = archive(2);
+  const previous = process.umask(0o077);
+  try {
+    assert.equal(diff(candidate, published), null);
+    for (const [name, , mode] of modes) {
+      const extracted = join(root, "extracted/candidate/package", name);
+      assert.equal(lstatSync(extracted).mode & 0o7777, mode & 0o700, name);
+    }
   } finally {
     process.umask(previous);
   }

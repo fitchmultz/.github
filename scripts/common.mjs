@@ -55,7 +55,7 @@ export const RUN_ID_PATTERN = /^[1-9]\d*$/;
 export const REPO_SLUG_PATTERN = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
 export const NPM_REGISTRY = "https://registry.npmjs.org/";
 export const GITHUB_API_VERSION = "2022-11-28";
-export const FORK_INSTALL_FILES = /** @type {const} */ ([
+export const FORK_INSTALL_FILES = Object.freeze([
   "package.json",
   "package-lock.json",
   "install-lock/package.json",
@@ -353,8 +353,8 @@ export function appendGitHubOutput(fields, env = process.env) {
   if (present(output)) {
     const lines = Object.entries(fields).map(([key, value]) => {
       const text = String(value);
-      assert.ok(!/[\r\n=]/.test(key), "Invalid GitHub output key");
-      assert.ok(!/[\r\n]/.test(text), "Invalid GitHub output value");
+      assert.ok(key !== "" && !/[\0\r\n=]/.test(key), "Invalid GitHub output key");
+      assert.ok(!/[\0\r\n]/.test(text), "Invalid GitHub output value");
       return `${key}=${text}\n`;
     });
     appendFileSync(output, lines.join(""));
@@ -814,22 +814,20 @@ function stageParents(root, file, create) {
 
 /** @param {string} src @param {string} dest */
 function stageDirectory(src, dest) {
-  // A tracked file can become a directory; Git enumerates its non-ignored children separately.
-  mkdirSync(dest, { recursive: true });
   const git = join(src, ".git");
   const gitStat = lstatSync(git, { throwIfNoEntry: false });
+  // Do not let Git follow a symlink or gitfile to metadata outside the nested worktree.
+  if (gitStat !== undefined && !gitStat.isDirectory()) {
+    cpSync(src, dest, { recursive: true, verbatimSymlinks: true });
+    return;
+  }
+  // A tracked file can become a directory; Git enumerates its non-ignored children separately.
+  mkdirSync(dest, { recursive: true });
   if (gitStat === undefined) {
     return;
   }
-  const stagedGit = join(dest, ".git");
-  if (gitStat.isSymbolicLink()) {
-    rmSync(stagedGit, { recursive: true, force: true });
-    symlinkSync(readlinkSync(git), stagedGit);
-  } else {
-    cpSync(git, stagedGit, { recursive: true, verbatimSymlinks: true });
-  }
+  cpSync(git, join(dest, ".git"), { recursive: true, verbatimSymlinks: true });
   for (const nested of worktreePaths(src)) {
-    // Git may report the enclosing repo's gitlink as "./" if the nested .git is dangling.
     if (nested !== "./") {
       stageEntry(src, dest, nested);
     }

@@ -834,6 +834,7 @@ await test("shared input primitives use exact formats and deterministic code-uni
     "install-lock/package.json",
     "install-lock/package-lock.json",
   ]);
+  assert.ok(Object.isFrozen(FORK_INSTALL_FILES));
   assert.deepEqual(["\ue000", "ä", "a", "😀", "Z"].sort(compareCodeUnits), [
     "Z",
     "a",
@@ -866,13 +867,13 @@ await test("GitHub output and summary helpers append without partial invalid out
   appendStepSummary("skipped", { GITHUB_STEP_SUMMARY: "" });
   appendGitHubOutput({ result: "a=b", covered: true }, env);
   appendGitHubOutput({ run: 2 }, env);
-  for (const key of ["invalid=key", "invalid\rkey", "invalid\nkey"]) {
+  for (const key of ["", "invalid=key", "invalid\0key", "invalid\rkey", "invalid\nkey"]) {
     assert.throws(
       () => appendGitHubOutput({ valid: "still not written", [key]: "value" }, env),
       /Invalid GitHub output key/,
     );
   }
-  for (const value of ["invalid\rvalue", "invalid\nvalue"]) {
+  for (const value of ["invalid\0value", "invalid\rvalue", "invalid\nvalue"]) {
     assert.throws(
       () => appendGitHubOutput({ valid: "still not written", invalid: value }, env),
       /Invalid GitHub output value/,
@@ -1027,11 +1028,13 @@ await test("stageSource rejects symlinks that escape the checkout or form a reso
   }
 });
 
-await test("stageSource rejects a nested repository's .git symlink that escapes the checkout", (t) => {
+await test("stageSource does not invoke nested Git for gitfiles or .git symlinks", (t) => {
   const root = temporaryDirectory(t, "pi-stage-nested-git-");
   const source = join(root, "source");
   const nested = join(source, "sub");
   const target = join(root, "target");
+  const outside = join(root, "outside");
+  const gitfile = join(nested, ".git");
   mkdirSync(nested, { recursive: true });
   const commit = [
     "-c",
@@ -1045,26 +1048,35 @@ await test("stageSource rejects a nested repository's .git symlink that escapes 
     "Nested repository fixture",
   ];
   git(source, ["init", "--quiet"]);
-  git(nested, ["init", "--quiet", "--separate-git-dir", join(root, "outside")]);
+  git(nested, ["init", "--quiet", "--separate-git-dir", outside]);
   git(nested, commit);
-  rmSync(join(nested, ".git"));
-  symlinkSync("../../outside", join(nested, ".git"));
   git(source, ["add", "sub"]);
   git(source, commit);
-
   assert.match(git(source, ["ls-files", "--stage", "sub"]), /^160000 /);
+
+  // The enclosing checkout can still enumerate its gitlink, but invoking Git inside it fails.
+  writeFileSync(join(outside, "config"), "[broken\n");
+  writeFileSync(join(nested, "sibling"), "local content");
+  const copied = join(root, "gitfile-target");
+  stageSource(source, copied);
+  assert.equal(readFileSync(join(copied, "sub/.git"), "utf8"), readFileSync(gitfile, "utf8"));
+  assert.equal(readFileSync(join(copied, "sub/sibling"), "utf8"), "local content");
+
+  rmSync(gitfile);
+  symlinkSync("../../outside", gitfile);
   assert.throws(
     () => stageSource(source, target),
     /Staged symlink sub\/\.git escapes the staged checkout/,
   );
   assert.equal(lstatSync(target, { throwIfNoEntry: false }), undefined);
-  rmSync(join(root, "outside"), { recursive: true });
+  rmSync(outside, { recursive: true });
   mkdirSync(target);
   assert.throws(
     () => stageSource(source, target),
     /Staged symlink sub\/\.git escapes the staged checkout/,
   );
-  assert.equal(lstatSync(target).isDirectory(), true);
+  assert.equal(readlinkSync(join(target, "sub/.git")), "../../outside");
+  assert.equal(readFileSync(join(target, "sub/sibling"), "utf8"), "local content");
 });
 
 await test("stageSource stages nested repositories without their ignored worktree files", (t) => {

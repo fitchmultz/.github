@@ -251,18 +251,19 @@ export async function publishedTarball(published, directory) {
   return file;
 }
 
-/** @param {string} inventory */
+/** @param {string} inventory @returns {Map<string, number>} */
 function validateTarInventory(inventory) {
   const seen = new Set();
+  /** @type {Map<string, number>} */
+  const executeBits = new Map();
   for (const line of inventory.split("\n").filter(Boolean)) {
-    // GNU tar and bsdtar render numeric ownership and timestamps differently.
-    const entry =
-      /^([-d])\S*\s+(?:\d+\/\d+\s+\d+\s+\d{4}-\d\d-\d\d \d\d:\d\d|\d+\s+\d+\s+\d+\s+\d+\s+[A-Za-z]{3} +\d+ +(?:\d\d:\d\d|\d{4})) (.+)$/.exec(
+    // bsdtar can append "+" for ACLs. Numeric ownership and timestamps also differ from GNU tar.
+    const [, mode, path] =
+      /^([-d][rwxstST-]{9})\+?\s+(?:\d+\/\d+\s+\d+\s+\d{4}-\d\d-\d\d \d\d:\d\d|\d+\s+\d+\s+\d+\s+\d+\s+[A-Za-z]{3} +\d+ +(?:\d\d:\d\d|\d{4})) (.+)$/.exec(
         line,
-      );
-    const path = entry?.[2];
-    assert.ok(path !== undefined, "Unexpected or unsupported tar entry");
-    // Keep escaped UTF-8 bytes, but reject literal backslashes and escaped ASCII controls.
+      ) ?? [];
+    assert.ok(mode !== undefined && path !== undefined, "Unexpected or unsupported tar entry");
+    // Reject literal backslashes and escaped ASCII controls before decoding escaped UTF-8.
     assert.ok(
       (path === "package" || path.startsWith("package/")) &&
         !/\\(?:[abfnrtv\\]|0[0-3][0-7]|177)/.test(path) &&
@@ -270,17 +271,38 @@ function validateTarInventory(inventory) {
       `Invalid tar entry path: ${path}`,
     );
     const key = path
+      .replace(/(?:\\[23][0-7]{2})+/g, (escaped) =>
+        Buffer.from(
+          escaped
+            .slice(1)
+            .split("\\")
+            .map((byte) => Number.parseInt(byte, 8)),
+        ).toString("utf8"),
+      )
       .split("/")
       .filter((part) => part !== "" && part !== ".")
       .join("/");
-    assert.ok(key !== "package" || entry?.[1] === "d", "Tarball package root must be a directory");
+    assert.ok(
+      key !== "package" || mode.startsWith("d"),
+      "Tarball package root must be a directory",
+    );
     assert.ok(!seen.has(key), `Duplicate tar entry: ${path}`);
     seen.add(key);
+    if (mode.startsWith("-")) {
+      executeBits.set(
+        key.slice("package/".length),
+        (/[xst]/.test(mode.charAt(3)) ? 0o100 : 0) |
+          (/[xst]/.test(mode.charAt(6)) ? 0o010 : 0) |
+          (/[xst]/.test(mode.charAt(9)) ? 0o001 : 0),
+      );
+    }
   }
+  return executeBits;
 }
 
-// Each packed file's path within the package, mapped to where it was extracted.
-/** @param {string} tarball @param {string} directory @param {NodeJS.ProcessEnv} env */
+/** @typedef {{ file: string, executeBits: number | undefined }} PackedFile */
+
+/** @param {string} tarball @param {string} directory @param {NodeJS.ProcessEnv} env @returns {Map<string, PackedFile>} */
 function packedFiles(tarball, directory, env) {
   const archive = resolve(tarball);
   const target = resolve(directory);
@@ -294,10 +316,13 @@ function packedFiles(tarball, directory, env) {
   try {
     mkdirSync(target, { recursive: true });
     rmSync(root, { recursive: true, force: true });
-    validateTarInventory(run("tar", ["--numeric-owner", "-tvzf", archiveName], options));
+    const modes = validateTarInventory(
+      run("tar", ["--numeric-owner", "-tvzf", archiveName], options),
+    );
+    // Compare archived execute bits without restoring unsafe modes or bypassing the umask.
     run(
       "tar",
-      ["--no-same-owner", "--same-permissions", "-xzf", archiveName, "-C", target],
+      ["--no-same-owner", "--no-same-permissions", "-xzf", archiveName, "-C", target],
       options,
     );
     assert.ok(
@@ -312,7 +337,14 @@ function packedFiles(tarball, directory, env) {
         )
         .map((entry) => {
           const file = join(entry.parentPath, entry.name);
-          return [relative(root, file).split(sep).join("/"), file];
+          const path = relative(root, file).split(sep).join("/");
+          const isDirectory = entry.isDirectory();
+          const executeBits = isDirectory ? undefined : modes.get(path);
+          assert.ok(
+            isDirectory || (entry.isFile() && executeBits !== undefined),
+            `No regular tar entry for ${path}`,
+          );
+          return [path, { file, executeBits }];
         }),
     );
   } catch (cause) {
@@ -370,12 +402,6 @@ function installedManifest(file) {
   );
 }
 
-/** @param {string} candidate @param {string} published */
-function sameFileMode(candidate, published) {
-  const [left, right] = [lstatSync(candidate), lstatSync(published)];
-  return left.isFile() && right.isFile() && (left.mode & 0o111) === (right.mode & 0o111);
-}
-
 /** @param {string} candidate @param {string} published @param {{candidate:unknown,published:unknown}|undefined} versions */
 function sameFile(candidate, published, versions) {
   const candidateBytes = readFileSync(candidate);
@@ -399,16 +425,16 @@ function sameFile(candidate, published, versions) {
   return candidateBytes.equals(publishedBytes);
 }
 
-/** @param {string | undefined} file */
-const nonFileManifest = (file) => file !== undefined && !lstatSync(file).isFile();
+/** @param {PackedFile | undefined} file */
+const nonFileManifest = (file) => file !== undefined && file.executeBits === undefined;
 
-/** @param {string} candidate @param {string} published @param {string} path @param {{candidate:unknown,published:unknown}|undefined} versions */
+/** @param {PackedFile} candidate @param {PackedFile} published @param {string} path @param {{candidate:unknown,published:unknown}|undefined} versions */
 function samePackedFile(candidate, published, path, versions) {
   return (
-    sameFileMode(candidate, published) &&
+    candidate.executeBits === published.executeBits &&
     (path === "package.json"
-      ? installedManifest(candidate) === installedManifest(published)
-      : sameFile(candidate, published, versions))
+      ? installedManifest(candidate.file) === installedManifest(published.file)
+      : sameFile(candidate.file, published.file, versions))
   );
 }
 
@@ -427,11 +453,11 @@ export function packageDifference(candidate, published, directory, env) {
   if (nonFileManifest(manifest) || nonFileManifest(previous)) {
     return "package.json differs";
   }
-  const current = manifest === undefined ? {} : readObject(manifest);
+  const current = manifest === undefined ? {} : readObject(manifest.file);
   const plugins = new Set(pluginFiles(current, () => built.keys()));
   const versions =
     plugins.size > 0 && previous !== undefined
-      ? { candidate: current.version, published: readObject(previous).version }
+      ? { candidate: current.version, published: readObject(previous.file).version }
       : undefined;
   for (const path of [...new Set([...built.keys(), ...released.keys()])].sort()) {
     if (path === "CHANGELOG.md" || /^changelog\.d\/[^/]+\.md$/i.test(path)) {
