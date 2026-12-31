@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { FULL_SHA_PATTERN, isRecord, readRecord, records, SHA256_PATTERN } from "./validation.mjs";
 
 export const workflowFilePattern = /^\.github\/workflows\/[^/]+\.ya?ml$/;
@@ -381,7 +382,9 @@ function checkTransfer(job, sources, called, loc) {
 /** @param {unknown} inputs */
 function isAutomationPath(inputs) {
   const path = actionInput(inputs, "path")?.value;
-  return typeof path === "string" && path.trim() === "automation";
+  return (
+    typeof path === "string" && posix.normalize(path.trim()).replace(/\/$/, "") === "automation"
+  );
 }
 
 // Literal pins are aligned by the collector; expressions must name the output checked above.
@@ -399,15 +402,15 @@ function requireTransfer(job, loc) {
   }
 }
 
-/** @param {Map<string, Record<string, unknown>>} workflows */
-function checkReleaseTransfers(workflows) {
+/** @param {Map<string, Record<string, unknown>>} workflows @param {Set<string>} releases */
+function checkReleaseTransfers(workflows, releases) {
   for (const [file, workflow] of workflows) {
     const jobs = workflow["jobs"];
     if (!isRecord(jobs)) {
       continue;
     }
     const sources = automationSources(jobs);
-    if (sources.length === 0) {
+    if (sources.length === 0 && !releases.has(file)) {
       continue;
     }
     for (const [id, raw] of Object.entries(jobs)) {
@@ -418,14 +421,17 @@ function checkReleaseTransfers(workflows) {
         typeof uses === "string" && uses.startsWith("./")
           ? workflows.get(uses.slice(2))
           : undefined;
-      if (local === undefined || !requiredAutomationInput(local["on"])) {
+      if (local === undefined) {
         continue;
       }
-      requireTransfer(job, `${file}: ${id}`);
+      const required = requiredAutomationInput(local["on"]);
+      if (required) {
+        requireTransfer(job, `${file}: ${id}`);
+      }
       const targets = readRecord(local["jobs"]);
       const resolvers = automationSources(targets);
       for (const [name, target] of Object.entries(targets)) {
-        checkTransfer(readRecord(target), resolvers, true, `${String(uses)}: ${name}`);
+        checkTransfer(readRecord(target), resolvers, required, `${String(uses)}: ${name}`);
       }
     }
   }
@@ -442,7 +448,8 @@ function checkReleaseTransfers(workflows) {
 export function collectReleaseAutomationRefs(workflows, actions = []) {
   /** @type {ReleaseAutomationRef[]} */
   const refs = [];
-  let hasRelease = false;
+  /** @type {Set<string>} */
+  const releases = new Set();
 
   const files = new Map(workflows);
   for (const [file, workflow] of files) {
@@ -451,7 +458,7 @@ export function collectReleaseAutomationRefs(workflows, actions = []) {
     }
     for (const [id, job] of Object.entries(workflow["jobs"])) {
       if (isRecord(job) && collectJobRefs(file, id, job, refs)) {
-        hasRelease = true;
+        releases.add(file);
       }
     }
   }
@@ -462,10 +469,10 @@ export function collectReleaseAutomationRefs(workflows, actions = []) {
     }
   }
 
-  if (!hasRelease) {
+  if (releases.size === 0) {
     return [];
   }
-  checkReleaseTransfers(files);
+  checkReleaseTransfers(files, releases);
   return refs;
 }
 

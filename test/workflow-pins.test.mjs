@@ -145,7 +145,24 @@ await test("publisher jobs use the plan or host resolver and the intended automa
   assert.throws(check, /found multiple SHAs/);
   candidate.with["AUTOMATION-REF"] = sha;
   checkout.with.Repository = "${{ github.repository_owner }}/.github";
-  assert.throws(check, /fitchmultz\/\.github/);
+  for (const path of ["automation", "./automation", "automation/"]) {
+    checkout.with.Path = path;
+    assert.throws(check, /fitchmultz\/\.github/);
+  }
+});
+
+await test("a local output cannot replace the only shared plan in a release workflow", () => {
+  const plan = { outputs: { "automation-ref": "main" }, steps: [{ run: "echo plan" }] };
+  const prepare = { uses: `${workflows}/npm-release-prepare.yml@${sha}` };
+  const checkout = {
+    uses: `actions/checkout@${other}`,
+    with: { repository: "fitchmultz/.github", ref: "${{ needs.plan.outputs.automation-ref }}" },
+  };
+  const jobs = { plan, prepare, qualification: { needs: "plan", steps: [checkout] } };
+  assert.throws(
+    () => checkRepositoryWorkflowPins([["release.yml", { jobs }]]),
+    /plan or host resolver/,
+  );
 });
 
 await test("one release revision covers nested qualification, checkouts, and composite steps", () => {
