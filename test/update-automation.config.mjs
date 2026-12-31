@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +55,7 @@ function workflows(release, compatibility, hosts) {
 
 /** @param {string} cwd @param {Record<string,string>} files */
 function writeWorkflows(cwd, files) {
+  execFileSync("git", ["init", "--quiet"], { cwd });
   mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
   for (const [name, source] of Object.entries(files)) {
     writeFileSync(join(cwd, ".github/workflows", name), source);
@@ -81,13 +82,20 @@ await test("refreshes every release pin without rewriting other YAML bytes", () 
   ]) {
     using root = mkdtempDisposableSync(join(tmpdir(), "update-automation-"));
     writeWorkflows(root.path, workflows(release, compatibility, hosts));
+    const action = join(root.path, "tools", "action.yaml");
+    mkdirSync(join(root.path, "tools"));
+    const composite = (/** @type {string} */ ref) =>
+      `runs:\n  using: composite\n  steps:\n    - uses: ${automation}/.github/actions/setup-linux-dns@${ref}\n`;
+    writeFileSync(action, composite(compatibility));
+    execFileSync("git", ["add", "tools/action.yaml"], { cwd: root.path });
     const result = update(root.path, newSha);
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /2 workflow files changed/);
+    assert.equal(readFileSync(action, "utf8"), composite(newSha));
+    assert.match(result.stdout, /3 files changed/);
     verifyWorkflows(root.path, workflows(newSha, newSha, newSha));
     const repeated = update(root.path, newSha);
     assert.equal(repeated.status, 0, repeated.stderr);
-    assert.match(repeated.stdout, /0 workflow files changed/);
+    assert.match(repeated.stdout, /0 files changed/);
   }
 });
 

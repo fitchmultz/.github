@@ -102,8 +102,33 @@ function requirePin(uses, loc) {
   );
 }
 
-/** @param {Record<string, unknown>} step @param {string} loc */
-function checkAutomationCheckout(step, loc) {
+/** @param {unknown} triggers */
+function requiredAutomationInput(triggers) {
+  if (!isRecord(triggers) || Object.keys(triggers).length !== 1) {
+    return false;
+  }
+  const call = triggers["workflow_call"];
+  const inputs = isRecord(call) ? call["inputs"] : undefined;
+  const input = isRecord(inputs) ? inputs["automation-ref"] : undefined;
+  return isRecord(input) && input["required"] === true && !Object.hasOwn(input, "default");
+}
+
+/** @param {unknown} repo @param {unknown} ref @param {unknown} triggers */
+function resolvedCheckout(repo, ref, triggers) {
+  if (typeof ref !== "string") {
+    return false;
+  }
+  if (!automationRefExpr.test(ref.trim())) {
+    return FULL_SHA_PATTERN.test(ref);
+  }
+  if (ref.includes("job.workflow_sha")) {
+    return !isFirstPartyRepo(repo);
+  }
+  return !ref.includes("inputs.automation-ref") || requiredAutomationInput(triggers);
+}
+
+/** @param {Record<string, unknown>} step @param {string} loc @param {unknown} triggers */
+function checkAutomationCheckout(step, loc, triggers) {
   const uses = step["uses"];
   if (typeof uses !== "string" || !checkoutAction.test(uses) || !isRecord(step["with"])) {
     return;
@@ -115,24 +140,20 @@ function checkAutomationCheckout(step, loc) {
   ) {
     return;
   }
-  const ref = step["with"]["ref"];
-  if (
-    typeof ref !== "string" ||
-    (!FULL_SHA_PATTERN.test(ref) && !automationRefExpr.test(ref.trim()))
-  ) {
+  if (!resolvedCheckout(repo, step["with"]["ref"], triggers)) {
     throw new Error(
-      `${loc} with.ref: checkout of automation repository must pin a full 40-character commit SHA or an allowed automation-ref expression`,
+      `${loc} with.ref: pin a full 40-character commit SHA or use the resolved automation output or required workflow input`,
     );
   }
 }
 
-/** @param {unknown} steps @param {string} loc */
-function checkStepPins(steps, loc) {
+/** @param {unknown} steps @param {string} loc @param {unknown} [triggers] */
+function checkStepPins(steps, loc, triggers) {
   for (const [index, step] of records(steps).entries()) {
     const stepLoc = `${loc} step ${index + 1}`;
     if ("uses" in step) {
       requirePin(step["uses"], `${stepLoc} uses`);
-      checkAutomationCheckout(step, stepLoc);
+      checkAutomationCheckout(step, stepLoc, triggers);
     }
   }
 }
@@ -157,14 +178,14 @@ function checkAutomationRefInput(job, workflowName, loc) {
   if (!isRecord(withObj) || !Object.hasOwn(withObj, "automation-ref")) {
     return;
   }
-  const value = withObj["automation-ref"];
-  if (value === undefined || value === "") {
-    return;
-  }
   if (workflowName !== null && noOverrideWorkflows.has(workflowName.toLowerCase())) {
     throw new Error(
       `${loc} with.automation-ref: do not override automation-ref on ${workflowName}`,
     );
+  }
+  const value = withObj["automation-ref"];
+  if (value === "") {
+    return;
   }
   if (
     typeof value !== "string" ||
@@ -214,7 +235,7 @@ function checkSingleWorkflow(file, workflow) {
         checkAutomationRefInput(job, null, loc);
       }
     }
-    checkStepPins(job["steps"] ?? [], loc);
+    checkStepPins(job["steps"] ?? [], loc, workflow["on"]);
     checkJobContainers(job, loc);
   }
 }

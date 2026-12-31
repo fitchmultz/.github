@@ -117,6 +117,8 @@ const baseCompilerOptions = {
 /** @param {NodeJS.ProcessEnv} [overrides] @returns {NodeJS.ProcessEnv} */
 function hermeticEnv(overrides = {}) {
   const env = { ...process.env };
+  // Oxlint's GitHub annotation formatter omits JS plugin exception messages.
+  delete env["GITHUB_ACTIONS"];
   delete env["FORCE_COLOR"];
   delete env["NO_COLOR"];
   delete env["NODE_OPTIONS"];

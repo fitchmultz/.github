@@ -670,6 +670,7 @@ await test("non-compatibility changes intentionally skip the fleet through the r
     "scripts/oxlint-ts-comments.mjs",
     "scripts/quality-compiler-sandbox.mjs",
     "scripts/resolve-node-version.mjs",
+    "scripts/update-automation.mjs",
     "scripts/workflow-architecture.mjs",
     "scripts/workflow-pins.mjs",
     "scripts/npm-version.mjs",

@@ -540,7 +540,11 @@ await test("queued versioning cannot cross a release workflow update", (t) => {
   git(f.writer, "commit", "-am", "Update release automation");
   git(f.writer, "push", "origin", "main");
   const main = f.ref();
-  const result = f.reconcile("schedule");
+  const result = f.invoke(
+    ["reconcile", "--source", f.source, "--app-slug", "pi-durable", "--package-qualified"],
+    "schedule",
+    { GITHUB_SHA: f.first },
+  );
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Release workflows changed on main/);
   assert.equal(f.ref(), main);

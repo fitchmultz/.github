@@ -45,7 +45,31 @@ await test("plan and bump cannot redirect the executed revision", () => {
       () => checkRepositoryWorkflowPins([["release.yml", { jobs: { job } }]]),
       /do not override/,
     );
+    job.with["automation-ref"] = "";
+    assert.throws(
+      () => checkRepositoryWorkflowPins([["release.yml", { jobs: { job } }]]),
+      /do not override/,
+    );
   }
+});
+
+await test("shared checkouts only accept forwarded input from required reusable callers", () => {
+  const inputs = { "automation-ref": { required: true, type: "string" } };
+  const checkout = {
+    uses: `actions/checkout@${sha}`,
+    with: { repository: "fitchmultz/.github", ref: "${{ inputs.automation-ref }}" },
+  };
+  const jobs = { verify: { steps: [checkout] } };
+  const check = (/** @type {unknown} */ on) =>
+    checkRepositoryWorkflowPins([["checks.yml", { on, jobs }]]);
+  check({ workflow_call: { inputs } });
+  assert.throws(() => check({ workflow_dispatch: { inputs } }), /with.ref/);
+  assert.throws(
+    () => check({ workflow_call: { inputs: { "automation-ref": { default: "main" } } } }),
+    /with.ref/,
+  );
+  checkout.with.ref = "${{ job.workflow_sha }}";
+  assert.throws(() => check("push"), /with.ref/);
 });
 
 await test("one release revision covers nested qualification, checkouts, and composite steps", () => {

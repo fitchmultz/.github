@@ -1,13 +1,18 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { isScalar, parseDocument } from "yaml";
 import { writeAtomicFile } from "./json-io.mjs";
 import { FULL_SHA_PATTERN, readRecord } from "./validation.mjs";
-import { collectReleaseAutomationRefs, workflowFilePattern } from "./workflow-pins.mjs";
+import {
+  actionFilePattern,
+  collectReleaseAutomationRefs,
+  workflowFilePattern,
+} from "./workflow-pins.mjs";
+import { worktreePaths } from "./workspace.mjs";
 
 /** @import { ReleaseAutomationRef } from "./workflow-pins.mjs" */
 /** @typedef {ReturnType<typeof parseWorkflow>} Workflow */
 
-const directory = ".github/workflows";
 const usage = "Usage from the caller root: node PATH_TO_SHARED/scripts/update-automation.mjs SHA";
 
 /** @param {string} file @param {string} source */
@@ -22,8 +27,13 @@ function parseWorkflow(file, source) {
 
 /** @param {Map<string, Workflow>} workflows */
 function releaseRefs(workflows) {
+  const records = Array.from(
+    workflows,
+    ([file, { record }]) => /** @type {const} */ ([file, record]),
+  );
   return collectReleaseAutomationRefs(
-    Array.from(workflows, ([file, { record }]) => [file, record]),
+    records.filter(([file]) => workflowFilePattern.test(file)),
+    records.filter(([file]) => actionFilePattern.test(file)),
   );
 }
 
@@ -65,25 +75,35 @@ function planUpdate(workflows, refs, sha) {
   return edits;
 }
 
+function readAutomationFiles() {
+  /** @type {Map<string, Workflow>} */
+  const workflows = new Map();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  for (const file of worktreePaths(process.cwd())) {
+    if (!workflowFilePattern.test(file) && !actionFilePattern.test(file)) {
+      continue;
+    }
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (entry === undefined) {
+      continue;
+    }
+    if (!entry.isFile() || realpathSync(file) !== resolve(file)) {
+      throw new Error(`${file}: expected a regular workflow or action file`);
+    }
+    workflows.set(file, parseWorkflow(file, decoder.decode(readFileSync(file))));
+  }
+  return workflows;
+}
+
 /** @param {string[]} args */
 function updateAutomation([sha, ...rest]) {
   if (sha === undefined || rest.length !== 0 || !FULL_SHA_PATTERN.test(sha)) {
     throw new Error(`${usage}\nSHA must be a full lowercase 40-character commit SHA.`);
   }
-  const workflows = new Map(
-    readdirSync(directory, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && workflowFilePattern.test(`${directory}/${entry.name}`))
-      .map(({ name }) => {
-        const file = `${directory}/${name}`;
-        const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-          readFileSync(file),
-        );
-        return [file, parseWorkflow(file, source)];
-      }),
-  );
+  const workflows = readAutomationFiles();
   const refs = releaseRefs(workflows);
   if (refs.length === 0) {
-    throw new Error(`${directory}: no first-party release automation refs found`);
+    throw new Error(".github/workflows: no first-party release automation refs found");
   }
   const edits = planUpdate(workflows, refs, sha);
   for (const [file, ranges] of edits) {
@@ -107,7 +127,7 @@ function updateAutomation([sha, ...rest]) {
       writeAtomicFile(file, source, ".update-automation-");
     }
   }
-  console.log(`Release automation is pinned to ${sha} (${edits.size} workflow files changed).`);
+  console.log(`Release automation is pinned to ${sha} (${edits.size} files changed).`);
 }
 
 if (import.meta.main) {

@@ -180,25 +180,19 @@ async function checkShell(files, report) {
   if (workflows.length > 0) {
     tasks.push(async (o) => {
       await run(o, shellcheck, ["--version"]);
-      const base = ["-shellcheck", shellcheck];
       // actionlint 1.7.12 lacks GitHub's reusable-workflow job identity (rhysd/actionlint#757).
-      const identity = workflows.filter(
-        (file) =>
-          ownCheckout &&
-          /^\.github\/workflows\/(?:baseline|npm-release(?:-bump|-coverage|-plan|-prepare|-qualified)?|pi-compatibility|resolve-hosts)\.yml$/.test(
-            file,
-          ),
-      );
+      const base = [
+        "-shellcheck",
+        shellcheck,
+        "-ignore",
+        '^property "workflow_(sha|repository)" is not defined in object type \\{check_run_id:',
+      ];
       const queued = workflows.filter((file) => validatedQueue(file, yaml));
-      const strict = workflows.filter((f) => !queued.includes(f) && !identity.includes(f));
+      const strict = workflows.filter((f) => !queued.includes(f));
       /** @param {string[]} list @param {string[]} [extra] */
       const lint = (list, extra = []) =>
         list.length > 0 ? run(o, actionlint, [...base, ...extra, ...list]) : Promise.resolve();
       await lint(strict);
-      await lint(identity, [
-        "-ignore",
-        'property "workflow_(sha|repository)" is not defined in object type \\{check_run_id:',
-      ]);
       await lint(queued, ["-ignore", 'unexpected key "queue" for "concurrency" section']);
     });
   }

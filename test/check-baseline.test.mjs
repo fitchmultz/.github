@@ -1565,6 +1565,26 @@ await test(
 );
 
 await test(
+  "actionlint allows only the two missing workflow identity properties on job",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    const check = (/** @type {string} */ expression) =>
+      track(
+        ".github/workflows/identity.yml",
+        `on: workflow_call\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n          IDENTITY: \${{ ${expression} }}\n`,
+      );
+    check("job.workflow_sha || job.workflow_repository");
+    run(0);
+    check("job.workflow_shas");
+    assert.match(run(1), /property "workflow_shas" is not defined/);
+    check("runner.workflow_sha");
+    assert.match(run(1), /property "workflow_sha" is not defined/);
+  },
+);
+
+await test(
   "the actionlint queue exception covers only validated queue: max sections in npm-version.yml and pi-canary.yml",
   options,
   (t) => {
