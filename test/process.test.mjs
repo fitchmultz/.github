@@ -182,6 +182,15 @@ await test("spawnCapture reports launch errors and rejects invalid timeout optio
   }
 });
 
+await test("spawnCapture fails with a bounded error above the 64 MiB subprocess output limit", async () => {
+  const limit = 64 * 1024 * 1024;
+  const result = await spawnCapture("dd", ["if=/dev/zero", "bs=1048576", "count=65"]);
+  assert.equal(result.status, null);
+  assert.ok(result.error instanceof Error);
+  assert.equal("code" in result.error && result.error.code, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+  assert.equal(result.stdout.length, limit);
+});
+
 await test("spawnCapture resolves with an AbortError without spawning when signal is already aborted", async () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "pi-spawn-aborted-"));
   const customReason = new Error("already canceled");

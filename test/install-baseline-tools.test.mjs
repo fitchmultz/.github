@@ -13,17 +13,47 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { baselineSandbox, pinnedToolVersions } from "./fixtures/install-baseline-tools.mjs";
+import { baselineSandbox } from "./fixtures/install-baseline-tools.mjs";
 import { blockingTool, interruptShell } from "./fixtures/shell-interrupt.mjs";
 import { writeTool } from "./fixtures/shell-tools.mjs";
 
-const versions = pinnedToolVersions();
+const versions = Object.freeze({
+  shellcheck: "0.12.0",
+  actionlint: "1.7.12",
+  ruff: "0.17.8",
+  ty: "1.5.0",
+});
 
-for (const [arch, archSlug, actionlintArch, withTy] of /** @type {const} */ ([
-  ["x86_64", "x86_64", "amd64", true],
-  ["amd64", "x86_64", "amd64", false],
-  ["aarch64", "aarch64", "arm64", true],
-  ["arm64", "aarch64", "arm64", false],
+/** @param {"x86_64" | "aarch64"} arch */
+function expectedAssets(arch) {
+  const shas =
+    arch === "x86_64"
+      ? {
+          shellcheck: "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754",
+          actionlint: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+          ruff: "eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5",
+          ty: "de0fbbcdecc1de7c6afc6f27719e342786113836ee1dc493c998b5a311e95e2e",
+        }
+      : {
+          shellcheck: "ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491",
+          actionlint: "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6",
+          ruff: "331d7d3e4a1c2f2faf54336f796c5b77f31befd57fab370b9eeec02b29c46e19",
+          ty: "c36bc9968dcc9dd8788bd220eef0b3d988e9e160cb4326ef43fb2796466eddd2",
+        };
+  const actionlintArch = arch === "x86_64" ? "amd64" : "arm64";
+  return {
+    shellcheck: `https://github.com/koalaman/shellcheck/releases/download/v${versions.shellcheck}/shellcheck-v${versions.shellcheck}.linux.${arch}.tar.xz ${shas.shellcheck} shellcheck-v${versions.shellcheck}/shellcheck`,
+    actionlint: `https://github.com/rhysd/actionlint/releases/download/v${versions.actionlint}/actionlint_${versions.actionlint}_linux_${actionlintArch}.tar.gz ${shas.actionlint} actionlint`,
+    ruff: `https://github.com/astral-sh/ruff/releases/download/${versions.ruff}/ruff-${arch}-unknown-linux-gnu.tar.gz ${shas.ruff} ruff-${arch}-unknown-linux-gnu/ruff`,
+    ty: `https://github.com/astral-sh/ty/releases/download/${versions.ty}/ty-${arch}-unknown-linux-gnu.tar.gz ${shas.ty} ty-${arch}-unknown-linux-gnu/ty`,
+  };
+}
+
+for (const [arch, family, withTy] of /** @type {const} */ ([
+  ["x86_64", "x86_64", true],
+  ["amd64", "x86_64", false],
+  ["aarch64", "aarch64", true],
+  ["arm64", "aarch64", false],
 ])) {
   await test(`installs verified ${arch} baseline tools${withTy ? " with ty" : ""} and wires runner outputs`, (t) => {
     const h = baselineSandbox(t, { arch });
@@ -36,22 +66,19 @@ for (const [arch, archSlug, actionlintArch, withTy] of /** @type {const} */ ([
     const result = h.run(...(withTy ? ["--with-ty"] : []));
     assert.equal(result.status, 0, result.stderr);
 
-    const downloads = h.downloads();
-    const expectedPatterns = [
-      new RegExp(`shellcheck-v[^/]+\\.linux\\.${archSlug}\\.tar\\.xz$`),
-      new RegExp(`actionlint_[^/]+_linux_${actionlintArch}\\.tar\\.gz$`),
-      new RegExp(`ruff-${archSlug}-unknown-linux-gnu\\.tar\\.gz$`),
-      ...(withTy ? [new RegExp(`ty-${archSlug}-unknown-linux-gnu\\.tar\\.gz$`)] : []),
-    ];
-    assert.equal(downloads.length, expectedPatterns.length);
-    for (const [index, pattern] of expectedPatterns.entries()) {
-      assert.match(downloads[index] ?? "", pattern);
-    }
+    const expected = expectedAssets(family);
+    /** @type {readonly (keyof typeof expected)[]} */
+    const tools = withTy
+      ? ["shellcheck", "actionlint", "ruff", "ty"]
+      : ["shellcheck", "actionlint", "ruff"];
+    assert.equal(h.downloads().length, tools.length);
 
     const binDir = h.toolBin();
     assert.equal(existsSync(join(binDir, "ty")), withTy);
-    for (const tool of ["shellcheck", "actionlint", "ruff", ...(withTy ? ["ty"] : [])]) {
-      assert.notEqual(statSync(join(binDir, tool)).mode & 0o111, 0);
+    for (const tool of tools) {
+      const installed = join(binDir, tool);
+      assert.notEqual(statSync(installed).mode & 0o111, 0);
+      assert.equal(readFileSync(installed, "utf8"), `${expected[tool]}\n`);
     }
     assert.deepEqual(
       readdirSync(dirname(binDir)).filter((name) => name.includes(".tar.")),
@@ -95,11 +122,12 @@ await test("downloads tools whose PATH versions mismatch or fail probes while re
 
   const result = h.run();
   assert.equal(result.status, 0, result.stderr);
-  const downloads = h.downloads();
-  assert.equal(downloads.length, 2);
-  assert.match(downloads[0] ?? "", /shellcheck/);
-  assert.match(downloads[1] ?? "", /actionlint/);
-  assert.equal(readlinkSync(join(h.toolBin(), "ruff")), join(h.bin, "ruff"));
+  assert.equal(h.downloads().length, 2);
+  const expected = expectedAssets("x86_64");
+  const binDir = h.toolBin();
+  assert.equal(readFileSync(join(binDir, "shellcheck"), "utf8"), `${expected.shellcheck}\n`);
+  assert.equal(readFileSync(join(binDir, "actionlint"), "utf8"), `${expected.actionlint}\n`);
+  assert.equal(readlinkSync(join(binDir, "ruff")), join(h.bin, "ruff"));
 });
 
 for (const [label, options, pattern] of /** @type {const} */ ([

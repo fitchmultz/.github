@@ -76,6 +76,7 @@ fs.writeFileSync(path, fs.readFileSync(path, "utf8").replace(/^\\* /gm, "- ").re
     ].join("\n"),
   );
   const notes = rawChangelog(f);
+  assert.ok(notes.endsWith("\n"));
   assert.doesNotMatch(notes, /\r/);
   assert.match(readFileSync(join(f.source, "CHANGELOG.md"), "utf8"), /\r\n/);
   const block =

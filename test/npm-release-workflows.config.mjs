@@ -85,9 +85,19 @@ await test("prepare isolates draft access and uses workflow-owned runner scripts
   );
   assert.equal(checkouts[0]?.["ref"], workflowSha);
 
-  const native = findStep(prepareSteps, "name", "Install native offline prerequisites");
-  assert.match(string(native["run"]), /bash automation\/scripts\/setup-linux-dns\.sh/);
-  assert.match(string(native["run"]), /bash automation\/scripts\/apt-install\.sh\b/);
+  const nativeRun = string(
+    findStep(prepareSteps, "name", "Install native offline prerequisites")["run"],
+  );
+  assert.match(nativeRun, /bash automation\/scripts\/setup-linux-dns\.sh/);
+  const aptLine = nativeRun
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => /^bash automation\/scripts\/apt-install\.sh\b/.test(line));
+  assert.ok(aptLine !== undefined, "Missing workflow-owned apt-install.sh invocation");
+  const aptPackages = new Set(aptLine.split(/\s+/).slice(2));
+  for (const pkg of ["fd-find", "ripgrep", "zstd", "attr"]) {
+    assert.ok(aptPackages.has(pkg), `Missing offline prerequisite: ${pkg}`);
+  }
 });
 
 await test("automation input asserts identity before checkout and remains optional for existing callers", () => {
@@ -491,7 +501,7 @@ fi
       assert.equal(readFileSync(npmLog, "utf8"), "");
     }
 
-    for (const invalid of ["", "pnpm@9.0.0", "npm@01.2.3"]) {
+    for (const invalid of [null, "", "npm@11.8.x", "pnpm@9.0.0", "npm@01.2.3"]) {
       const failed = runPin({ packageManager: invalid });
       assert.equal(failed.status, 1, `expected failure for ${JSON.stringify(invalid)}`);
       assert.match(failed.stderr, /Invalid packageManager:/);

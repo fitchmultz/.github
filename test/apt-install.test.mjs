@@ -49,23 +49,34 @@ for (const [name, installFailures, updateFailure, status, operations] of /** @ty
 
 await test("does not touch APT when all requested packages are installed, including duplicates", (t) => {
   const h = aptSandbox(t, { rooted: false, systemd: true });
-  h.dpkgQuery("printf '%s\\n' 'install ok installed' 'install ok installed'");
+  h.dpkgQuery(
+    `[[ "$#" -eq 6 && "$1" == "-W" && "$2" == '-f=\${Status}\\n' && "$3" == "--" ]]
+[[ "$4 $5 $6" == "fd-find ripgrep fd-find" ]]
+printf '%s\\n' 'install ok installed' 'install ok installed'`,
+  );
   const result = h.run("fd-find", "ripgrep", "fd-find");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(h.events(), []);
 });
 
 for (const [name, probe] of /** @type {const} */ ([
-  ["a package is missing", "exit 1"],
-  ["a package only has configuration files", "echo 'deinstall ok config-files'"],
+  ["the second package is missing", "echo 'install ok installed'; exit 1"],
+  [
+    "the second package only has configuration files",
+    "printf '%s\\n' 'install ok installed' 'deinstall ok config-files'",
+  ],
   ["the status query returns no package records", ":"],
 ])) {
   await test(`installs when ${name}`, (t) => {
     const h = aptSandbox(t, { rooted: false });
-    h.dpkgQuery(probe);
-    const result = h.run("zstd");
+    h.dpkgQuery(`case "\${*:4}" in
+  fd-find) echo 'install ok installed' ;;
+  "fd-find zstd") ${probe} ;;
+  *) exit 99 ;;
+esac`);
+    const result = h.run("fd-find", "zstd");
     assert.equal(result.status, 0, result.stderr);
-    assert.ok(h.events().includes("install -y zstd"));
+    assert.ok(h.events().includes("install -y fd-find zstd"));
   });
 }
 

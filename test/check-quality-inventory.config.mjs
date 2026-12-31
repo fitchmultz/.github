@@ -70,10 +70,15 @@ await test("caller checks preserve nested lint/format configs and exclude nested
   run(0, "lint");
   run(0, "format:check");
 
-  write("index.mjs", "debugger;\nexport const value = 'root';\n");
-  assert.match(run(1, "lint").log, /no-debugger/);
+  write("packages/child/.oxlintrc.jsonc", '{"extends":["../../.oxlintrc.jsonc"]}\n');
+  write("root.mjs", "debugger;\nexport const value = 'root';\n");
+  const lint = run(1, "lint").log;
+  assert.match(lint, /no-debugger/);
+  assert.match(lint, /root\.mjs/);
+  assert.match(lint, /packages\/child\/index\.mjs/);
+  assert.doesNotMatch(lint, /nested\/index\.mjs/);
   const format = run(1, "format:check").log;
-  assert.match(format, /index\.mjs/);
+  assert.match(format, /root\.mjs/);
   assert.doesNotMatch(format, /packages\/child\/index\.mjs|nested\/index\.mjs/);
 });
 

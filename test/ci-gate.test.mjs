@@ -75,3 +75,17 @@ await test("an invalid or missing scope selection cannot pass even with green jo
     noDecision(ci(["check"], { ...successful, ...overrides }));
   }
 });
+
+await test("invalid CLI invocations fail with no side effects even with green jobs", (t) => {
+  const ci = ciCommand(tempDir(t));
+  for (const args of [
+    ["qualify"],
+    ["check", "--event", "push"],
+    ["scope", "--event", "schedule"],
+  ]) {
+    const rejected = ci(args, successful);
+    noDecision(rejected);
+    assert.equal(rejected.stdout, "");
+    assert.notEqual(rejected.stderr, "");
+  }
+});

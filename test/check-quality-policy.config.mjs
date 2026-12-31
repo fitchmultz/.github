@@ -155,8 +155,8 @@ await test("automation check rejects weakened compiler options and unrooted sour
   );
 });
 
-await test("caller check rejects strict-family overrides and unchecked JS/declaration files", (t) => {
-  const { project, run, write } = qualityCheckout(t);
+await test("caller check rejects strict-family overrides, inherited/referenced strict:false, and unchecked files", (t) => {
+  const { json, project, solution, run, write } = qualityCheckout(t);
   const strictFamily = [
     "noImplicitAny",
     "strictNullChecks",
@@ -174,6 +174,19 @@ await test("caller check rejects strict-family overrides and unchecked JS/declar
     Object.fromEntries(strictFamily.map((option) => [option, false])),
   );
   write("strict/index.ts", "export const value: number = 1;\n");
+
+  json("base.json", { compilerOptions: { ...strictCompilerOptions, strict: false } });
+  json("inherited/tsconfig.json", { extends: "../base.json", files: ["index.ts"] });
+  write("inherited/index.ts", "export const value: number = 1;\n");
+
+  json("strict-base.json", { compilerOptions: strictCompilerOptions });
+  solution("./extra.json");
+  json("extra.json", {
+    extends: "./strict-base.json",
+    compilerOptions: { composite: true, outDir: "build", strict: false },
+    files: ["extra/index.ts"],
+  });
+  write("extra/index.ts", "export const value: number = 1;\n");
 
   project("nocheck/tsconfig.json", ["index.ts"], { noCheck: true });
   write("nocheck/index.ts", "export const value: number = 1;\n");
@@ -210,6 +223,8 @@ await test("caller check rejects strict-family overrides and unchecked JS/declar
   for (const option of strictFamily) {
     assert.ok(log.includes(option), `expected ${option} in:\n${log}`);
   }
+  assert.match(log, /^inherited\/tsconfig\.json: must enable strict$/m);
+  assert.match(log, /^extra\.json: must enable strict$/m);
   assert.match(log, /nocheck\/tsconfig\.json skips type checking: nocheck\/index\.ts/);
   assert.match(log, /no-checkjs\/tsconfig\.json skips type checking: no-checkjs\/helper\.mjs/);
   assert.match(log, /no-allowjs\/tsconfig\.json skips type checking: no-allowjs\/helper\.mjs/);

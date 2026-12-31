@@ -19,6 +19,12 @@ const escapingDeclarations = [
     specifier: "../../telemetry/dist/index.js",
   },
   {
+    kind: "source-phase import",
+    file: "dist/source.d.mts",
+    declaration: 'import source binary from "../../other/module.wasm";\nexport { binary };',
+    specifier: "../../other/module.wasm",
+  },
+  {
     kind: "type import in a CommonJS declaration",
     file: "dist/consumer.d.cts",
     declaration: 'import type { Value } from "../../other/src/index.ts";\nexport { Value };',
@@ -45,9 +51,9 @@ const escapingDeclarations = [
     specifier: "../../telemetry/dist",
   },
   {
-    kind: "target normalizing to the parent directory",
+    kind: "commented import type normalizing to the parent directory",
     file: "dist/parent.d.ts",
-    declaration: 'export type Parent = import("../..").Parent;',
+    declaration: 'export type Parent = import /* generated */ ("../..").Parent;',
     specifier: "../..",
   },
   {

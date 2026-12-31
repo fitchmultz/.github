@@ -1,30 +1,7 @@
-import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { writeTool } from "./shell-tools.mjs";
 import { readLines, shellSandbox } from "./shell-sandbox.mjs";
-
-/** @returns {{ shellcheck: string, actionlint: string, ruff: string, ty: string }} */
-export function pinnedToolVersions() {
-  const source = readFileSync(
-    fileURLToPath(new URL("../../scripts/install-baseline-tools.sh", import.meta.url)),
-    "utf8",
-  );
-  /** @param {"shellcheck" | "actionlint" | "ruff" | "ty"} tool */
-  const read = (tool) => {
-    const match = new RegExp(`^\\s*${tool}_version=(\\S+)$`, "m").exec(source);
-    const version = match?.[1];
-    assert.ok(version !== undefined, `missing ${tool}_version in install-baseline-tools.sh`);
-    return version;
-  };
-  return {
-    shellcheck: read("shellcheck"),
-    actionlint: read("actionlint"),
-    ruff: read("ruff"),
-    ty: read("ty"),
-  };
-}
+import { writeTool } from "./shell-tools.mjs";
 
 /**
  * @param {import("node:test").TestContext} t
@@ -62,7 +39,7 @@ echo "$url" >> "${downloads}"
 if [[ "$archive" == actionlint.tar.gz ]]; then
   ${failure === "download" ? "echo 'curl: download failed' >&2; exit 22" : ":"}
 fi
-printf 'archive:%s\\n' "$archive" > "$archive"`,
+printf '%s\\n' "$url" > "$archive"`,
   );
 
   writeTool(
@@ -74,8 +51,9 @@ read -r checksum archive
 if [[ "$archive" == actionlint.tar.gz ]]; then
   ${failure === "checksum" ? "echo 'actionlint.tar.gz: FAILED' >&2; exit 1" : ":"}
 fi
-touch "${verified}/$archive"`,
+printf '%s\\n' "$checksum" > "${verified}/$archive"`,
   );
+
   writeTool(
     bin,
     "tar",
@@ -85,7 +63,7 @@ if [[ "$2" == actionlint.tar.gz ]]; then
 fi
 member="\${@: -1}"
 mkdir -p "$(dirname -- "$member")"
-printf '#!/usr/bin/env bash\\necho downloaded-%s\\n' "\${member##*/}" > "$member"
+printf '%s %s %s\\n' "$(< "$2")" "$(< "${verified}/$2")" "$member" > "$member"
 chmod 0755 "$member"`,
   );
 

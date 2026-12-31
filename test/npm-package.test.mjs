@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
+import timers from "node:timers/promises";
 import { hostIdentity } from "../scripts/hosts.mjs";
 import { writeJson } from "../scripts/json-io.mjs";
 import {
@@ -58,7 +59,7 @@ await test("packResult validates report shape, safe basenames, and case-insensit
   for (const change of [{ files: {} }, { integrity: 1 }]) {
     assert.throws(() => packResult([{ ...packRecord, ...change }]));
   }
-  for (const filename of ["", "..", "nested/path.tgz", "nested\\path.tgz", "invalid\0.tgz"]) {
+  for (const filename of ["", ".", "..", "nested/path.tgz", "nested\\path.tgz", "invalid\0.tgz"]) {
     assert.throws(() => packResult([{ ...packRecord, filename }]), /tarball basename/);
   }
   for (const path of [
@@ -273,10 +274,17 @@ await test("publishedTarball validates HTTPS and SRI before fetching, verifies b
   const bytes = Buffer.from("published tarball bytes");
   const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
   const tarball = "https://example.invalid/fixture.tgz";
-  const fetch = t.mock.method(globalThis, "fetch", async (/** @type {string} */ url) => {
-    assert.equal(url, tarball);
-    return new Response(bytes);
-  });
+  const timeout = t.mock.method(AbortSignal, "timeout");
+  const fetch = t.mock.method(
+    globalThis,
+    "fetch",
+    async (/** @type {string} */ url, /** @type {RequestInit} */ options) => {
+      assert.equal(url, tarball);
+      const deadline = timeout.mock.calls.find(({ result }) => result === options.signal);
+      assert.equal(deadline?.arguments[0], 60_000);
+      return new Response(bytes);
+    },
+  );
   for (const invalid of ["sha512-abc", "sha256-abc", `${integrity}\n`]) {
     await assert.rejects(
       publishedTarball({ dist: { tarball, integrity: invalid } }, output),
@@ -293,6 +301,8 @@ await test("publishedTarball validates HTTPS and SRI before fetching, verifies b
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(existsSync(output), false);
 
+  t.mock.method(timers, "setTimeout", async () => undefined);
+  fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
   const file = await publishedTarball({ dist: { tarball, integrity } }, output);
   assert.deepEqual(readFileSync(file), bytes);
 

@@ -19,59 +19,75 @@ await test("will not open a symlinked dpkg lock", (t) => {
   assert.deepEqual(h.events(), []);
 });
 
-await test("waits for a real dpkg lock before starting apt-get", { timeout: 10_000 }, async (t) => {
-  const h = aptSandbox(t, { realLocks: true });
-  const lock = join(h.fs, "var/lib/dpkg/lock-frontend");
-  const holder = spawn(
-    "python3",
-    [
-      "-c",
-      `import fcntl, sys
-with open(sys.argv[1], "a") as lock:
-    fcntl.lockf(lock, fcntl.LOCK_EX)
+await test(
+  "waits for a real dpkg lock before repairing hosted sources and starting apt-get",
+  { timeout: 10_000 },
+  async (t) => {
+    const h = aptSandbox(t, { hosted: true, realLocks: true });
+    writeFileSync(h.ubuntuSource, "");
+    const listsLock = join(h.fs, "var/lib/apt/lists/lock");
+    const dpkgLock = join(h.fs, "var/lib/dpkg/lock-frontend");
+    const holder = spawn(
+      "python3",
+      [
+        "-c",
+        `import fcntl, sys
+with open(sys.argv[1], "a") as dpkg:
+    fcntl.lockf(dpkg, fcntl.LOCK_EX)
     print("ready", file=sys.stderr, flush=True)
-    sys.stdin.read(1)`,
-      lock,
-    ],
-    { env: h.env, stdio: "pipe" },
-  );
-  const holderExited = shellExit(holder);
-  const readyLines = createInterface({ input: holder.stderr });
-  t.after(() => {
-    readyLines.close();
-    holder.stdin.end();
-    if (holder.exitCode === null && holder.signalCode === null) {
-      holder.kill("SIGKILL");
+    sys.stdin.read(1)
+    with open(sys.argv[2], "r+") as lists:
+        try:
+            fcntl.lockf(lists, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            pass
+        else:
+            sys.exit("APT lists lock was not held")`,
+        dpkgLock,
+        listsLock,
+      ],
+      { env: h.env, stdio: "pipe" },
+    );
+    const holderExited = shellExit(holder);
+    const readyLines = createInterface({ input: holder.stderr });
+    t.after(() => {
+      readyLines.close();
+      holder.stdin.end();
+      if (holder.exitCode === null && holder.signalCode === null) {
+        holder.kill("SIGKILL");
+      }
+    });
+    let ready = false;
+    for await (const line of readyLines) {
+      assert.equal(line, "ready");
+      ready = true;
+      break;
     }
-  });
-  let ready = false;
-  for await (const line of readyLines) {
-    assert.equal(line, "ready");
-    ready = true;
-    break;
-  }
-  assert.ok(ready, "lock holder exited before acquiring the lock");
+    assert.ok(ready, "lock holder exited before acquiring the lock");
 
-  const script = h.spawnRun("zstd");
-  const completed = shellExit(script);
-  const stderr = createInterface({ input: script.stderr });
-  t.after(() => {
-    stderr.close();
-    if (script.exitCode === null && script.signalCode === null) {
-      script.kill("SIGKILL");
+    const script = h.spawnRun("zstd");
+    const completed = shellExit(script);
+    const stderr = createInterface({ input: script.stderr });
+    t.after(() => {
+      stderr.close();
+      if (script.exitCode === null && script.signalCode === null) {
+        script.kill("SIGKILL");
+      }
+    });
+    for await (const line of stderr) {
+      assert.equal(line, `Waiting for APT/dpkg lock: ${dpkgLock}`);
+      assert.equal(readFileSync(h.ubuntuSource, "utf8"), "");
+      assert.deepEqual(h.events(), []);
+      holder.stdin.end();
+      assert.deepEqual(await holderExited, { code: 0, signal: null });
+      assert.deepEqual(await completed, { code: 0, signal: null });
+      assert.match(readFileSync(h.ubuntuSource, "utf8"), /archive\.ubuntu\.com/);
+      assert.deepEqual(h.events(), ["install -y zstd"]);
+      return;
     }
-  });
-  for await (const line of stderr) {
-    assert.equal(line, `Waiting for APT/dpkg lock: ${lock}`);
-    assert.deepEqual(h.events(), []);
-    holder.stdin.end();
-    assert.deepEqual(await holderExited, { code: 0, signal: null });
-    assert.deepEqual(await completed, { code: 0, signal: null });
-    assert.deepEqual(h.events(), ["install -y zstd"]);
-    return;
-  }
-  assert.fail("APT exited without waiting for the held dpkg lock");
-});
+    assert.fail("APT exited without waiting for the held dpkg lock");
+  },
+);
 
 await test("handles EACCES as a busy lock rather than rejecting the install", (t) => {
   const h = aptSandbox(t, { realLocks: true });
