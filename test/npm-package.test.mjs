@@ -190,6 +190,8 @@ await test("buildPackage validates .npmrc and runs the required build and instal
     ["userinfo-opaque", "registry=https://abc123@example.invalid/npm\n"],
     ["auth-token", "_authToken=fixture\n"],
     ["password", "password=fixture\n"],
+    ["client-certificate", "certfile=client.pem\n"],
+    ["uppercase-token", "TOKEN=fixture\n"],
   ])) {
     writeFileSync(npmrc, content);
     await assert.rejects(
@@ -206,6 +208,8 @@ await test("buildPackage validates .npmrc and runs the required build and instal
   );
   rmSync(npmrc);
   mkdirSync(npmrc);
+  // Git omits empty directories when staging the build.
+  writeFileSync(join(npmrc, "nested"), "");
   await assert.rejects(
     () => buildPackage(source, join(root, "directory"), host, env),
     /must be a regular file/,
