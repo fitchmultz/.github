@@ -1,0 +1,21 @@
+[environment]
+python-version = "3.12"
+
+[analysis]
+respect-type-ignore-comments = false
+
+# Python v1.6 starter rules. The baseline treats warnings as errors.
+[rules]
+blanket-ignore-comment = "error"
+division-by-zero = "error"
+disjoint-cast = "error"
+missing-type-argument = "error"
+non-exhaustive-match = "error"
+possibly-unresolved-reference = "error"
+redundant-cast = "warn"
+renamed-rule-in-ignore-comment = "warn"
+unsound-return = "error"
+unsound-yield = "error"
+unused-coroutine = "error"
+unused-ignore-comment = "warn"
+unsound-assignment = "ignore"
