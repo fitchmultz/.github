@@ -156,13 +156,17 @@ await test("a local output cannot replace the only shared plan in a release work
   const prepare = { uses: `${workflows}/npm-release-prepare.yml@${sha}` };
   const checkout = {
     uses: `actions/checkout@${other}`,
-    with: { repository: "fitchmultz/.github", ref: "${{ needs.plan.outputs.automation-ref }}" },
+    with: {
+      path: "automation",
+      repository: "fitchmultz/.github",
+      ref: "${{ needs.plan.outputs.automation-ref }}",
+    },
   };
   const jobs = { plan, prepare, qualification: { needs: "plan", steps: [checkout] } };
-  assert.throws(
-    () => checkRepositoryWorkflowPins([["release.yml", { jobs }]]),
-    /plan or host resolver/,
-  );
+  const check = () => checkRepositoryWorkflowPins([["release.yml", { jobs }]]);
+  assert.throws(check, /plan or host resolver/);
+  checkout.with.repository = "${{ github.repository_owner }}/.github";
+  assert.throws(check, /repository: fitchmultz\/\.github/);
 });
 
 await test("one release revision covers nested qualification, checkouts, and composite steps", () => {

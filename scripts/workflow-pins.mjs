@@ -371,7 +371,7 @@ function checkTransfer(job, sources, called, loc) {
   for (const inputs of checkoutInputs(job["steps"])) {
     if (isFirstPartyRepo(actionInput(inputs, "repository")?.value)) {
       checkOutput(actionInput(inputs, "ref")?.value);
-    } else if ((called || suppliers.length > 0) && isAutomationPath(inputs)) {
+    } else if (isAutomationCheckout(inputs, called || suppliers.length > 0)) {
       throw new Error(
         `${loc}: the automation checkout must specify repository: fitchmultz/.github`,
       );
@@ -379,12 +379,17 @@ function checkTransfer(job, sources, called, loc) {
   }
 }
 
-/** @param {unknown} inputs */
-function isAutomationPath(inputs) {
+/** @param {unknown} inputs @param {boolean} linked */
+function isAutomationCheckout(inputs, linked) {
   const path = actionInput(inputs, "path")?.value;
-  return (
-    typeof path === "string" && posix.normalize(path.trim()).replace(/\/$/, "") === "automation"
-  );
+  if (
+    typeof path !== "string" ||
+    posix.normalize(path.trim()).replace(/\/$/, "") !== "automation"
+  ) {
+    return false;
+  }
+  const ref = actionInput(inputs, "ref")?.value;
+  return linked || (typeof ref === "string" && automationRefExpr.test(ref.trim()));
 }
 
 // Literal pins are aligned by the collector; expressions must name the output checked above.
