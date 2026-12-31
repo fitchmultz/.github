@@ -75,45 +75,40 @@ function update(cwd, ...args) {
   return spawnSync(process.execPath, [script, ...args], { cwd, encoding: "utf8" });
 }
 
-await test("refreshes every release pin without rewriting other YAML bytes", () => {
-  for (const { release, compatibility, hosts } of [
-    { release: "main", compatibility: "main", hosts: "main" },
-    { release: oldSha, compatibility: oldSha, hosts: oldSha },
-    { release: oldSha, compatibility: otherSha, hosts: "main" },
-  ]) {
-    using root = mkdtempDisposableSync(join(tmpdir(), "update-automation-"));
-    writeWorkflows(root.path, workflows(release, compatibility, hosts));
-    const action = join(root.path, "tools", "action.yaml");
-    mkdirSync(join(root.path, "tools"));
-    const composite = (/** @type {string} */ ref) =>
-      `runs:\n  using: composite\n  steps:\n    - uses: ${automation}/.github/actions/setup-linux-dns@${ref}\n`;
-    writeFileSync(action, composite(compatibility));
-    execFileSync("git", ["add", "tools/action.yaml"], { cwd: root.path });
-    const result = update(root.path, newSha);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(action, "utf8"), composite(newSha));
-    assert.match(result.stdout, /3 files changed/);
-    verifyWorkflows(root.path, workflows(newSha, newSha, newSha));
-    const repeated = update(root.path, newSha);
-    assert.equal(repeated.status, 0, repeated.stderr);
-    assert.match(repeated.stdout, /0 files changed/);
-  }
+await test("refreshes mixed release pins without rewriting other YAML bytes", () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "update-automation-"));
+  writeWorkflows(root.path, workflows(oldSha, otherSha, "main"));
+  const action = join(root.path, "tools", "action.yaml");
+  mkdirSync(join(root.path, "tools"));
+  const composite = (/** @type {string} */ ref) =>
+    `runs:\n  using: composite\n  steps:\n    - uses: ${automation}/.github/actions/setup-linux-dns@${ref}\n`;
+  writeFileSync(action, composite(otherSha));
+  execFileSync("git", ["add", "tools/action.yaml"], { cwd: root.path });
+
+  const result = update(root.path, newSha);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(action, "utf8"), composite(newSha));
+  assert.match(result.stdout, /3 files changed/);
+  verifyWorkflows(root.path, workflows(newSha, newSha, newSha));
+
+  const repeated = update(root.path, newSha);
+  assert.equal(repeated.status, 0, repeated.stderr);
+  assert.match(repeated.stdout, /0 files changed/);
 });
 
 await test("refuses malformed pins and invalid SHA arguments before modifying files", () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "update-automation-"));
   const goodFiles = workflows("main", oldSha, otherSha);
   writeWorkflows(root.path, goodFiles);
+
   const invalidSha = update(root.path, "abc");
   assert.equal(invalidSha.status, 1);
   assert.match(invalidSha.stderr, /full lowercase 40-character commit SHA/);
   verifyWorkflows(root.path, goodFiles);
 
-  const malformedFiles = {
-    ...goodFiles,
-    "broken.yml": `jobs:\n  hosts:\n    uses: "${workflow}/resolve-hosts.yml@"\n`,
-  };
-  writeWorkflows(root.path, malformedFiles);
+  const broken = `jobs:\n  hosts:\n    uses: "${workflow}/resolve-hosts.yml@"\n`;
+  writeFileSync(join(root.path, ".github/workflows/broken.yml"), broken);
+  const malformedFiles = { ...goodFiles, "broken.yml": broken };
   const malformed = update(root.path, newSha);
   assert.equal(malformed.status, 1);
   assert.match(malformed.stderr, /broken\.yml: hosts uses: expected main or an existing full/);

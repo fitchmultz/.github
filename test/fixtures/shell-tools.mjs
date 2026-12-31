@@ -14,19 +14,6 @@ export function writeTool(binDir, name, body) {
 }
 
 /**
- * @param {import("node:stream").Readable} stream
- * @returns {Promise<string>}
- */
-export async function drainStream(stream) {
-  let text = "";
-  stream.setEncoding("utf8");
-  for await (const chunk of stream) {
-    text += String(chunk);
-  }
-  return text;
-}
-
-/**
  * @param {string} binDir
  * @param {string} [fallbackMv]
  * @returns {void}

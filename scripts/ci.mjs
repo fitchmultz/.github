@@ -11,7 +11,7 @@ scope compares immutable Git commits (the merge base for a PR), prints JSON,
 and writes fleet-required=true|false, fleet-repository=all|<repos>|"", and
 fleet-platforms=all|fleet-pr|linux to GITHUB_OUTPUT when set.
 Manual dispatch always requires the full fleet and needs no base/head.
-check requires SCOPE, HOSTS, TESTS and CONFIGURATION=success, plus an explicit
+check requires SCOPE, HOSTS, TESTS, NATIVE and CONFIGURATION=success, plus an explicit
 FLEET_REQUIRED=true|false. FLEET_REPOSITORY must be set: empty for false, or
 all or a comma-separated list of fitchmultz/<repo> for true. Each <repo> must
 contain one or more ASCII letters, digits, dots, underscores, or hyphens,
@@ -21,7 +21,7 @@ Both commands write their decision to GITHUB_STEP_SUMMARY when set.
 
 Examples:
   node scripts/ci.mjs scope --event push --base "$(git rev-parse HEAD^)" --head "$(git rev-parse HEAD)"
-  SCOPE=success HOSTS=success TESTS=success CONFIGURATION=success FLEET_REQUIRED=false FLEET_REPOSITORY="" FLEET=skipped node scripts/ci.mjs check
+  SCOPE=success HOSTS=success TESTS=success NATIVE=success CONFIGURATION=success FLEET_REQUIRED=false FLEET_REPOSITORY="" FLEET=skipped node scripts/ci.mjs check
 
 Exit codes: 0 = planned or checks passed; 1 = invalid input, Git failure or failed gate.
   -h, --help  Show this help`;
@@ -275,7 +275,7 @@ function targetFleet(files, fleetDiff, head) {
 }
 
 function requiredFleet() {
-  for (const name of ["SCOPE", "HOSTS", "TESTS", "CONFIGURATION"]) {
+  for (const name of ["SCOPE", "HOSTS", "TESTS", "NATIVE", "CONFIGURATION"]) {
     if (process.env[name] !== "success") {
       throw new Error(`${name} must succeed (received ${JSON.stringify(process.env[name])})`);
     }

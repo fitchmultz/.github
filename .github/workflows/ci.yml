@@ -54,16 +54,19 @@ jobs:
       fork-ref: ${{ inputs.fork-ref }}
 
   tests:
-    needs: hosts
-    # Keep unit coverage on Node 26 even during a partial Pi release.
-    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - &setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           check-latest: true
@@ -83,15 +86,25 @@ jobs:
           if [[ "$(npm --version)" != "${PM#npm@}" ]]; then
             npm_config_ignore_scripts=true npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
           fi
-      - run: npm ci --omit=dev --ignore-scripts --no-audit
-      - run: npm test
-      - if: needs.hosts.result == 'success' && needs.hosts.outputs.official-installer-sha256 != ''
+      - run: &runtime-deps npm ci --omit=dev --ignore-scripts --no-audit
+      - name: Run unit tests
+        run: node --test --test-shard=${{ matrix.shard }}/${{ strategy.job-total }} test/*.test.mjs
+
+  native:
+    needs: hosts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup-node
+      - run: *reviewed-npm
+      - run: *runtime-deps
+      - if: needs.hosts.outputs.official-installer-sha256 != ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .pi-official-installer-cache/official-installer.json
           key: official-installer-v1-${{ needs.hosts.outputs.official-version }}-${{ needs.hosts.outputs.official-installer-sha256 }}
       - name: Install this run's latest official host in an empty profile
-        if: needs.hosts.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           OFFICIAL_VERSION: ${{ needs.hosts.outputs.official-version }}
@@ -107,13 +120,12 @@ jobs:
           JS
       - name: Prove correct selection and seeded startup failures through the real CLI
         id: native
-        if: needs.hosts.result == 'success'
         env:
           PI_TEST_HOST: ${{ runner.temp }}/test-host
           PI_COMPAT_EVIDENCE_DIR: ${{ runner.temp }}/native-probes
         run: npm run test:native
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && needs.hosts.result == 'success' && steps.native.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
         with:
           name: automation-native-26
           path: ${{ runner.temp }}/native-probes
@@ -124,9 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
@@ -149,7 +159,7 @@ jobs:
       - run: npm run check:waivers
       - name: Test the quality policy and fork packing
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: node --test test/check-quality.test.mjs test/check-baseline.test.mjs test/pack-fork.test.mjs test/*.config.mjs
+        run: node --test test/*.config.mjs
 
   fleet:
     needs: [scope, hosts]
@@ -165,22 +175,17 @@ jobs:
 
   automation:
     if: ${{ !cancelled() }}
-    needs: [scope, hosts, tests, configuration, fleet]
+    needs: [scope, hosts, tests, native, configuration, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26'
-          check-latest: true
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - env:
           SCOPE: ${{ needs.scope.result }}
           HOSTS: ${{ needs.hosts.result }}
           TESTS: ${{ needs.tests.result }}
+          NATIVE: ${{ needs.native.result }}
           CONFIGURATION: ${{ needs.configuration.result }}
           FLEET_REQUIRED: ${{ needs.scope.outputs.fleet-required }}
           FLEET_REPOSITORY: ${{ needs.scope.outputs.fleet-repository }}

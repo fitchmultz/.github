@@ -10,6 +10,7 @@ Node 26 Active LTS is the primary target; Node 24 is best-effort with zero dedic
 npm ci --ignore-scripts
 npm rebuild re2
 npm test
+node --test test/*.config.mjs
 npm run check:renovate
 npm run check:size
 npm run check:waivers
@@ -46,7 +47,11 @@ node scripts/select-development-host.mjs --source /path/to/extension \
 
 ## CI scope
 
-`node scripts/ci.mjs scope` classifies changes on PRs and pushes so `Automation CI` runs only required fleet work while always running host resolution, Node 26 unit tests (plus `test:native` when `needs.hosts.result == 'success'`), and `configuration` (`npm run check:renovate`, `scripts/install-baseline-tools.sh`, `pnpm/action-setup`, `node scripts/check-baseline.mjs`, `npm run check:size`, `npm run check:waivers`, and the quality-policy, fork-packing, and workflow-config tests `test/check-quality.test.mjs`, `test/check-baseline.test.mjs`, `test/pack-fork.test.mjs`, and `test/*.config.mjs`):
+Automation CI runs the Node 26 unit suite in two parallel shards without development dependencies. `npm test` runs both sets locally. To reproduce one shard, use `node --test --test-shard=1/2 test/*.test.mjs` or `2/2`. Node assigns files to shards, so give each file its own fixtures and temporary directories.
+
+Tests that need the development toolchain belong in `test/*.config.mjs`. The configuration job runs them alongside the baseline, Renovate, size, and waiver checks. Only `test/*.native.mjs` needs the installed Pi host. That job starts after host resolution, independently of the unit shards. All three suites must pass.
+
+`node scripts/ci.mjs scope` selects fleet work for PRs and pushes:
 
 - **Skip fleet (`fleet-required=false`):** Docs (`AGENTS.md`, `README.md`, `docs/`, `.github/readme/`), Renovate configs, `.gitignore`, `.github/workflows/baseline.yml`, repo lint/format/TS configs and quality or baseline scripts, release-only tooling (including `scripts/npm-registry-visibility.mjs`), canary reporting, `test/`, and `fleet.json` edits that only remove entries or toggle `releaseQualification`.
 - **Targeted fleet:** Adding a `fleet.json` entry or changing any field on an entry other than `releaseQualification` runs only those `fitchmultz/<repo>` entries (removals and `releaseQualification` toggles skip the fleet); editing only `.github/workflows/ci.yml` or `scripts/ci.mjs` runs `fitchmultz/pi-fitch-kit` to exercise the `scope -> fleet -> automation` handoff (falling back to `all` if `pi-fitch-kit` is missing or unreadable in `fleet.json`).

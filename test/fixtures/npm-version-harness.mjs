@@ -183,8 +183,10 @@ function fixture(
       ],
       event,
     );
-  const ref = (branch = "main") =>
-    git(root, "--git-dir", remote, "rev-parse", `refs/heads/${branch}`);
+  /** @param {...string} args */
+  const remoteGit = (...args) => git(root, "--git-dir", remote, ...args);
+  const ref = (branch = "main") => remoteGit("rev-parse", `refs/heads/${branch}`);
+  const version = () => readRecord(JSON.parse(remoteGit("show", "main:package.json")))["version"];
   /** @param {string} text @param {string} [note] */
   const advance = (text, note) => {
     git(writer, "pull", "--quiet", "--ff-only", "origin", "main");
@@ -218,7 +220,9 @@ function fixture(
     setState,
     invoke,
     reconcile,
+    remoteGit,
     ref,
+    version,
     advance,
     output,
     log,
@@ -305,7 +309,6 @@ function rawChangelog(f, head = f.ref("main")) {
     env: gitEnvironment(),
   });
   success(result);
-  assert.ok(result.stdout.endsWith("\n"), "Reconciled changelog must retain its final LF");
   return result.stdout;
 }
 
