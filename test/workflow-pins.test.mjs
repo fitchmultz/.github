@@ -163,9 +163,19 @@ await test("a local output cannot replace the only shared plan in a release work
     },
   };
   const jobs = { plan, prepare, qualification: { needs: "plan", steps: [checkout] } };
+  const tools = {
+    ...checkout,
+    with: { path: "automation", repository: "other/tools", ref: "main" },
+  };
+  const unrelated = { needs: "prepare", steps: [tools] };
+  checkRepositoryWorkflowPins([["release.yml", { jobs: { plan, prepare, unrelated } }]]);
   const check = () => checkRepositoryWorkflowPins([["release.yml", { jobs }]]);
   assert.throws(check, /plan or host resolver/);
   checkout.with.repository = "${{ github.repository_owner }}/.github";
+  assert.throws(check, /repository: fitchmultz\/\.github/);
+  checkout.with.ref = "${{ needs.plan.outputs['automation-ref'] }}";
+  assert.throws(check, /repository: fitchmultz\/\.github/);
+  checkout.with.ref = "main";
   assert.throws(check, /repository: fitchmultz\/\.github/);
 });
 

@@ -329,16 +329,24 @@ function collectJobRefs(file, id, job, refs) {
 /** @param {Record<string, unknown>} jobs */
 function automationSources(jobs) {
   /** @type {string[]} */
-  const sources = [];
+  const trusted = [];
+  /** @type {string[]} */
+  const declared = [];
   for (const [id, job] of Object.entries(jobs)) {
-    if (isRecord(job) && typeof job["uses"] === "string") {
+    if (!isRecord(job)) {
+      continue;
+    }
+    if (actionInput(job["outputs"], "automation-ref") !== null) {
+      declared.push(id);
+    }
+    if (typeof job["uses"] === "string") {
       const name = firstPartyWorkflow.exec(job["uses"])?.[1];
       if (name !== undefined && /^(?:npm-release-plan|resolve-hosts)\.ya?ml$/.test(name)) {
-        sources.push(id);
+        trusted.push(id);
       }
     }
   }
-  return sources;
+  return { trusted, declared };
 }
 
 /** @param {unknown} steps */
@@ -350,11 +358,13 @@ function* checkoutInputs(steps) {
   }
 }
 
-/** @param {Record<string, unknown>} job @param {string[]} sources @param {boolean} called @param {string} loc */
+/** @param {Record<string, unknown>} job @param {ReturnType<typeof automationSources>} sources @param {boolean} called @param {string} loc */
 function checkTransfer(job, sources, called, loc) {
   const needs = job["needs"];
   const deps = Array.isArray(needs) ? needs : [needs];
-  const suppliers = sources.filter((id) => deps.includes(id));
+  const suppliers = sources.trusted.filter((id) => deps.includes(id));
+  // Local outputs identify a consumer, but only the shared workflows can supply a revision.
+  const linked = called || suppliers.length > 0 || sources.declared.some((id) => deps.includes(id));
   /** @param {unknown} ref */
   function checkOutput(ref) {
     const source = typeof ref === "string" ? automationRefExpr.exec(ref.trim())?.[1] : undefined;
@@ -371,7 +381,7 @@ function checkTransfer(job, sources, called, loc) {
   for (const inputs of checkoutInputs(job["steps"])) {
     if (isFirstPartyRepo(actionInput(inputs, "repository")?.value)) {
       checkOutput(actionInput(inputs, "ref")?.value);
-    } else if (isAutomationCheckout(inputs, called || suppliers.length > 0)) {
+    } else if (isAutomationCheckout(inputs, linked)) {
       throw new Error(
         `${loc}: the automation checkout must specify repository: fitchmultz/.github`,
       );
@@ -389,7 +399,12 @@ function isAutomationCheckout(inputs, linked) {
     return false;
   }
   const ref = actionInput(inputs, "ref")?.value;
-  return linked || (typeof ref === "string" && automationRefExpr.test(ref.trim()));
+  return (
+    linked ||
+    (typeof ref === "string" &&
+      ref.includes("${{") &&
+      /(?<![\w-])automation-ref(?![\w-])/i.test(ref))
+  );
 }
 
 // Literal pins are aligned by the collector; expressions must name the output checked above.
@@ -415,7 +430,7 @@ function checkReleaseTransfers(workflows, releases) {
       continue;
     }
     const sources = automationSources(jobs);
-    if (sources.length === 0 && !releases.has(file)) {
+    if (sources.trusted.length === 0 && !releases.has(file)) {
       continue;
     }
     for (const [id, raw] of Object.entries(jobs)) {
