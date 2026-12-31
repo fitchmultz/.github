@@ -16,12 +16,9 @@ function tagObjects(responses, tag, sourceRef, fault) {
   const gitObject = (url, object) => responses.set(url, JSON.stringify({ object }));
   if (fault === "malformed tag SHA") {
     gitObject(ref, { type: "tag", sha: "../unexpected" });
-  } else if (fault === "annotated tag" || fault === "chained tags" || fault === "tag cycle") {
+  } else if (fault === "chained tags" || fault === "tag cycle") {
     gitObject(ref, annotation);
-    gitObject(
-      `${api}/git/tags/${firstTag}`,
-      fault === "annotated tag" ? commit : { type: "tag", sha: secondTag },
-    );
+    gitObject(`${api}/git/tags/${firstTag}`, { type: "tag", sha: secondTag });
     gitObject(`${api}/git/tags/${secondTag}`, fault === "tag cycle" ? annotation : commit);
   } else {
     gitObject(ref, commit);

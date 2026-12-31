@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { once } from "node:events";
-import { mkdtempDisposableSync, readFileSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect } from "node:net";
@@ -9,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { spawnCapture } from "../scripts/process.mjs";
+import { createTlsCert, listen } from "./fixtures/http.mjs";
 
 const origin = "origin.proxy-fixture.invalid";
 const target = "target.proxy-fixture.invalid";
@@ -22,211 +21,221 @@ import { mock } from "node:test";
 import timers from "node:timers/promises";
 import { releaseFetch } from ${JSON.stringify(new URL("../scripts/release-fetch.mjs", import.meta.url).href)};
 
-const [start, expected] = process.argv.slice(1);
-const origin = new URL(start).hostname;
+const [base, stepsJson] = process.argv.slice(1);
+const origin = new URL(base).hostname;
 const lookup = dns.lookup;
 mock.method(dns, "lookup", (hostname, options, callback) => {
   lookup(hostname === origin ? "127.0.0.1" : hostname, options, callback);
 });
 mock.method(timers, "setTimeout", async () => {});
+
+const makePin = () =>
+  mock.fn(async (hostname, options) => {
+    assert.equal(hostname, ${JSON.stringify(target)});
+    assert.equal(options.all, true);
+    return [{ address: "8.8.8.8" }, { address: "127.0.0.1" }];
+  });
+const defaultPin = makePin();
+mock.method(dns.promises, "lookup", defaultPin);
 syncBuiltinESMExports();
 
-const pin = mock.fn(async (hostname, options) => {
-  assert.equal(hostname, ${JSON.stringify(target)});
-  assert.equal(options.all, true);
-  return [{ address: "8.8.8.8" }, { address: "127.0.0.1" }];
-});
-if (expected === "default lookup") {
-  mock.method(dns.promises, "lookup", pin);
-  syncBuiltinESMExports();
-}
-const response = releaseFetch("GitHub", start, {
-  attemptTimeoutMs: 3000,
-  headers: { Authorization: "origin-only", Cookie: "origin-only" },
-  ...(expected === "custom lookup" ? { lookup: pin } : {}),
-});
-if (expected === "proxied") {
-  assert.equal(await (await response).text(), "release asset");
-} else {
-  await assert.rejects(response, expected === "downgrade" ? /downgrade HTTPS to HTTP/ : /local address/);
-  assert.equal(pin.mock.callCount(), expected.endsWith(" lookup") ? 1 : 0);
+for (const step of JSON.parse(stepsJson)) {
+  if (step.env) {
+    for (const [key, value] of Object.entries(step.env)) {
+      if (value === null) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+  defaultPin.mock.resetCalls();
+  const customPin = makePin();
+  const start = new URL("/installer", base);
+  start.searchParams.set("to", step.redirect ?? "https://${target}/asset");
+  const response = releaseFetch("GitHub", start, {
+    attemptTimeoutMs: 3000,
+    headers: { Authorization: "origin-only", Cookie: "origin-only" },
+    ...(step.mode === "custom lookup" ? { lookup: customPin } : {}),
+  });
+  if (step.mode === "proxied") {
+    assert.equal(await (await response).text(), "release asset");
+    assert.equal(defaultPin.mock.callCount(), 0);
+  } else {
+    await assert.rejects(
+      response,
+      step.mode === "downgrade" ? /downgrade HTTPS to HTTP/ : /local address/,
+    );
+    assert.equal(defaultPin.mock.callCount(), step.mode === "default lookup" ? 1 : 0);
+    assert.equal(customPin.mock.callCount(), step.mode === "custom lookup" ? 1 : 0);
+  }
 }
 `;
 
-/** @param {import("node:http").Server | import("node:https").Server} server */
-async function listen(server) {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address !== null && typeof address !== "string");
-  return address.port;
-}
-
 await test("releaseFetch respects the native fetch proxy on each HTTPS redirect hop", async (t) => {
   using certs = mkdtempDisposableSync(join(tmpdir(), "pi-release-fetch-"));
-  const key = join(certs.path, "key.pem");
-  const cert = join(certs.path, "cert.pem");
-  execFileSync(
-    "openssl",
-    [
-      "req",
-      "-x509",
-      "-newkey",
-      "rsa:2048",
-      "-nodes",
-      "-days",
-      "1",
-      "-subj",
-      "/CN=*.proxy-fixture.invalid",
-      "-addext",
-      "subjectAltName=DNS:*.proxy-fixture.invalid",
-      "-keyout",
-      key,
-      "-out",
-      cert,
-    ],
-    { stdio: "pipe" },
+  const { certPath, key, cert } = createTlsCert(
+    certs.path,
+    "*.proxy-fixture.invalid",
+    "DNS:*.proxy-fixture.invalid",
   );
 
-  let location = "";
-  /** @type {import("node:http").IncomingHttpHeaders[]} */
+  /** @type {{ pathname: string, headers: import("node:http").IncomingHttpHeaders }[]} */
   const requests = [];
-  const upstream = createHttpsServer(
-    { key: readFileSync(key), cert: readFileSync(cert) },
-    (incoming, outgoing) => {
-      requests.push(incoming.headers);
-      if (incoming.url === "/installer") {
-        outgoing.writeHead(302, { Location: location }).end();
-      } else {
-        outgoing.end("release asset");
-      }
-    },
-  );
-  const proxy = createServer();
-  t.after(() => {
-    proxy.closeAllConnections();
-    proxy.close();
-    upstream.closeAllConnections();
-    upstream.close();
+  const upstream = createHttpsServer({ key, cert }, (incoming, outgoing) => {
+    const url = new URL(incoming.url ?? "/", "https://upstream.invalid");
+    requests.push({ pathname: url.pathname, headers: incoming.headers });
+    if (url.pathname === "/installer") {
+      const location = url.searchParams.get("to");
+      assert.ok(location !== null);
+      outgoing.writeHead(302, { Location: location, Connection: "close" }).end();
+    } else {
+      outgoing.writeHead(200, { Connection: "close" }).end("release asset");
+    }
   });
-  const originPort = await listen(upstream);
+  const originPort = await listen(t, upstream);
+
+  /** @type {Set<import("node:stream").Duplex>} */
+  const upgradedSockets = new Set();
+  t.after(() => {
+    for (const socket of upgradedSockets) {
+      socket.destroy();
+    }
+  });
+  const proxy = createServer();
   /** @type {(string | undefined)[]} */
   const tunnels = [];
   proxy.on("connect", (incoming, socket, head) => {
     tunnels.push(incoming.url);
+    upgradedSockets.add(socket);
     const upstreamSocket = connect(originPort, "127.0.0.1", () => {
       socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       upstreamSocket.write(head);
       socket.pipe(upstreamSocket).pipe(socket);
     });
+    upgradedSockets.add(upstreamSocket);
+    const cleanup = () => {
+      upgradedSockets.delete(socket);
+      upgradedSockets.delete(upstreamSocket);
+    };
     socket.on("error", () => upstreamSocket.destroy());
-    socket.on("close", () => upstreamSocket.destroy());
+    socket.on("close", () => {
+      upstreamSocket.destroy();
+      cleanup();
+    });
     upstreamSocket.on("error", () => socket.destroy());
+    upstreamSocket.on("close", cleanup);
   });
-  const proxyUrl = `http://127.0.0.1:${await listen(proxy)}`;
+  const proxyUrl = `http://127.0.0.1:${await listen(t, proxy)}`;
+  const baseUrl = `https://${origin}:${originPort}`;
   const baseEnv = {
     PATH: process.env["PATH"],
-    NODE_EXTRA_CA_CERTS: cert,
+    NODE_EXTRA_CA_CERTS: certPath,
     NODE_USE_ENV_PROXY: "1",
     http_proxy: proxyUrl,
     https_proxy: proxyUrl,
   };
 
   /**
-   * @param {string} name
-   * @param {string} result
-   * @param {NodeJS.ProcessEnv} [env]
-   * @param {{ redirect?: string, flags?: string[], directOrigin?: boolean }} [options]
+   * @typedef {{
+   *   mode: "proxied" | "literal" | "downgrade" | "default lookup" | "custom lookup",
+   *   redirect?: string,
+   *   directOrigin?: boolean,
+   *   env?: Record<string, string | null>,
+   * }} Step
    */
-  async function check(name, result, env = {}, options = {}) {
+
+  /**
+   * @param {string} name
+   * @param {readonly Step[]} steps
+   * @param {NodeJS.ProcessEnv} [env]
+   * @param {readonly string[]} [flags]
+   */
+  async function runProfile(name, steps, env = {}, flags = []) {
     await t.test(name, async () => {
       requests.length = 0;
       tunnels.length = 0;
-      location = options.redirect ?? `https://${target}/asset`;
-      const start = `https://${origin}:${originPort}/installer`;
       const child = await spawnCapture(
         process.execPath,
-        [...(options.flags ?? []), "--input-type=module", "--eval", client, start, result],
+        [...flags, "--input-type=module", "--eval", client, baseUrl, JSON.stringify(steps)],
         { env: { ...baseEnv, ...env }, timeout: 10_000 },
       );
       assert.equal(child.status, 0, child.error?.message ?? child.stderr);
-      assert.deepEqual(tunnels, [
-        ...(options.directOrigin === true ? [] : [`${origin}:${originPort}`]),
-        ...(result === "proxied" ? [`${target}:443`] : []),
+      const expectedTunnels = steps.flatMap((step) => [
+        ...(step.directOrigin === true ? [] : [`${origin}:${originPort}`]),
+        ...(step.mode === "proxied" ? [`${target}:443`] : []),
       ]);
-      assert.equal(requests.length, result === "proxied" ? 2 : 1);
-      const [first, second] = requests;
-      assert.ok(first);
-      assert.equal(first.authorization, "origin-only");
-      assert.equal(first.cookie, "origin-only");
-      assert.equal(second?.authorization, undefined);
-      assert.equal(second?.cookie, undefined);
+      assert.deepEqual(tunnels, expectedTunnels);
+      const expectedRequests = steps.flatMap((step) =>
+        step.mode === "proxied" ? ["/installer", "/asset"] : ["/installer"],
+      );
+      assert.deepEqual(
+        requests.map((request) => request.pathname),
+        expectedRequests,
+      );
+      for (const request of requests) {
+        if (request.pathname === "/installer") {
+          assert.equal(request.headers.authorization, "origin-only");
+          assert.equal(request.headers.cookie, "origin-only");
+        } else {
+          assert.equal(request.headers.authorization, undefined);
+          assert.equal(request.headers.cookie, undefined);
+        }
+      }
     });
   }
-  await check("proxies cross-origin HTTPS redirects without forwarding credentials", "proxied", {
-    HTTPS_PROXY: "http://127.0.0.1:1",
-  });
-  await check(
+
+  // Cases sharing the default startup proxy configuration run inside one child process.
+  await runProfile(
+    "proxies redirects, strips credentials, enforces SSRF/downgrade guards, and honors NO_PROXY and custom lookup",
+    [
+      { mode: "proxied" },
+      { mode: "literal", redirect: "https://127.0.0.1/asset" },
+      { mode: "literal", redirect: "https://localhost/asset" },
+      { mode: "downgrade", redirect: `http://${target}/asset` },
+      { mode: "custom lookup" },
+      {
+        mode: "default lookup",
+        env: { NO_PROXY: "192.0.2.1:443, .PROXY-FIXTURE.INVALID:443" },
+      },
+      {
+        mode: "proxied",
+        env: { no_proxy: `${target}:8443`, NO_PROXY: "*" },
+      },
+      {
+        mode: "default lookup",
+        directOrigin: true,
+        env: { no_proxy: "*", NO_PROXY: null },
+      },
+    ],
+    { HTTPS_PROXY: "http://127.0.0.1:1" },
+  );
+
+  // Startup-only proxy activation flags and fallbacks.
+  await runProfile(
     "uses uppercase HTTP_PROXY as the HTTPS fallback with the CLI flag",
-    "proxied",
+    [{ mode: "proxied" }],
     {
       NODE_USE_ENV_PROXY: undefined,
       http_proxy: undefined,
       https_proxy: undefined,
       HTTP_PROXY: proxyUrl,
     },
-    { flags: ["--use-env-proxy"] },
+    ["--use-env-proxy"],
   );
-  await check("honors NODE_OPTIONS proxy activation at startup", "proxied", {
+  await runProfile("honors NODE_OPTIONS proxy activation at startup", [{ mode: "proxied" }], {
     NODE_USE_ENV_PROXY: undefined,
     NODE_OPTIONS: '--title="ignores --no-use-env-proxy here" --use-env-proxy',
   });
-  await check(
-    "rejects IPv4 loopback even with a proxy",
-    "literal",
-    {},
-    { redirect: "https://127.0.0.1/asset" },
-  );
-  await check(
-    "rejects localhost even with a proxy",
-    "literal",
-    {},
-    { redirect: "https://localhost/asset" },
-  );
-  await check(
-    "rejects a downgrade even with a proxy",
-    "downgrade",
-    {},
-    { redirect: `http://${target}/asset` },
-  );
-  await check("keeps DNS pinning with a matching NO_PROXY domain and port", "default lookup", {
-    NO_PROXY: "192.0.2.1:443, .PROXY-FIXTURE.INVALID:443",
-  });
-  await check("proxies when the no_proxy port does not match", "proxied", {
-    no_proxy: `${target}:8443`,
-    NO_PROXY: "*",
-  });
-  await check(
-    "keeps DNS pinning with no_proxy=*",
-    "default lookup",
-    {
-      no_proxy: "*",
-    },
-    { directOrigin: true },
-  );
-  await check(
+  await runProfile(
     "keeps DNS pinning when environment proxy support is disabled",
-    "default lookup",
-    {
-      NODE_USE_ENV_PROXY: undefined,
-    },
-    { directOrigin: true },
+    [{ mode: "default lookup", directOrigin: true }],
+    { NODE_USE_ENV_PROXY: undefined },
   );
-  await check(
+  await runProfile(
     "keeps DNS pinning when the CLI flag overrides environment activation",
-    "default lookup",
+    [{ mode: "default lookup", directOrigin: true }],
     { NODE_OPTIONS: "--use-env-proxy" },
-    { directOrigin: true, flags: ["--no-use-env-proxy"] },
+    ["--no-use-env-proxy"],
   );
-  await check("honors an explicit redirect lookup even with a proxy", "custom lookup");
 });

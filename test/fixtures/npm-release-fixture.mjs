@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { writeJson } from "../../scripts/json-io.mjs";
 import { codingAgent } from "../../scripts/npm-registry.mjs";
 import { packResult } from "../../scripts/npm-package.mjs";
+import { scopedEnvironment } from "./environment.mjs";
 import { officialHost } from "./official-host.mjs";
 
 export const cliPath = fileURLToPath(new URL("../../scripts/npm-release.mjs", import.meta.url));
@@ -25,6 +26,14 @@ export const repository = "fitchmultz/pi-oracle";
 export const name = "pi-oracle";
 export const repositoryUrl = `git+https://github.com/${repository}.git`;
 export const forkRef = "b".repeat(40);
+/** @type {import("../../scripts/fleet.mjs").FleetEntry} */
+export const fleetEntry = {
+  repo: "pi-oracle",
+  kind: "extension",
+  npmPackage: "pi-oracle",
+  npmRelease: "automatic",
+  releaseQualification: true,
+};
 
 /** @param {string} path */
 export const fileSha256Hex = (path) =>
@@ -63,7 +72,6 @@ export function virtualClock(t) {
 export function assertIsolatedTarEnv(env) {
   assert.ok(env, "tar must run with an explicit isolated environment");
   for (const key of [
-    "NPM_BOOTSTRAP_TOKEN",
     "NODE_AUTH_TOKEN",
     "NPM_TOKEN",
     "GH_TOKEN",
@@ -205,7 +213,6 @@ export async function invoke(
     ACTIONS_ID_TOKEN_REQUEST_URL: undefined,
     GITHUB_RUN_ID: undefined,
     GITHUB_RUN_ATTEMPT: undefined,
-    NPM_BOOTSTRAP_TOKEN: undefined,
     NODE_AUTH_TOKEN: undefined,
     NPM_TOKEN: undefined,
     RELEASE_TAG_TOKEN: undefined,
@@ -215,7 +222,6 @@ export async function invoke(
     PI_OFFICIAL_INSTALLER_SHA256: undefined,
     ...environment,
   };
-  const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
   /** @type {string[]} */
   const requests = [];
   /** @type {string[]} */
@@ -275,14 +281,8 @@ export async function invoke(
   const error = t.mock.method(console, "error", (/** @type {unknown} */ value) =>
     errors.push(String(value)),
   );
+  using _environment = scopedEnvironment(env);
   try {
-    for (const [key, value] of Object.entries(env)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
     process.exitCode = undefined;
     process.argv = [
       process.execPath,
@@ -311,13 +311,6 @@ export async function invoke(
     fetch.mock.restore();
     log.mock.restore();
     error.mock.restore();
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
   }
 }
 

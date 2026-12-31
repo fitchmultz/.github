@@ -175,11 +175,6 @@ export function publicationBoundary(
           : {}),
       });
       assert.equal(
-        options.env["NPM_BOOTSTRAP_TOKEN"],
-        undefined,
-        "ambient bootstrap variable must never be inherited",
-      );
-      assert.equal(
         options.env["NPM_TOKEN"],
         undefined,
         "ambient credentials must never be inherited",
