@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { readObject, writeJson } from "../scripts/json-io.mjs";
 import { spawnCapture } from "../scripts/process.mjs";
 import { readRecord } from "../scripts/validation.mjs";
@@ -625,10 +626,11 @@ await test(
       5,
       rejected.stdout,
     );
+    const diagnostics = stripVTControlCharacters(rejected.stdout);
     // Multiline block comment starts on line 4, offending @ts-ignore is on line 5 col 4.
-    assert.match(rejected.stdout, /example\.spec-d\.ts:5:4:/, rejected.stdout);
+    assert.match(diagnostics, /example\.spec-d\.ts:5:4\b/, diagnostics);
     // Indented multiline block comment with offending @ts-ignore on line 6 (lineOffset === 0) col 6.
-    assert.match(rejected.stdout, /example\.spec-d\.ts:6:6:/, rejected.stdout);
+    assert.match(diagnostics, /example\.spec-d\.ts:6:6\b/, diagnostics);
   },
 );
 

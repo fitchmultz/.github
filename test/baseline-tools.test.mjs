@@ -22,6 +22,16 @@ await test("the size gate honors mixed-case Git attributes but still checks ordi
   assert.doesNotMatch(result.stderr, /generated\.sh/);
 });
 
+await test("standard URLs must use the schema's literal https:// prefix", () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "waivers-"));
+  const script = fileURLToPath(new URL("../tools/check-waivers.mjs", import.meta.url));
+  const file = join(root.path, "record.json");
+  writeFileSync(file, JSON.stringify({ ...record, $schema: "https:example.com" }));
+  const result = spawnSync(process.execPath, [script, "--file", file], { encoding: "utf8" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /record\.\$schema: must be a valid https:\/\/ URL/);
+});
+
 await test("workflow waivers require a tracked file and delegated decisions need a reference", () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "waivers-"));
   const cwd = root.path;
