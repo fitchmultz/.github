@@ -39,6 +39,7 @@ const shellcheck = envTool("SHELLCHECK", "shellcheck");
 const actionlint = envTool("ACTIONLINT", "actionlint");
 const ruff = envTool("RUFF", "ruff");
 const root = process.cwd();
+const ownCheckout = fs.realpathSync.native(root) === path.dirname(import.meta.dirname);
 const sizeCheck = fileURLToPath(new URL("../tools/check-size.sh", import.meta.url));
 const waiverCheck = fileURLToPath(new URL("../tools/check-waivers.mjs", import.meta.url));
 
@@ -301,12 +302,28 @@ async function main(args) {
   ];
   const python = scope.files.filter((f) => /\.pyi?$/.test(f));
   if (python.length > 0) {
-    tasks.push((r) =>
-      concurrently(r, [
-        (o) => run(o, ruff, ["check", "--", ...python]),
-        (o) => run(o, ruff, ["format", "--check", "--", ...python]),
-      ]),
-    );
+    const config = ownCheckout ? ["--config", "ruff.toml"] : [];
+    /** @type {((o: Reporter) => Promise<unknown>)[]} */
+    const checks = [
+      (o) => run(o, ruff, ["check", ...config, "--", ...python]),
+      (o) => run(o, ruff, ["format", "--check", ...config, "--", ...python]),
+    ];
+    if (ownCheckout) {
+      const ty = envTool("TY", "ty");
+      checks.push((o) =>
+        run(o, ty, [
+          "check",
+          "--config-file",
+          "ty.toml",
+          "--error-on-warning",
+          "--output-format",
+          "concise",
+          "--",
+          ...python,
+        ]),
+      );
+    }
+    tasks.push((r) => concurrently(r, checks));
   }
   try {
     await concurrently(consoleReporter, tasks);

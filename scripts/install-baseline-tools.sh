@@ -16,6 +16,7 @@ case "$arch" in
     actionlint_sha=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
     ruff_arch=x86_64
     ruff_sha=eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5
+    ty_sha=de0fbbcdecc1de7c6afc6f27719e342786113836ee1dc493c998b5a311e95e2e
     ;;
   aarch64|arm64)
     shellcheck_arch=aarch64
@@ -24,6 +25,7 @@ case "$arch" in
     actionlint_sha=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
     ruff_arch=aarch64
     ruff_sha=331d7d3e4a1c2f2faf54336f796c5b77f31befd57fab370b9eeec02b29c46e19
+    ty_sha=c36bc9968dcc9dd8788bd220eef0b3d988e9e160cb4326ef43fb2796466eddd2
     ;;
   *)
     printf 'Unsupported Linux architecture: %s\n' "$arch" >&2
@@ -94,7 +96,7 @@ reuse() {
   case "$name" in
     shellcheck) [[ $'\n'"$reported"$'\n' == *$'\n'"version: $version"$'\n'* ]] || return 1 ;;
     actionlint) [[ "${reported%%$'\n'*}" == "$version" ]] || return 1 ;;
-    ruff) [[ "$reported" == "ruff $version" || "$reported" == "ruff $version "* ]] || return 1 ;;
+    ruff|ty) [[ "$reported" == "$name $version" || "$reported" == "$name $version "* ]] || return 1 ;;
   esac
   ln -s -- "$executable" "bin/$name" || return 1
   printf 'Using %s %s from %s\n' "$name" "$version" "$executable"
@@ -137,6 +139,15 @@ reuse actionlint "$actionlint_version" || fetch actionlint.tar.gz \
 reuse ruff "$ruff_version" || fetch ruff.tar.gz \
   "https://github.com/astral-sh/ruff/releases/download/${ruff_version}/ruff-${ruff_arch}-unknown-linux-gnu.tar.gz" \
   "$ruff_sha" "ruff-${ruff_arch}-unknown-linux-gnu/ruff"
+# Only Automation CI type-checks this repository's stdlib helpers.
+if [[ "${1:-}" == --with-ty ]]; then
+  ty_version=1.5.0
+  ty_target="${ruff_arch}-unknown-linux-gnu"
+  reuse ty "$ty_version" || fetch ty.tar.gz \
+    "https://github.com/astral-sh/ty/releases/download/${ty_version}/ty-${ty_target}.tar.gz" \
+    "$ty_sha" "ty-${ty_target}/ty"
+  printf 'TY=%s/bin/ty\n' "$PWD" >> "$GITHUB_ENV"
+fi
 printf 'SHELLCHECK=%s/bin/shellcheck\nACTIONLINT=%s/bin/actionlint\nRUFF=%s/bin/ruff\n' \
   "$PWD" "$PWD" "$PWD" >> "$GITHUB_ENV"
 echo "$PWD/bin" >> "$GITHUB_PATH"

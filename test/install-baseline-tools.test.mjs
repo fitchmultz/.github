@@ -64,6 +64,11 @@ const expectedDownloads = {
   ],
 };
 
+const tyChecksums = {
+  x86_64: "de0fbbcdecc1de7c6afc6f27719e342786113836ee1dc493c998b5a311e95e2e",
+  aarch64: "c36bc9968dcc9dd8788bd220eef0b3d988e9e160cb4326ef43fb2796466eddd2",
+};
+
 /** @param {string} file */
 function readArgvLog(file) {
   if (!existsSync(file)) {
@@ -120,7 +125,7 @@ function harness(
     writeFileSync(githubPath, "");
   }
 
-  for (const tool of ["shellcheck", "actionlint", "ruff"]) {
+  for (const tool of ["shellcheck", "actionlint", "ruff", "ty"]) {
     writeTool(bin, tool, "exit 1");
   }
   writeTool(
@@ -211,7 +216,8 @@ chmod 0755 "$member"`,
     githubPath,
     curlReadyFile,
     env,
-    run: () => spawnSync("bash", [script], { encoding: "utf8", env, cwd: root }),
+    /** @param {...string} args */
+    run: (...args) => spawnSync("bash", [script, ...args], { encoding: "utf8", env, cwd: root }),
     spawnRun: () => spawn("bash", [script], { env, cwd: root, stdio: "pipe" }),
     unameCalls: () =>
       existsSync(unameLog) ? readFileSync(unameLog, "utf8").trim().split("\n") : [],
@@ -221,11 +227,11 @@ chmod 0755 "$member"`,
   };
 }
 
-for (const [arch, family] of /** @type {const} */ ([
-  ["x86_64", "x86_64"],
-  ["amd64", "x86_64"],
-  ["aarch64", "aarch64"],
-  ["arm64", "aarch64"],
+for (const [arch, family, withTy] of /** @type {const} */ ([
+  ["x86_64", "x86_64", true],
+  ["amd64", "x86_64", false],
+  ["aarch64", "aarch64", true],
+  ["arm64", "aarch64", false],
 ])) {
   await test(`installs pinned binaries with hardened curl/tar args and registers env/path for ${arch}`, (t) => {
     const h = harness(t, {
@@ -233,11 +239,20 @@ for (const [arch, family] of /** @type {const} */ ([
       createOutputFiles: false,
       envOverrides: { CDPATH: "/tmp" },
     });
-    const result = h.run();
+    const result = h.run(...(withTy ? ["--with-ty"] : []));
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(h.unameCalls(), ["-s", "-m"]);
 
-    const expected = expectedDownloads[family];
+    const expected = [...expectedDownloads[family]];
+    if (withTy) {
+      const target = `${family}-unknown-linux-gnu`;
+      expected.push({
+        archive: "ty.tar.gz",
+        url: `https://github.com/astral-sh/ty/releases/download/1.5.0/ty-${target}.tar.gz`,
+        sha: tyChecksums[family],
+        member: `ty-${target}/ty`,
+      });
+    }
     assert.deepEqual(
       h.curlCalls(),
       expected.map(({ archive, url }) => [
@@ -278,7 +293,8 @@ for (const [arch, family] of /** @type {const} */ ([
     const installDir = join(h.runnerTemp, installDirName);
     const binDir = join(installDir, "bin");
 
-    for (const tool of ["shellcheck", "actionlint", "ruff"]) {
+    assert.equal(existsSync(join(binDir, "ty")), withTy);
+    for (const tool of ["shellcheck", "actionlint", "ruff", ...(withTy ? ["ty"] : [])]) {
       const toolPath = join(binDir, tool);
       assert.equal(existsSync(toolPath), true);
       assert.notEqual(statSync(toolPath).mode & 0o111, 0);
@@ -289,7 +305,7 @@ for (const [arch, family] of /** @type {const} */ ([
 
     assert.equal(
       readFileSync(h.githubEnv, "utf8"),
-      `SHELLCHECK=${binDir}/shellcheck\nACTIONLINT=${binDir}/actionlint\nRUFF=${binDir}/ruff\n`,
+      `${withTy ? `TY=${binDir}/ty\n` : ""}SHELLCHECK=${binDir}/shellcheck\nACTIONLINT=${binDir}/actionlint\nRUFF=${binDir}/ruff\n`,
     );
     assert.equal(readFileSync(h.githubPath, "utf8"), `${binDir}\n`);
   });
