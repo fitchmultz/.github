@@ -39,6 +39,22 @@ await test("pack-fork help prints usage without requiring arguments", () => {
   }
 });
 
+await test("fork packing fixtures match the upstream Git blobs in their documented revisions", () => {
+  const blobs = {
+    "local-package-install.mjs": "f1dc3b8726de58c23193b51f249248737b16fd71",
+    "npm-command.mjs": "df06d52749b305971707cb65ecc8e003d06b7625",
+    "package-artifacts.mjs": "879a2a6ad3a91259ef9bc25b5c2fe7af24b14214",
+    "package-workspaces.mjs": "745ce818448e18974cfe5d98c3ae3846bbb4f094",
+    "release-packages.mjs": "cc1c77dfe7290e48b58c6fc6dbdbf06beedc1592",
+  };
+  for (const [name, blob] of Object.entries(blobs)) {
+    const file = join(repoRoot, "test/fixtures/fork-pack/scripts", name);
+    const result = spawnSync("git", ["hash-object", "--no-filters", file], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), blob, name);
+  }
+});
+
 await test("packs the pinned fork and install lock from a parent cwd", testOptions, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pack-fork-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -417,8 +433,8 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
     }
   });
 
-  await t.test("packs from a sparse workflow checkout using the fork's TypeScript", () => {
-    const workflowScripts = join(root, "workflow-source/scripts");
+  await t.test("packs using the fork's TypeScript without automation dependencies", () => {
+    const workflowScripts = join(root, "automation/scripts");
     mkdirSync(workflowScripts, { recursive: true });
     cpSync(cli, join(workflowScripts, "pack-fork.mjs"));
     for (const file of [
@@ -490,8 +506,8 @@ await test("packs the pinned fork and install lock from a parent cwd", testOptio
       specifier: "../../../telemetry/dist/types.js",
     },
     {
-      kind: "a side-effect import",
-      file: "dist/side-effect.d.ts",
+      kind: "a side-effect import in an arbitrary-extension declaration",
+      file: "dist/side-effect.d.css.ts",
       declaration: 'import\n"../../telemetry/dist/index.js";',
       specifier: "../../telemetry/dist/index.js",
     },

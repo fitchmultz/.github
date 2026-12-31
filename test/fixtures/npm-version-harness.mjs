@@ -126,6 +126,7 @@ function fixture(
     NODE_OPTIONS: `--import=${api}`,
     GITHUB_ACTIONS: "true",
     GITHUB_REF: "refs/heads/main",
+    GITHUB_SHA: first,
     GITHUB_REPOSITORY: repo,
     GITHUB_WORKFLOW_REF: `${repo}/.github/workflows/npm-version.yml@refs/heads/main`,
     GH_TOKEN: "read-fixture",

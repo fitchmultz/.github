@@ -4,7 +4,17 @@
 
 Publishes packages in [`fleet.json`](../fleet.json) with `npmRelease: "automatic"` to their declared `npmPackage` using OIDC trusted publishing only. A missing registry release is an error, including for scoped packages.
 
-Non-secret check callers (`baseline.yml`, `pi-compatibility.yml`) call first-party reusable workflows in `fitchmultz/.github` at `@main`. Secret-bearing or OIDC release callers (`npm-release*.yml`) that use `@main` so `automationRef` receipt reuse stays aligned across workflows record an explicit standing waiver in `.fitchhub/standards-record.json` (or pin a full commit SHA). Each workflow checks out its own resolved `job.workflow_sha` for the run (`automation-ref` remains an optional override), and all third-party actions and container images stay pinned to full commit SHAs or `@sha256:` digests.
+## Caller pinning and updates
+
+Follow the [shared workflow contract](code-quality.md#shared-workflow-contract): automatic-release callers pin every external `fitchmultz/.github` reference across workflows and local actions (`npm-release-bump.yml`, `npm-release-plan.yml`, `npm-release-prepare.yml`, `npm-release-coverage.yml`, `npm-release-qualified.yml` or `npm-release.yml`, `pi-compatibility.yml`, `resolve-hosts.yml`, nested qualification, shared actions, and any literal `fitchmultz/.github` checkout or `automation-ref` input) to **one identical reviewed lowercase 40-hex commit SHA**. Remove any `agent-baseline/workflow-pin` waivers; floating `@main` is rejected on release-related callers even with a waiver. Unrelated read-only `baseline.yml` callers with explicit read-only or empty permissions and no secrets or OIDC may remain at `@main`.
+
+Preserve local `./` workflows, named secrets, explicit permissions, receipt fields, and input wiring: pass `needs.plan.outputs.automation-ref` unchanged to downstream release stages and local `fitchmultz/.github` checkouts, and `needs.resolve.outputs.automation-ref` for custom PR qualification. Do not pass `automation-ref` to `npm-release-plan.yml` or `npm-release-bump.yml` (those inputs are removed), and never check out `fitchmultz/.github` from `main`. On the other reusable workflows, `automation-ref` asserts exact equality with `job.workflow_sha` when supplied and never overrides the checked-out revision.
+
+Check alignment in CI with the shared baseline or the caller's existing pin verifier. To refresh from `@main`, a previous SHA, or split pins, install this repository's dependencies with `npm ci --ignore-scripts` here. From the caller root, run the following command with the reviewed SHA, review the diff, and submit the workflow files together:
+
+```sh
+node PATH_TO_SHARED/scripts/update-automation.mjs SHA
+```
 
 ## Pipeline
 
@@ -15,7 +25,7 @@ Non-secret check callers (`baseline.yml`, `pi-compatibility.yml`) call first-par
    - `pi-subagents`: native child-session execution against the packed tarball on both hosts.
    - `pi-agent-browser-native`: `release-qualification.yml` (`scripts/release-host.mjs`) candidate verification on Official and Fitch Pi.
    - `pi-apply-edits`: shipped native addon checks against the retained candidate.
-   - `pi-oracle`: `release-platform.yml` packed install + `/oracle-status` loader smoke on macOS and Ubuntu.
+   - `pi-oracle`: `scripts/release-qualification.mjs` exercises the retained candidate tarball against both Official and Fitch Pi hosts.
    - `pi-codex-goal`: candidate identity and role checks on both hosts, with deterministic delivery, restore, and fullscreen PTY proofs reused only when matching PR coverage is verified.
    - `pi-cursor-sdk`: live Cursor model catalog check and Zod installer checks for affected consumers against the retained candidate.
    - `pi-zai-mcp`: root production `npm audit` plus retained fresh-consumer tarball audit (`release-consumer-audit.yml`).
@@ -24,7 +34,7 @@ Non-secret check callers (`baseline.yml`, `pi-compatibility.yml`) call first-par
 
 ## Reuse PR qualification
 
-Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml@main` alongside preparation with `actions: read`, `contents: read`, and `pull-requests: read` (recording the standing waiver in `.fitchhub/standards-record.json` for secret-bearing/OIDC callers using `@main`, or pinning a full commit SHA). Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref`, and `automation-ref` unchanged (`npm-release-coverage.yml` validates `source-ref` and resolved `automation-ref` as lowercase 40-hex SHAs before checkout; automation defaults to the called workflow SHA). Pass the same inputs to preparation, checks, and publishing. All release stages after planning require the original `release-source`.
+Call `fitchmultz/.github/.github/workflows/npm-release-coverage.yml` at the repository's single aligned 40-hex automation SHA alongside preparation with `actions: read`, `contents: read`, and `pull-requests: read`. Pass the plan's `source` as `source-ref`, and its `release-source`, `official-version`, `fork-ref`, and `automation-ref` unchanged (`npm-release-coverage.yml` validates `source-ref` and `job.workflow_sha` as lowercase 40-hex SHAs before checkout and asserts that any supplied `automation-ref` matches `job.workflow_sha` exactly). Pass the same inputs to preparation, checks, and publishing. All release stages after planning require the original `release-source`.
 
 The default PR workflow is `.github/workflows/pi-compatibility.yml`. Its successful aggregate uploads `qualification-receipt.json` in `qualification-receipt` with `testedSha`, `testedTree`, `prHead`, `prBase`, `officialVersion`, `forkRef`, `automationRef`, `lanes` (objects with string `os`, `host`, `node`), and `extra` (default `{}`). Custom PR workflows can emit the same receipt, set `workflow-path` and `receipt-name`, provide a JSON array in `required-lanes` instead of the fleet matrix, and bind additional inputs such as an editor commit via `extra-json`.
 
@@ -41,6 +51,8 @@ if: >-
 ## Recovery and superseding a failed version
 
 Idempotent `GET`/`HEAD` calls retry transient `408`/`429`/`502`/`503`/`504` responses and transport errors (up to 4 retries with exponential backoff starting at 500 ms, 8 s backoff cap, and a 30 s cumulative wait budget) and honor `Retry-After` on `429`/`503` within that 30 s wait budget (logging only sanitized method + public endpoint, never headers/tokens). Scheduled and manual `main` runs reconcile unfinished releases without overwriting published npm bytes, requesting `rerun-failed-jobs` when the failed run still has an unexpired candidate artifact or a full `rerun` otherwise (when no run exists, dispatching `npm-release.yml` on `main` only if there is no draft release for an older commit; an older draft with no remaining run fails instead of dispatching). When npm already serves matching tarball bytes while the GitHub Release is still draft, `workflow_run` automatically requests up to two `rerun-failed-jobs` attempts only while the candidate artifact remains live.
+
+A full rerun resolves branch references again, so the versioner requires the original run's shared workflows to name one immutable automation SHA. A failed-job rerun with a live candidate retains the original workflow revisions. For an older unpinned failure, use the supersede procedure below if the version is unpublished. If either release caller changes on `main` while the version job waits, run `npm-version.yml` again from current `main`. Ordinary package changes can still advance during reconciliation.
 
 To replace a failed **unpublished** automatic version after merging a fix to `main`, dispatch `npm-version.yml` on `refs/heads/main` (`workflow_dispatch`) with the failed Bot version commit SHA (not `pi-npm-source`):
 

@@ -2,12 +2,6 @@ name: npm release plan
 
 on:
   workflow_call:
-    inputs:
-      automation-ref:
-        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
-        required: false
-        default: ''
-        type: string
     outputs:
       automation-ref:
         value: ${{ jobs.plan.outputs.automation-ref }}
@@ -35,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      automation-ref: ${{ steps.plan.outputs.automation-ref }}
+      automation-ref: ${{ job.workflow_sha }}
       release: ${{ steps.plan.outputs.release }}
       source: ${{ steps.plan.outputs.source }}
       version: ${{ steps.plan.outputs.version }}
@@ -46,7 +40,7 @@ jobs:
       - name: Validate automation ref
         env:
           LC_ALL: C
-          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+          AUTOMATION_REF: ${{ job.workflow_sha }}
         shell: bash
         run: |
           if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
@@ -56,7 +50,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
-          ref: ${{ inputs.automation-ref || job.workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,13 +67,5 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          LC_ALL: C
           SOURCE_REF: ${{ github.sha }}
-        run: |
-          node automation/scripts/npm-release.mjs plan --source extension --source-ref "$SOURCE_REF"
-          RESOLVED_AUTOMATION_REF="$(git -C automation rev-parse HEAD)"
-          if [[ ! "$RESOLVED_AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
-            echo "Invalid resolved automation ref" >&2
-            exit 1
-          fi
-          printf 'automation-ref=%s\n' "$RESOLVED_AUTOMATION_REF" >> "$GITHUB_OUTPUT"
+        run: node automation/scripts/npm-release.mjs plan --source extension --source-ref "$SOURCE_REF"

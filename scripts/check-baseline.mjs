@@ -19,10 +19,8 @@ import {
 import { checkRunnerArchitecture, readRecords, stepShellName } from "./workflow-architecture.mjs";
 import {
   actionFilePattern,
-  checkActionPins,
-  checkWorkflowPins,
+  checkRepositoryWorkflowPins,
   workflowFilePattern,
-  workflowPinWaiverScopes,
 } from "./workflow-pins.mjs";
 
 /** @import { Reporter } from "./process.mjs" */
@@ -163,15 +161,11 @@ async function checkShell(files, report) {
   }
   const workflows = files.filter((f) => workflowFilePattern.test(f));
   tasks.push(async (o) => {
-    // A scope can authorize a first-party moving ref only if all waiver checks and probes pass.
     await run(o, process.execPath, [waiverCheck, "--root", root, "--probe"]);
-    const waivedScopes = workflowPinWaiverScopes(root);
-    for (const file of workflows) {
-      checkWorkflowPins(file, yaml(file), waivedScopes);
-    }
-    for (const file of actions) {
-      checkActionPins(file, yaml(file));
-    }
+    checkRepositoryWorkflowPins(
+      workflows.map((file) => [file, yaml(file)]),
+      actions.map((file) => [file, yaml(file)]),
+    );
   });
   const checkWorkflow = (/** @type {string} */ file) => async (/** @type {Reporter} */ o) => {
     try {
@@ -186,18 +180,25 @@ async function checkShell(files, report) {
   if (workflows.length > 0) {
     tasks.push(async (o) => {
       await run(o, shellcheck, ["--version"]);
-      const base = [
-        "-shellcheck",
-        shellcheck,
-        "-ignore",
-        'property "workflow_(sha|repository)" is not defined',
-      ];
+      const base = ["-shellcheck", shellcheck];
+      // actionlint 1.7.12 lacks GitHub's reusable-workflow job identity (rhysd/actionlint#757).
+      const identity = workflows.filter(
+        (file) =>
+          ownCheckout &&
+          /^\.github\/workflows\/(?:baseline|npm-release(?:-bump|-coverage|-plan|-prepare|-qualified)?|pi-compatibility|resolve-hosts)\.yml$/.test(
+            file,
+          ),
+      );
       const queued = workflows.filter((file) => validatedQueue(file, yaml));
-      const strict = workflows.filter((f) => !queued.includes(f));
+      const strict = workflows.filter((f) => !queued.includes(f) && !identity.includes(f));
       /** @param {string[]} list @param {string[]} [extra] */
       const lint = (list, extra = []) =>
         list.length > 0 ? run(o, actionlint, [...base, ...extra, ...list]) : Promise.resolve();
       await lint(strict);
+      await lint(identity, [
+        "-ignore",
+        'property "workflow_(sha|repository)" is not defined in object type \\{check_run_id:',
+      ]);
       await lint(queued, ["-ignore", 'unexpected key "queue" for "concurrency" section']);
     });
   }

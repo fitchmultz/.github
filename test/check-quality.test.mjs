@@ -238,6 +238,10 @@ await test(
       assert.notEqual(firstViolation(suffix, " @ts-ignore long description here"), undefined);
       assert.notEqual(firstViolation(suffix, " @ts-nocheck long description here"), undefined);
       assert.notEqual(firstViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
+      assert.notEqual(
+        firstViolation(suffix, " \uFEFF@ts-expect-error long description"),
+        undefined,
+      );
     }
     for (const rejectedFile of ["a.test.ts", "a.spec.ts", "a.test-d.js", "a.d.ts", "a.mjs"]) {
       assert.notEqual(
@@ -415,6 +419,7 @@ await test(
     track("types.d.ts", "export declare const value: number;\n");
     track("types.d.mts", "export declare const mtsValue: number;\n");
     track("types.d.cts", "export declare const ctsValue: number;\n");
+    track("style.d.css.ts", "declare const styles: MissingStyleType;\nexport default styles;\n");
     track(
       "tsconfig.json",
       JSON.stringify({
@@ -424,14 +429,21 @@ await test(
           checkJs: true,
           skipLibCheck: true,
         },
-        files: ["index.ts", "helper.mjs", "types.d.ts", "types.d.mts", "types.d.cts"],
+        files: [
+          "index.ts",
+          "helper.mjs",
+          "style.d.css.ts",
+          "types.d.ts",
+          "types.d.mts",
+          "types.d.cts",
+        ],
       }),
     );
     const skipLib = run(["check"]);
     assert.equal(skipLib.status, 1, skipLib.stdout);
     assert.match(
       skipLib.stdout,
-      /tsconfig\.json skips type checking: types\.d\.cts types\.d\.mts types\.d\.ts/,
+      /tsconfig\.json skips type checking: style\.d\.css\.ts types\.d\.cts types\.d\.mts types\.d\.ts/,
     );
   },
 );
@@ -678,9 +690,14 @@ await test(
 
     const bypassedDirective = runQuality(
       `// oxlint-disable-next-line repo-policy/ban-ts-comment\n// @ts-nocheck\n${originalCommon}`,
+      ["lint"],
     );
     assert.equal(bypassedDirective.status, 1, bypassedDirective.stdout);
-    assert.match(bypassedDirective.stdout, /^lint: exit 0$/m, bypassedDirective.stdout);
+    assert.match(bypassedDirective.stdout, /^lint: exit 1$/m, bypassedDirective.stdout);
+    assert.match(
+      bypassedDirective.stdout + bypassedDirective.stderr,
+      /Disabling repo-policy\/ban-ts-comment is prohibited/,
+    );
     assert.match(bypassedDirective.stdout, /^directives: exit 1$/m, bypassedDirective.stdout);
     writeFileSync(observerPath, `// @TS-NOCHECK\n${readFileSync(observerPath, "utf8")}`);
     const observer = runQuality(originalCommon);

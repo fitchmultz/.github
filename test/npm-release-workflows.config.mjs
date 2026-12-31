@@ -13,6 +13,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const runUrl = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}";
 const source = "a".repeat(40);
 const automation = "b".repeat(40);
+const workflowSha = "${{ job.workflow_sha }}";
 
 /** @param {string} relPath */
 const loadYaml = (relPath) => readRecord(parse(readFileSync(join(repoRoot, relPath), "utf8")));
@@ -78,40 +79,62 @@ await test("prepare isolates draft access and uses workflow-owned runner scripts
   assert.equal(select["timeout-minutes"], 5);
   assert.equal(prepare["needs"], "select");
 
-  const sparse = findStep(prepareSteps, "id", "workflow-scripts");
-  assert.equal(
-    sparse["if"],
-    "inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha",
+  const checkouts = uses(prepareSteps, "actions/checkout").map((step) => readRecord(step["with"]));
+  assert.deepEqual(
+    checkouts.map(({ path }) => path),
+    ["automation", "extension"],
   );
-  const checkout = readRecord(sparse["with"]);
-  assert.equal(checkout["repository"], "${{ job.workflow_repository }}");
-  assert.equal(checkout["ref"], "${{ job.workflow_sha }}");
-  assert.equal(checkout["path"], "workflow-source");
-  assert.equal(checkout["sparse-checkout-cone-mode"], false);
-  assert.deepEqual(string(checkout["sparse-checkout"]).trim().split("\n"), [
-    "/scripts/apt-install.sh",
-    "/scripts/apt_wait_locks.py",
-    "/scripts/checkout-fork-temp.sh",
-    "/scripts/fleet.mjs",
-    "/scripts/json-io.mjs",
-    "/scripts/npm-registry.mjs",
-    "/scripts/pack-fork.mjs",
-    "/scripts/process.mjs",
-    "/scripts/setup-linux-dns.sh",
-    "/scripts/validation.mjs",
-    "/scripts/workspace.mjs",
-  ]);
+  assert.equal(checkouts[0]?.["ref"], workflowSha);
 
   const native = findStep(prepareSteps, "name", "Install native offline prerequisites");
-  assert.equal(
-    readRecord(native["env"])["APT_INSTALL_ROOT"],
-    "${{ steps.workflow-scripts.outcome == 'success' && 'workflow-source' || 'automation' }}",
-  );
-  assert.match(string(native["run"]), /bash "\$APT_INSTALL_ROOT\/scripts\/setup-linux-dns\.sh"/);
+  assert.match(string(native["run"]), /bash automation\/scripts\/setup-linux-dns\.sh/);
   assert.match(
     string(native["run"]),
-    /bash "\$APT_INSTALL_ROOT\/scripts\/apt-install\.sh" fd-find ripgrep zstd attr/,
+    /bash automation\/scripts\/apt-install\.sh fd-find ripgrep zstd attr/,
   );
+});
+
+await test("automation input asserts identity before checkout and remains optional for existing callers", () => {
+  using fixture = mkdtempDisposableSync(join(tmpdir(), "automation-workflow-ref-"));
+  for (const [name, id] of Object.entries({
+    "npm-release": "publish",
+    "npm-release-coverage": "coverage",
+    "npm-release-prepare": "select",
+    "npm-release-qualified": "publish",
+    "pi-compatibility": "resolve",
+    "resolve-hosts": "resolve",
+  })) {
+    const config = workflow(name);
+    const call = readRecord(readRecord(config["on"])["workflow_call"]);
+    const input = readRecord(readRecord(call["inputs"])["automation-ref"]);
+    assert.equal(input["default"], "", name);
+    assert.equal(input["required"], false, name);
+    const steps = records(job(config, id)["steps"]);
+    const [guard] = steps;
+    assert.ok(guard);
+    const env = readRecord(guard["env"]);
+    assert.equal(env["LC_ALL"], "C", name);
+    assert.equal(env["AUTOMATION_REF"], workflowSha, name);
+    assert.equal(env["EXPECTED_AUTOMATION_REF"], "${{ inputs.automation-ref }}", name);
+    const [checkout] = uses(steps, "actions/checkout");
+    assert.equal(readRecord(checkout?.["with"])["ref"], workflowSha, name);
+    const validate = (/** @type {string} */ expected) =>
+      runBash(guard, fixture.path, {
+        LC_ALL: "C",
+        SOURCE_REF: source,
+        AUTOMATION_REF: automation,
+        EXPECTED_AUTOMATION_REF: expected,
+      });
+    for (const expected of ["", automation]) {
+      const result = validate(expected);
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+    }
+    for (const expected of [source, automation.toUpperCase()]) {
+      const result = validate(expected);
+      assert.equal(result.status, 1, name);
+      assert.match(result.stderr, /automation-ref must match the called workflow SHA/);
+    }
+  }
 });
 
 await test("prepare and publish agree on candidate, fork-host, and qualification artifacts", () => {
@@ -181,7 +204,7 @@ await test("prepare recovers the candidate from the selecting attempt with both 
   );
 });
 
-await test("the release planner checks out the source and resolves a full automation SHA", () => {
+await test("the release planner checks out the source and reports its workflow SHA", () => {
   const planWorkflow = workflow("npm-release-plan");
   const plan = job(planWorkflow, "plan");
   assert.deepEqual(planWorkflow["permissions"], { contents: "read" });
@@ -195,11 +218,14 @@ await test("the release planner checks out the source and resolves a full automa
     "official-version",
     "fork-ref",
   ];
-  assert.deepEqual(
-    plan["outputs"],
-    Object.fromEntries(outputs.map((key) => [key, `\${{ steps.plan.outputs.${key} }}`])),
-  );
+  assert.deepEqual(plan["outputs"], {
+    "automation-ref": workflowSha,
+    ...Object.fromEntries(
+      outputs.slice(1).map((key) => [key, `\${{ steps.plan.outputs.${key} }}`]),
+    ),
+  });
   const call = readRecord(readRecord(planWorkflow["on"])["workflow_call"]);
+  assert.equal(call["inputs"], undefined);
   assert.deepEqual(
     call["outputs"],
     Object.fromEntries(outputs.map((key) => [key, { value: `\${{ jobs.plan.outputs.${key} }}` }])),
@@ -207,6 +233,7 @@ await test("the release planner checks out the source and resolves a full automa
 
   const steps = records(plan["steps"]);
   const checkout = uses(steps, "actions/checkout").map((step) => readRecord(step["with"]));
+  assert.equal(checkout.find((item) => item["path"] === "automation")?.["ref"], workflowSha);
   assert.deepEqual(
     checkout.find((item) => item["path"] === "extension"),
     {
@@ -217,50 +244,32 @@ await test("the release planner checks out the source and resolves a full automa
     },
   );
   const step = findStep(steps, "id", "plan");
-  const env = readRecord(step["env"]);
-  assert.equal(env["LC_ALL"], "C");
-  const script = string(step["run"]);
-  assert.match(script, /if \[\[ ! "\$RESOLVED_AUTOMATION_REF" =~ \^\[a-f0-9\]\{40\}\$ \]\]; then/);
-  const planIndex = script.indexOf("node automation/scripts/npm-release.mjs plan");
-  const resolveIndex = script.indexOf(
-    'RESOLVED_AUTOMATION_REF="$(git -C automation rev-parse HEAD)"',
-  );
-  assert.ok(planIndex >= 0 && planIndex < resolveIndex);
-
   using fixture = mkdtempDisposableSync(join(tmpdir(), "npm-release-plan-"));
-  const root = fixture.path;
-  stubCli(root, "npm-release.mjs");
-  mkdirSync(join(root, "bin"));
-  writeFileSync(
-    join(root, "bin/git"),
-    `#!/bin/bash
-set -e
-test "$#" = 4
-test "$1 $2 $3 $4" = '-C automation rev-parse HEAD'
-printf '%s\\n' "$CHECKED_OUT_REF"
-`,
-    { mode: 0o755 },
-  );
-  const output = join(root, "output");
-  const runPlan = (/** @type {string} */ ref) => {
-    writeFileSync(output, "");
-    return runBash(step, root, {
-      LC_ALL: string(env["LC_ALL"]),
-      SOURCE_REF: source,
-      GITHUB_OUTPUT: output,
-      CHECKED_OUT_REF: ref,
-    });
-  };
-  expectArgs(runPlan(automation), ["plan", "--source", "extension", "--source-ref", source]);
-  assert.equal(readFileSync(output, "utf8"), `automation-ref=${automation}\n`);
-  const invalid = runPlan(`${automation}\nsource=bogus`);
-  assert.equal(invalid.status, 1);
-  assert.match(invalid.stderr, /Invalid resolved automation ref/);
-  assert.equal(readFileSync(output, "utf8"), "");
+  stubCli(fixture.path, "npm-release.mjs");
+  expectArgs(runBash(step, fixture.path, { SOURCE_REF: source }), [
+    "plan",
+    "--source",
+    "extension",
+    "--source-ref",
+    source,
+  ]);
+});
+
+await test("host resolution and compatibility receipts report the workflow's automation SHA", () => {
+  const resolved = job(workflow("resolve-hosts"), "resolve");
+  assert.equal(readRecord(resolved["outputs"])["automation-ref"], workflowSha);
+  const compatibility = job(workflow("pi-compatibility"), "compatibility");
+  const receipt = findStep(records(compatibility["steps"]), "id", "receipt");
+  assert.equal(readRecord(receipt["env"])["AUTOMATION_REF"], workflowSha);
 });
 
 await test("version reconciliation skips build setup on completion and forwards optional CLI arguments", () => {
   const version = job(bumpWorkflow, "version");
+  const call = readRecord(readRecord(bumpWorkflow["on"])["workflow_call"]);
+  assert.equal(readRecord(call["inputs"])["automation-ref"], undefined);
+  const checkouts = uses(bumpSteps, "actions/checkout").map((step) => readRecord(step["with"]));
+  assert.equal(checkouts.find((item) => item["path"] === "automation")?.["ref"], workflowSha);
+  assert.equal(checkouts.find((item) => item["path"] === "extension")?.["ref"], "refs/heads/main");
   assert.deepEqual(version["environment"], { name: "release", url: runUrl });
   const cache = uses(bumpSteps, "actions/cache")[0];
   assert.ok(cache);
@@ -304,7 +313,8 @@ await test("release coverage maps evidence inputs and rejects malformed checkout
   assert.deepEqual(guard["env"], {
     LC_ALL: "C",
     SOURCE_REF: "${{ inputs.source-ref }}",
-    AUTOMATION_REF: "${{ inputs.automation-ref || job.workflow_sha }}",
+    AUTOMATION_REF: workflowSha,
+    EXPECTED_AUTOMATION_REF: "${{ inputs.automation-ref }}",
   });
   assert.deepEqual(findStep(steps, "id", "evidence")["env"], {
     GH_TOKEN: "${{ github.token }}",
@@ -312,7 +322,7 @@ await test("release coverage maps evidence inputs and rejects malformed checkout
     RELEASE_SOURCE: "${{ inputs.release-source }}",
     OFFICIAL_VERSION: "${{ inputs.official-version }}",
     FORK_REF: "${{ inputs.fork-ref }}",
-    AUTOMATION_REF: "${{ inputs.automation-ref || job.workflow_sha }}",
+    AUTOMATION_REF: workflowSha,
     WORKFLOW_PATH: "${{ inputs.workflow-path }}",
     REQUIRED_LANES: "${{ inputs.required-lanes }}",
     RECEIPT_NAME: "${{ inputs.receipt-name }}",

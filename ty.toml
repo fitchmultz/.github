@@ -4,7 +4,7 @@ python-version = "3.12"
 [analysis]
 respect-type-ignore-comments = false
 
-# Python v1.6 starter rules. The baseline treats warnings as errors.
+# Python v1.6.2 starter rules. The baseline treats warnings as errors.
 [rules]
 blanket-ignore-comment = "error"
 division-by-zero = "error"
