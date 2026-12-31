@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getNodeValue, parseTree } from "jsonc-parser";
 import { parseSync } from "oxc-parser";
@@ -383,6 +383,17 @@ function extendsOnlyBases(configs) {
   );
 }
 
+/** @param {string} file */
+function isDeclarationFile(file) {
+  const name = basename(file);
+  // TypeScript also treats arbitrary-extension declarations such as style.d.css.ts as declarations.
+  return (
+    name.endsWith(".d.mts") ||
+    name.endsWith(".d.cts") ||
+    (name.endsWith(".ts") && name.includes(".d."))
+  );
+}
+
 /**
  * @param {Awaited<ReturnType<typeof effectiveProject>>} config
  * @param {readonly string[]} expected
@@ -444,7 +455,7 @@ async function verifyProject({ project, roots, options, passed }, expected, outp
     (file) =>
       options["noCheck"] === true ||
       (/\.[cm]?jsx?$/.test(file) && (options["allowJs"] !== true || options["checkJs"] !== true)) ||
-      (/\.d\.[cm]?ts$/.test(file) && options["skipLibCheck"] === true),
+      (options["skipLibCheck"] === true && isDeclarationFile(file)),
   );
   if (unchecked.length > 0) {
     output.log(`${project} skips type checking: ${unchecked.join(" ")}`);

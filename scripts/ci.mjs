@@ -76,6 +76,7 @@ export const nonFleetExact = new Set([
   "scripts/release-coverage.mjs",
   "scripts/report-canary.mjs",
   "scripts/resolve-node-version.mjs",
+  "scripts/update-automation.mjs",
   "scripts/workflow-architecture.mjs",
   "scripts/workflow-pins.mjs",
   "tools/check-size.sh",

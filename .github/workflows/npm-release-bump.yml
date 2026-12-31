@@ -3,11 +3,6 @@ name: npm version
 on:
   workflow_call:
     inputs:
-      automation-ref:
-        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
-        required: false
-        default: ''
-        type: string
       app-client-id:
         description: GitHub App client ID for signed release commits
         required: true
@@ -51,7 +46,7 @@ jobs:
       - name: Validate automation ref
         env:
           LC_ALL: C
-          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+          AUTOMATION_REF: ${{ job.workflow_sha }}
         shell: bash
         run: |
           if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
@@ -61,7 +56,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
-          ref: ${{ inputs.automation-ref || job.workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,7 +103,7 @@ jobs:
           )"
           [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ inputs.app-client-id }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

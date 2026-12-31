@@ -3,32 +3,20 @@
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     },
     {
       "slug": "python",
-      "version": "v1.6",
-      "url": "https://fitchhub.com/standards/python/v1.6.md"
+      "version": "v1.6.2",
+      "url": "https://fitchhub.com/standards/python/v1.6.2.md"
     }
   ],
-  "waivers": [
-    {
-      "id": "observer-skip-lib-check",
-      "rule": "oxlint-oxfmt/skip-lib-check",
-      "scope": "scripts/observer/tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "reason": "Transitive @google/genai dist/node/node.d.ts references browser globals (RequestInfo, ErrorEvent, HeadersInit) absent from @types/node without injecting browser DOM libs; verified still failing on @google/genai 3.12.0 + @types/node 26.6.12.",
-      "compensatingCheck": "scripts/check-quality.mjs rejects any maintained .d.{ts,mts,cts} file under skipLibCheck: true; observer sources are strictly typechecked/linted and exercised live during Pi qualification.",
-      "expiresOn": "2027-06-30",
-      "removalCommand": "sh -c 'npx --no-install tsc -p scripts/observer --skipLibCheck false --noEmit >/dev/null 2>&1; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; [ \"$rc\" -eq 2 ] && exit 1; exit 2'"
-    }
-  ],
+  "waivers": [],
   "sizeOverrides": []
 }

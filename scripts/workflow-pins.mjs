@@ -1,26 +1,77 @@
-import { join } from "node:path";
-import { readObject } from "./json-io.mjs";
-import { FULL_SHA_PATTERN, SHA256_PATTERN, isRecord, readRecord, records } from "./validation.mjs";
+import { FULL_SHA_PATTERN, isRecord, readRecord, records, SHA256_PATTERN } from "./validation.mjs";
 
 export const workflowFilePattern = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 export const actionFilePattern = /(?:^|\/)action\.ya?ml$/;
 
-const firstPartyWorkflow = /^fitchmultz\/\.github\/\.github\/workflows\/[^/@\s]+\.ya?ml@main$/;
-const workflowPinRule = "agent-baseline/workflow-pin";
-const workflowPinRules = new Set([workflowPinRule, "agent-baseline/github-actions-sha-pin"]);
+const firstPartyWorkflow =
+  /^fitchmultz\/\.github\/\.github\/workflows\/([^/@\s]+\.ya?ml)(?:@([\s\S]*))?$/i;
+const firstPartyUse = /^fitchmultz\/\.github(?:\/[^@\s]+)?(?:@([\s\S]*))?$/i;
+const releaseWorkflowName = /^npm-release(?:-[^/@\s]+)?\.ya?ml$/i;
+const noOverrideWorkflows = new Set([
+  "npm-release-plan.yml",
+  "npm-release-plan.yaml",
+  "npm-release-bump.yml",
+  "npm-release-bump.yaml",
+]);
+const baselineWorkflows = new Set(["baseline.yml", "baseline.yaml"]);
+const checkoutAction = /^actions\/checkout@/i;
+const workflowRepoExpr = /^\$\{\{\s*job\.workflow_repository\s*\}\}$/;
+const automationRefExpr =
+  /^\$\{\{\s*(?:needs\.[A-Za-z_][A-Za-z0-9_-]*\.outputs\.automation-ref|inputs\.automation-ref|job\.workflow_sha)\s*\}\}$/;
 
-/** Reads matching scopes after the unconditional waiver gate has validated them and run probes. @param {string} root */
-export function workflowPinWaiverScopes(root) {
-  return records(readObject(join(root, ".fitchhub/standards-record.json"))["waivers"]).flatMap(
-    (waiver) => {
-      const rule = waiver["rule"];
-      const scope = waiver["scope"];
-      return typeof rule === "string" && workflowPinRules.has(rule) && typeof scope === "string"
-        ? [scope.replace(/\/+$/, "")]
-        : [];
-    },
+/**
+ * @typedef {{
+ *   file: string,
+ *   location: string,
+ *   yamlPath: readonly (string | number)[],
+ *   raw: string,
+ *   ref: string,
+ *   pinnedSha: string | null,
+ * }} ReleaseAutomationRef
+ */
+
+/** @param {Record<string, unknown>} workflow @param {Record<string, unknown>} job */
+function effectivePermissions(workflow, job) {
+  if (Object.hasOwn(job, "permissions")) {
+    return job["permissions"];
+  }
+  return Object.hasOwn(workflow, "permissions") ? workflow["permissions"] : undefined;
+}
+
+/** @param {unknown} permissions */
+function isReadOnlyOrEmpty(permissions) {
+  if (permissions === "read-all") {
+    return true;
+  }
+  if (!isRecord(permissions)) {
+    return false;
+  }
+  return Object.entries(permissions).every(
+    ([scope, level]) => level === "none" || (level === "read" && scope !== "id-token"),
   );
 }
+
+/** @param {Record<string, unknown>} job */
+function hasNoSecrets(job) {
+  if (!Object.hasOwn(job, "secrets") || job["secrets"] === undefined) {
+    return true;
+  }
+  return isRecord(job["secrets"]) && Object.keys(job["secrets"]).length === 0;
+}
+
+/** @param {unknown} value */
+const isFirstPartyRepo = (value) =>
+  typeof value === "string" && value.trim().toLowerCase() === "fitchmultz/.github";
+
+/** @param {string} file @param {string} location @param {readonly (string | number)[]} yamlPath @param {string} raw @param {string} ref @returns {ReleaseAutomationRef} */
+const makeRef = (file, location, yamlPath, raw, ref) => ({
+  file,
+  location,
+  yamlPath,
+  raw,
+  ref,
+  pinnedSha: FULL_SHA_PATTERN.test(ref) ? ref : null,
+});
 
 /** @param {unknown} image @param {string} loc */
 function requireDigest(image, loc) {
@@ -51,18 +102,61 @@ function requirePin(uses, loc) {
   );
 }
 
-/** @param {unknown} steps @param {string} loc */
-function checkStepPins(steps, loc) {
-  for (const [index, step] of records(steps).entries()) {
-    if ("uses" in step) {
-      requirePin(step["uses"], `${loc} step ${index + 1} uses`);
-    }
+/** @param {unknown} triggers */
+function requiredAutomationInput(triggers) {
+  if (!isRecord(triggers) || Object.keys(triggers).length !== 1) {
+    return false;
+  }
+  const call = triggers["workflow_call"];
+  const inputs = isRecord(call) ? call["inputs"] : undefined;
+  const input = isRecord(inputs) ? inputs["automation-ref"] : undefined;
+  return isRecord(input) && input["required"] === true && !Object.hasOwn(input, "default");
+}
+
+/** @param {unknown} repo @param {unknown} ref @param {unknown} triggers */
+function resolvedCheckout(repo, ref, triggers) {
+  if (typeof ref !== "string") {
+    return false;
+  }
+  if (!automationRefExpr.test(ref.trim())) {
+    return FULL_SHA_PATTERN.test(ref);
+  }
+  if (ref.includes("job.workflow_sha")) {
+    return !isFirstPartyRepo(repo);
+  }
+  return !ref.includes("inputs.automation-ref") || requiredAutomationInput(triggers);
+}
+
+/** @param {Record<string, unknown>} step @param {string} loc @param {unknown} triggers */
+function checkAutomationCheckout(step, loc, triggers) {
+  const uses = step["uses"];
+  if (typeof uses !== "string" || !checkoutAction.test(uses) || !isRecord(step["with"])) {
+    return;
+  }
+  const repo = step["with"]["repository"];
+  if (
+    !isFirstPartyRepo(repo) &&
+    !(typeof repo === "string" && workflowRepoExpr.test(repo.trim()))
+  ) {
+    return;
+  }
+  if (!resolvedCheckout(repo, step["with"]["ref"], triggers)) {
+    throw new Error(
+      `${loc} with.ref: pin a full 40-character commit SHA or use the resolved automation output or required workflow input`,
+    );
   }
 }
 
-/** @param {unknown} permissions */
-const allowsOidc = (permissions) =>
-  permissions === "write-all" || (isRecord(permissions) && permissions["id-token"] === "write");
+/** @param {unknown} steps @param {string} loc @param {unknown} [triggers] */
+function checkStepPins(steps, loc, triggers) {
+  for (const [index, step] of records(steps).entries()) {
+    const stepLoc = `${loc} step ${index + 1}`;
+    if ("uses" in step) {
+      requirePin(step["uses"], `${stepLoc} uses`);
+      checkAutomationCheckout(step, stepLoc, triggers);
+    }
+  }
+}
 
 /** @param {Record<string, unknown>} job @param {string} loc */
 function checkJobContainers(job, loc) {
@@ -78,41 +172,213 @@ function checkJobContainers(job, loc) {
   }
 }
 
-/** @param {string} file @param {Record<string, unknown>} workflow @param {readonly string[]} waivedScopes */
-export function checkWorkflowPins(file, workflow, waivedScopes) {
+/** @param {Record<string, unknown>} job @param {string | null} workflowName @param {string} loc */
+function checkAutomationRefInput(job, workflowName, loc) {
+  const withObj = job["with"];
+  if (!isRecord(withObj) || !Object.hasOwn(withObj, "automation-ref")) {
+    return;
+  }
+  if (workflowName !== null && noOverrideWorkflows.has(workflowName.toLowerCase())) {
+    throw new Error(
+      `${loc} with.automation-ref: do not override automation-ref on ${workflowName}`,
+    );
+  }
+  const value = withObj["automation-ref"];
+  if (value === "") {
+    return;
+  }
+  if (
+    typeof value !== "string" ||
+    (!FULL_SHA_PATTERN.test(value) && !automationRefExpr.test(value.trim()))
+  ) {
+    throw new Error(
+      `${loc} with.automation-ref: automation-ref must be a full 40-character commit SHA or an allowed automation-ref expression`,
+    );
+  }
+}
+
+/** @param {Record<string, unknown>} workflow @param {Record<string, unknown>} job @param {RegExpExecArray} match @param {string} loc */
+function checkFirstPartyWorkflowCall(workflow, job, match, loc) {
+  const name = match[1] ?? "";
+  const ref = match[2] ?? "";
+  const isRelease = releaseWorkflowName.test(name);
+  if (!FULL_SHA_PATTERN.test(ref)) {
+    if (ref === "main" && !isRelease) {
+      if (!isReadOnlyOrEmpty(effectivePermissions(workflow, job)) || !hasNoSecrets(job)) {
+        throw new Error(
+          `${loc} uses: first-party workflow at @main requires explicit read-only or empty effective permissions and no secrets; otherwise pin a full 40-character commit SHA`,
+        );
+      }
+    } else {
+      const label = isRelease
+        ? "release-related fitchmultz/.github workflow"
+        : "action or reusable workflow";
+      throw new Error(`${loc} uses: ${label} must be pinned to a full 40-character commit SHA`);
+    }
+  }
+  checkAutomationRefInput(job, name, loc);
+}
+
+/** @param {string} file @param {Record<string, unknown>} workflow */
+function checkSingleWorkflow(file, workflow) {
   const jobs = readRecord(workflow["jobs"], `${file}: missing jobs`);
   for (const [id, raw] of Object.entries(jobs)) {
     const loc = `${file}: ${id}`;
     const job = readRecord(raw, `${loc}: expected a job mapping`);
     const uses = job["uses"];
-    if (typeof uses === "string" && firstPartyWorkflow.test(uses)) {
-      const secrets = job["secrets"];
-      const privileged =
-        secrets === "inherit" ||
-        (isRecord(secrets) && Object.keys(secrets).length > 0) ||
-        allowsOidc(
-          Object.hasOwn(job, "permissions") ? job["permissions"] : workflow["permissions"],
-        );
-      if (
-        privileged &&
-        !waivedScopes.some(
-          (scope) => scope === "." || scope === file || file.startsWith(`${scope}/`),
-        )
-      ) {
-        throw new Error(
-          `${loc} uses: secret-bearing or OIDC workflow at @main requires an active ${workflowPinRule} waiver or a full commit SHA`,
-        );
-      }
+    const match = typeof uses === "string" ? firstPartyWorkflow.exec(uses) : null;
+    if (match !== null) {
+      checkFirstPartyWorkflowCall(workflow, job, match, loc);
     } else if ("uses" in job) {
       requirePin(uses, `${loc} uses`);
+      if (typeof uses === "string" && uses.startsWith("./")) {
+        checkAutomationRefInput(job, null, loc);
+      }
     }
-    checkStepPins(job["steps"] ?? [], loc);
+    checkStepPins(job["steps"] ?? [], loc, workflow["on"]);
     checkJobContainers(job, loc);
   }
 }
 
-/** @param {string} file @param {Record<string, unknown>} action */
-export function checkActionPins(file, action) {
+/** @param {string} file @param {readonly (string | number)[]} basePath @param {string} baseLoc @param {unknown} rawSteps @param {ReleaseAutomationRef[]} refs */
+function collectStepRefs(file, basePath, baseLoc, rawSteps, refs) {
+  if (!Array.isArray(rawSteps)) {
+    return;
+  }
+  for (const [index, step] of rawSteps.entries()) {
+    if (!isRecord(step) || typeof step["uses"] !== "string") {
+      continue;
+    }
+    const uses = step["uses"];
+    const stepLoc = `${baseLoc} step ${index + 1}`;
+    const firstParty = firstPartyUse.exec(uses);
+    if (firstParty !== null) {
+      refs.push(
+        makeRef(file, `${stepLoc} uses`, [...basePath, index, "uses"], uses, firstParty[1] ?? ""),
+      );
+    }
+    if (
+      checkoutAction.test(uses) &&
+      isRecord(step["with"]) &&
+      isFirstPartyRepo(step["with"]["repository"])
+    ) {
+      const ref = typeof step["with"]["ref"] === "string" ? step["with"]["ref"] : "";
+      if (ref === "" || !automationRefExpr.test(ref.trim())) {
+        refs.push(
+          makeRef(file, `${stepLoc} with.ref`, [...basePath, index, "with", "ref"], ref, ref),
+        );
+      }
+    }
+  }
+}
+
+/** @param {string} file @param {string} id @param {Record<string, unknown>} job @param {ReleaseAutomationRef[]} refs */
+function collectJobRefs(file, id, job, refs) {
+  let hasRelease = false;
+  const loc = `${file}: ${id}`;
+  const uses = job["uses"];
+  if (typeof uses === "string") {
+    const match = firstPartyWorkflow.exec(uses);
+    if (match !== null) {
+      const name = match[1] ?? "";
+      hasRelease = releaseWorkflowName.test(name);
+      if (!baselineWorkflows.has(name.toLowerCase())) {
+        refs.push(makeRef(file, `${loc} uses`, ["jobs", id, "uses"], uses, match[2] ?? ""));
+      }
+    }
+    if (match !== null || uses.startsWith("./")) {
+      const withObj = job["with"];
+      const val = isRecord(withObj) ? withObj["automation-ref"] : undefined;
+      if (typeof val === "string" && val !== "" && !automationRefExpr.test(val.trim())) {
+        refs.push(
+          makeRef(
+            file,
+            `${loc} with.automation-ref`,
+            ["jobs", id, "with", "automation-ref"],
+            val,
+            val,
+          ),
+        );
+      }
+    }
+  }
+  collectStepRefs(file, ["jobs", id, "steps"], loc, job["steps"], refs);
+  return hasRelease;
+}
+
+/**
+ * Collects all external fitchmultz/.github refs (excluding unrelated baseline.y(a)ml) and literal
+ * fitchmultz/.github checkout/automation-ref values when any workflow calls npm-release*.y(a)ml.
+ * Returns [] if the repository has no automatic release workflows.
+ * @param {Iterable<readonly [string, Record<string, unknown>]>} workflows
+ * @param {Iterable<readonly [string, Record<string, unknown>]>} [actions]
+ * @returns {ReleaseAutomationRef[]}
+ */
+export function collectReleaseAutomationRefs(workflows, actions = []) {
+  /** @type {ReleaseAutomationRef[]} */
+  const refs = [];
+  let hasRelease = false;
+
+  for (const [file, workflow] of workflows) {
+    if (!isRecord(workflow["jobs"])) {
+      continue;
+    }
+    for (const [id, job] of Object.entries(workflow["jobs"])) {
+      if (isRecord(job) && collectJobRefs(file, id, job, refs)) {
+        hasRelease = true;
+      }
+    }
+  }
+
+  for (const [file, action] of actions) {
+    if (isRecord(action["runs"]) && action["runs"]["using"] === "composite") {
+      collectStepRefs(file, ["runs", "steps"], file, action["runs"]["steps"], refs);
+    }
+  }
+
+  return hasRelease ? refs : [];
+}
+
+/**
+ * Validates all workflow and action pins across a repository. When any workflow calls
+ * an external fitchmultz/.github npm-release*.y(a)ml workflow, requires one identical lowercase
+ * 40-hex SHA across all external fitchmultz/.github uses (except unrelated baseline.y(a)ml) and
+ * literal automation checkouts/inputs.
+ * @param {Iterable<readonly [string, Record<string, unknown>]>} workflows
+ * @param {Iterable<readonly [string, Record<string, unknown>]>} [actions]
+ * @returns {void}
+ */
+export function checkRepositoryWorkflowPins(workflows, actions = []) {
+  const workflowEntries = [...workflows];
+  const actionEntries = [...actions];
+  for (const [file, workflow] of workflowEntries) {
+    checkSingleWorkflow(file, workflow);
+  }
+  for (const [file, action] of actionEntries) {
+    checkActionPins(file, action);
+  }
+  const refs = collectReleaseAutomationRefs(workflowEntries, actionEntries);
+  const first = refs[0];
+  for (const entry of refs) {
+    if (entry.pinnedSha === null) {
+      throw new Error(
+        `${entry.location}: release-related fitchmultz/.github reference must be pinned to a full 40-character commit SHA`,
+      );
+    }
+    if (first !== undefined && entry.ref !== first.ref) {
+      throw new Error(
+        `Release automation: found multiple SHAs: ${first.location} (${first.ref}) and ${entry.location} (${entry.ref}). Update all pins together with scripts/update-automation.mjs.`,
+      );
+    }
+  }
+}
+
+/**
+ * @param {string} file
+ * @param {Record<string, unknown>} action
+ * @returns {void}
+ */
+function checkActionPins(file, action) {
   const runs = readRecord(action["runs"], `${file}: missing runs`);
   if (runs["using"] === "composite") {
     checkStepPins(runs["steps"], file);

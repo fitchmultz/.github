@@ -124,14 +124,9 @@ await test("fork-package cache keys hash every pack-fork script input instead of
     assert.doesNotMatch(key, /automation-ref|workflow_sha/);
     assert.ok(key.includes("automation/package.json"));
     assert.ok(key.includes(".pi-fork-cache-inputs/**"));
-    assert.match(
-      workflow,
-      /id: package-cache\n        env:\n          SCRIPTS_ROOT: \*workflow-scripts-root/,
-    );
     for (const file of scripts) {
-      assert.ok(workflow.includes(`            /scripts/${file}\n`));
       assert.ok(
-        key.includes(`format('{0}/scripts/${file}', env.SCRIPTS_ROOT)`),
+        key.includes(`'automation/scripts/${file}'`),
         `Fork cache key must hash ${file} from the same checkout as the build`,
       );
     }
@@ -151,15 +146,12 @@ await test("fork-package only restores npm tarballs when the packaged host cache
 
 await test("fork checkout uses runner temp even from a .github workspace, and checks the resolved temp path", async (t) => {
   const pack = compatibilityJob("fork-package");
-  const invocation = 'bash "$SCRIPTS_ROOT/scripts/checkout-fork-temp.sh"';
+  const invocation = "bash automation/scripts/checkout-fork-temp.sh";
   assert.ok(pack.includes(`run: &checkout-fork ${invocation} checkout "$FORK_REF"`));
   assert.ok(releasePreparation.includes(`run: ${invocation} checkout "$FORK_REF"`));
   for (const workflow of [pack, releasePreparation]) {
     assert.ok(workflow.includes(`run: ${invocation} stage-cache-inputs`));
-    assert.match(
-      workflow,
-      /SCRIPTS_ROOT: \*workflow-scripts-root\n        run: (?:&build-fork )?\|\n(?: {10}.*\n)* {10}node "\$GITHUB_WORKSPACE\/\$SCRIPTS_ROOT\/scripts\/pack-fork\.mjs"/,
-    );
+    assert.ok(workflow.includes('node "$GITHUB_WORKSPACE/automation/scripts/pack-fork.mjs"'));
   }
   const helper = fileURLToPath(new URL("../scripts/checkout-fork-temp.sh", import.meta.url));
   const f = fixture(t);
@@ -257,11 +249,11 @@ await test("private fork lanes checkout the resolved fork and run the shared off
   );
   assert.match(
     lane,
-    /- name: Check out the pinned fork in runner temp for local qualification\n[^\n]*\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SCRIPTS_ROOT: \*workflow-scripts-root\n        run: \*checkout-fork\n/,
+    /- name: Check out the pinned fork in runner temp for local qualification\n[^\n]*\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n        run: \*checkout-fork\n/,
   );
   assert.match(
     lane,
-    /if: \*private-local-fork\n        working-directory: \*fork-build-dir\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: \$\{\{ inputs\.fork-source-artifact \}\}\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n          SCRIPTS_ROOT: \*workflow-scripts-root\n        run: \*build-fork\n/,
+    /if: \*private-local-fork\n        working-directory: \*fork-build-dir\n        env:\n          FORK_REF: \$\{\{ needs\.resolve\.outputs\.fork-ref \}\}\n          SOURCE_ARTIFACT: \$\{\{ inputs\.fork-source-artifact \}\}\n          PI_OFFLINE: '1'\n          PI_TELEMETRY: '0'\n        run: \*build-fork\n/,
   );
 
   const script = pack.match(/run: &build-fork \|\n((?: {10}.*\n)+)/)?.[1];
@@ -271,10 +263,7 @@ await test("private fork lanes checkout the resolved fork and run the shared off
 node() { printf 'node %s\\n' "$*"; }
 git() { printf 'git %s\\n' "$*"; }
 ${script}`;
-  for (const { SOURCE_ARTIFACT, SCRIPTS_ROOT } of [
-    { SOURCE_ARTIFACT: "", SCRIPTS_ROOT: "automation" },
-    { SOURCE_ARTIFACT: "native-source", SCRIPTS_ROOT: "workflow-source" },
-  ]) {
+  for (const SOURCE_ARTIFACT of ["", "native-source"]) {
     const output = execFileSync("bash", ["-e", "-c", build], {
       encoding: "utf8",
       env: {
@@ -283,7 +272,6 @@ ${script}`;
         RUNNER_TEMP: "/runner",
         GITHUB_WORKSPACE: "/work/.github/.github",
         FORK_REF: ref,
-        SCRIPTS_ROOT,
       },
     });
     assert.deepEqual(output.trimEnd().split("\n"), [
@@ -292,7 +280,7 @@ ${script}`;
         ? ["npm --prefix packages/ai run hydrate-model-data -- --from-snapshot"]
         : []),
       "npm run build:offline",
-      `node /work/.github/.github/${SCRIPTS_ROOT}/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
+      `node /work/.github/.github/automation/scripts/pack-fork.mjs . /runner/fork-package ${ref}`,
       "git diff --exit-code",
     ]);
   }
@@ -682,6 +670,7 @@ await test("non-compatibility changes intentionally skip the fleet through the r
     "scripts/oxlint-ts-comments.mjs",
     "scripts/quality-compiler-sandbox.mjs",
     "scripts/resolve-node-version.mjs",
+    "scripts/update-automation.mjs",
     "scripts/workflow-architecture.mjs",
     "scripts/workflow-pins.mjs",
     "scripts/npm-version.mjs",

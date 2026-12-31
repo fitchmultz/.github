@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { readObject, writeJson } from "../scripts/json-io.mjs";
 import { spawnCapture } from "../scripts/process.mjs";
 import { readRecord } from "../scripts/validation.mjs";
@@ -117,6 +118,8 @@ const baseCompilerOptions = {
 /** @param {NodeJS.ProcessEnv} [overrides] @returns {NodeJS.ProcessEnv} */
 function hermeticEnv(overrides = {}) {
   const env = { ...process.env };
+  // Oxlint's GitHub annotation formatter omits JS plugin exception messages.
+  delete env["GITHUB_ACTIONS"];
   delete env["FORCE_COLOR"];
   delete env["NO_COLOR"];
   delete env["NODE_OPTIONS"];
@@ -238,6 +241,10 @@ await test(
       assert.notEqual(firstViolation(suffix, " @ts-ignore long description here"), undefined);
       assert.notEqual(firstViolation(suffix, " @ts-nocheck long description here"), undefined);
       assert.notEqual(firstViolation(suffix, " @TS-EXPECT-ERROR long description"), undefined);
+      assert.notEqual(
+        firstViolation(suffix, " \uFEFF@ts-expect-error long description"),
+        undefined,
+      );
     }
     for (const rejectedFile of ["a.test.ts", "a.spec.ts", "a.test-d.js", "a.d.ts", "a.mjs"]) {
       assert.notEqual(
@@ -415,6 +422,7 @@ await test(
     track("types.d.ts", "export declare const value: number;\n");
     track("types.d.mts", "export declare const mtsValue: number;\n");
     track("types.d.cts", "export declare const ctsValue: number;\n");
+    track("style.d.css.ts", "declare const styles: MissingStyleType;\nexport default styles;\n");
     track(
       "tsconfig.json",
       JSON.stringify({
@@ -424,14 +432,21 @@ await test(
           checkJs: true,
           skipLibCheck: true,
         },
-        files: ["index.ts", "helper.mjs", "types.d.ts", "types.d.mts", "types.d.cts"],
+        files: [
+          "index.ts",
+          "helper.mjs",
+          "style.d.css.ts",
+          "types.d.ts",
+          "types.d.mts",
+          "types.d.cts",
+        ],
       }),
     );
     const skipLib = run(["check"]);
     assert.equal(skipLib.status, 1, skipLib.stdout);
     assert.match(
       skipLib.stdout,
-      /tsconfig\.json skips type checking: types\.d\.cts types\.d\.mts types\.d\.ts/,
+      /tsconfig\.json skips type checking: style\.d\.css\.ts types\.d\.cts types\.d\.mts types\.d\.ts/,
     );
   },
 );
@@ -611,10 +626,11 @@ await test(
       5,
       rejected.stdout,
     );
+    const diagnostics = stripVTControlCharacters(rejected.stdout);
     // Multiline block comment starts on line 4, offending @ts-ignore is on line 5 col 4.
-    assert.match(rejected.stdout, /example\.spec-d\.ts:5:4:/, rejected.stdout);
+    assert.match(diagnostics, /example\.spec-d\.ts:5:4\b/, diagnostics);
     // Indented multiline block comment with offending @ts-ignore on line 6 (lineOffset === 0) col 6.
-    assert.match(rejected.stdout, /example\.spec-d\.ts:6:6:/, rejected.stdout);
+    assert.match(diagnostics, /example\.spec-d\.ts:6:6\b/, diagnostics);
   },
 );
 
@@ -678,9 +694,14 @@ await test(
 
     const bypassedDirective = runQuality(
       `// oxlint-disable-next-line repo-policy/ban-ts-comment\n// @ts-nocheck\n${originalCommon}`,
+      ["lint"],
     );
     assert.equal(bypassedDirective.status, 1, bypassedDirective.stdout);
-    assert.match(bypassedDirective.stdout, /^lint: exit 0$/m, bypassedDirective.stdout);
+    assert.match(bypassedDirective.stdout, /^lint: exit 1$/m, bypassedDirective.stdout);
+    assert.match(
+      bypassedDirective.stdout + bypassedDirective.stderr,
+      /Disabling repo-policy\/ban-ts-comment is prohibited/,
+    );
     assert.match(bypassedDirective.stdout, /^directives: exit 1$/m, bypassedDirective.stdout);
     writeFileSync(observerPath, `// @TS-NOCHECK\n${readFileSync(observerPath, "utf8")}`);
     const observer = runQuality(originalCommon);

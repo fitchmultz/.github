@@ -428,8 +428,29 @@ async function retryCandidate(releaseRun, id, sha, workflowRunFinalize, token) {
     return;
   }
   const retry = releaseRun["conclusion"] === "failure" && candidate ? "rerun-failed-jobs" : "rerun";
+  if (retry === "rerun") {
+    requirePinnedRerun(releaseRun, id);
+  }
   await request(`actions/runs/${id}/${retry}`, { method: "POST", token });
   console.log(`Requested ${retry} for npm release run ${id}`);
+}
+
+// A full rerun resolves branches again; retrying failed jobs retains the original workflow SHAs.
+/** @param {Record<string, unknown>} releaseRun @param {number} id */
+function requirePinnedRerun(releaseRun, id) {
+  const shared = records(releaseRun["referenced_workflows"] ?? []).filter(
+    ({ path }) =>
+      typeof path === "string" && /^fitchmultz\/\.github\/\.github\/workflows\//i.test(path),
+  );
+  const sha = shared[0]?.["sha"];
+  assert.ok(
+    typeof sha === "string" &&
+      FULL_SHA_PATTERN.test(sha) &&
+      shared.every(
+        (workflow) => workflow["sha"] === sha && string(workflow["path"]).endsWith(`@${sha}`),
+      ),
+    `Cannot fully rerun release ${id} without a single immutable automation revision. For an unpublished failure, pin the workflows on main and dispatch npm-version.yml with supersede-version and supersede-source.`,
+  );
 }
 
 /** @param {string} source @param {string} tree @param {string} file */
@@ -537,6 +558,22 @@ async function reconcile({ source, entry, repository, appSlug, recovery }) {
   async function reconcileMain() {
     git(source, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "--tags"]);
     const main = git(source, ["rev-parse", "refs/remotes/origin/main"]);
+    const caller = process.env["GITHUB_SHA"] ?? "";
+    assert.match(caller, FULL_SHA_PATTERN, "Expected the caller commit in GITHUB_SHA");
+    // A queued job may see newer package changes, but must not bump under a superseded caller.
+    assert.equal(
+      git(source, [
+        "diff",
+        "--name-only",
+        caller,
+        main,
+        "--",
+        ".github/workflows/npm-version.yml",
+        ".github/workflows/npm-release.yml",
+      ]),
+      "",
+      "Release workflows changed on main. Run npm-version.yml again from current main.",
+    );
     const commits = history(source, "refs/remotes/origin/main");
     const latestBump = await versionCommit(commits, inspectCommit, source, expectedBotLogin);
     const data = await npmMetadata(entry, repository);
@@ -841,7 +878,7 @@ declared chord.plugins manifest update directly onto main when installable packa
 changed. Supersession requires an operator workflow_dispatch of the trusted npm-version.yml
 caller to advance past a failed, npm-unpublished version while preserving release records.
 
-Required environment: GITHUB_ACTIONS, GITHUB_REF, GITHUB_REPOSITORY, GITHUB_EVENT_NAME,
+Required environment: GITHUB_ACTIONS, GITHUB_REF, GITHUB_SHA, GITHUB_REPOSITORY, GITHUB_EVENT_NAME,
 GH_TOKEN, and RELEASE_GH_TOKEN. Supersession also requires GITHUB_WORKFLOW_REF.
 Exit codes: 0 on success (including no change) or help, 1 on error.`);
     return;

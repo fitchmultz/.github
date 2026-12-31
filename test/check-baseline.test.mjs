@@ -54,12 +54,12 @@ const link = "https://fitchhub.com/standards/agent-baseline.md";
 const recordFile = ".fitchhub/standards-record.json";
 const baselineStandard = {
   slug: "agent-baseline",
-  version: "v1.8",
-  url: "https://fitchhub.com/standards/agent-baseline/v1.8.md",
+  version: "v1.9",
+  url: "https://fitchhub.com/standards/agent-baseline/v1.9.md",
 };
 const waiver = {
   id: "test-waiver",
-  rule: "agent-baseline/workflow-pin",
+  rule: "oxlint-oxfmt/skip-lib-check",
   scope: "AGENTS.md",
   reason: "Exercise the baseline waiver gate.",
   compensatingCheck: "Run the fixture checks.",
@@ -578,24 +578,23 @@ await test(
 
 await test("automation pins its own workflow and action dependencies", options, async () => {
   const { parse } = await import("yaml");
-  const {
-    actionFilePattern,
-    checkActionPins,
-    checkWorkflowPins,
-    workflowFilePattern,
-    workflowPinWaiverScopes,
-  } = await import("../scripts/workflow-pins.mjs");
+  const { actionFilePattern, checkRepositoryWorkflowPins, workflowFilePattern } =
+    await import("../scripts/workflow-pins.mjs");
   const cwd = fileURLToPath(new URL("../", import.meta.url));
-  const scopes = workflowPinWaiverScopes(cwd);
   const files = execFileSync("git", ["ls-files", "-z"], { cwd, encoding: "utf8" }).split("\0");
+  /** @type {[string, Record<string, unknown>][]} */
+  const workflows = [];
+  /** @type {[string, Record<string, unknown>][]} */
+  const actions = [];
   for (const file of files) {
     if (workflowFilePattern.test(file)) {
-      checkWorkflowPins(file, readRecord(parse(readFileSync(join(cwd, file), "utf8"))), scopes);
+      workflows.push([file, readRecord(parse(readFileSync(join(cwd, file), "utf8")))]);
     }
     if (actionFilePattern.test(file)) {
-      checkActionPins(file, readRecord(parse(readFileSync(join(cwd, file), "utf8"))));
+      actions.push([file, readRecord(parse(readFileSync(join(cwd, file), "utf8")))]);
     }
   }
+  checkRepositoryWorkflowPins(workflows, actions);
 });
 
 await test(
@@ -696,59 +695,42 @@ await test("baseline checks docker image pins in root action metadata", options,
 });
 
 await test(
-  "privileged first-party @main calls require an active workflow pin waiver covering the caller",
+  "baseline never waives privileged floating calls and compares pins across workflow files",
   options,
   (t) => {
     const { track, run } = checkout(t);
     track("AGENTS.md", link);
-    const file = ".github/workflows/caller.yml";
-    const uses = "fitchmultz/.github/.github/workflows/baseline.yml@main";
-
-    /** @param {Record<string, unknown>} [job] @param {Record<string, unknown>} [workflow] */
-    const caller = (job = {}, workflow = {}) =>
-      track(file, JSON.stringify({ on: "push", jobs: { caller: { uses, ...job } }, ...workflow }));
-
-    caller();
+    const scope = ".github/workflows/npm-version.yml";
+    const shared = "fitchmultz/.github/.github/workflows";
+    const sha = "a".repeat(40);
+    const caller = (/** @type {string} */ ref) =>
+      track(
+        scope,
+        JSON.stringify({
+          on: "workflow_dispatch",
+          permissions: { actions: "write", contents: "read" },
+          jobs: { bump: { uses: `${shared}/npm-release-bump.yml@${ref}`, secrets: "inherit" } },
+        }),
+      );
+    caller("main");
+    track(recordFile, standardsRecord([{ ...waiver, rule: "agent-baseline/workflow-pin", scope }]));
+    assert.match(run(1), /npm-version\.yml: bump uses: .*full 40-character commit SHA/);
+    track(recordFile, standardsRecord([]));
+    track(
+      ".github/workflows/ci.yml",
+      JSON.stringify({
+        on: "pull_request",
+        permissions: { contents: "read" },
+        jobs: {
+          baseline: { uses: `${shared}/baseline.yml@main` },
+          checks: { uses: `${shared}/pi-compatibility.yml@${sha}` },
+        },
+      }),
+    );
+    caller(sha);
     run(0);
-    for (const job of [
-      { secrets: "inherit" },
-      { secrets: { token: "${{ secrets.TOKEN }}" } },
-      { permissions: { "id-token": "write" } },
-      { permissions: "write-all" },
-    ]) {
-      caller(job);
-      assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
-    }
-    caller({}, { permissions: "write-all" });
-    assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
-    for (const permissions of [{ contents: "read" }, {}]) {
-      caller({ permissions }, { permissions: { "id-token": "write" } });
-      run(0);
-    }
-    caller({}, { permissions: { "id-token": "write" } });
-    for (const unrelatedRule of [
-      "oxlint-oxfmt/skip-lib-check",
-      "agent-baseline/workflow-runner-architecture",
-    ]) {
-      track(recordFile, standardsRecord([{ ...waiver, scope: ".", rule: unrelatedRule }]));
-      assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
-    }
-    track(recordFile, standardsRecord([waiver]));
-    assert.match(run(1), /caller\.yml: caller uses: .*agent-baseline\/workflow-pin waiver/);
-
-    caller({ secrets: "inherit" }, { permissions: { "id-token": "write" } });
-    for (const [scope, rule] of [
-      [file, "agent-baseline/workflow-pin"],
-      [".github/workflows", "agent-baseline/github-actions-sha-pin"],
-      [".", "agent-baseline/workflow-pin"],
-    ]) {
-      track(recordFile, standardsRecord([{ ...waiver, scope, rule }]));
-      run(0);
-    }
-    track(recordFile, standardsRecord([{ ...waiver, scope: file, expiresOn: "2000-01-01" }]));
-    assert.match(run(1), /Waiver test-waiver expired/);
-    track(recordFile, standardsRecord([{ ...waiver, scope: file, removalCommand: "exit 0" }]));
-    assert.match(run(1), /Waiver test-waiver is stale: removalCommand exited 0/);
+    caller("b".repeat(40));
+    assert.match(run(1), /found multiple SHAs/);
   },
 );
 
@@ -1579,6 +1561,26 @@ await test(
     const missing = run(1);
     assert.match(missing, /ENOENT:.*invalid\/action\.yml/);
     assert.doesNotMatch(missing, /invalid\/action\.yml: invalid YAML/);
+  },
+);
+
+await test(
+  "actionlint allows only the two missing workflow identity properties on job",
+  options,
+  (t) => {
+    const { track, run } = checkout(t);
+    track("AGENTS.md", link);
+    const check = (/** @type {string} */ expression) =>
+      track(
+        ".github/workflows/identity.yml",
+        `on: workflow_call\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n        env:\n          IDENTITY: \${{ ${expression} }}\n`,
+      );
+    check("job.workflow_sha || job.workflow_repository");
+    run(0);
+    check("job.workflow_shas");
+    assert.match(run(1), /property "workflow_shas" is not defined/);
+    check("runner.workflow_sha");
+    assert.match(run(1), /property "workflow_sha" is not defined/);
   },
 );
 

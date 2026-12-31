@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       automation-ref:
-        description: Optional override for the automation commit; defaults to the workflow's resolved SHA
+        description: Expected automation commit; when provided, must match the called workflow SHA
         required: false
         default: ''
         type: string
@@ -86,17 +86,22 @@ jobs:
       - name: Validate automation ref
         env:
           LC_ALL: C
-          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+          AUTOMATION_REF: ${{ job.workflow_sha }}
+          EXPECTED_AUTOMATION_REF: ${{ inputs.automation-ref }}
         shell: bash
         run: |
           if [[ ! "$AUTOMATION_REF" =~ ^[a-f0-9]{40}$ ]]; then
             printf 'AUTOMATION_REF must be a full lowercase commit SHA\n' >&2
             exit 1
           fi
+          if [[ -n "$EXPECTED_AUTOMATION_REF" && "$EXPECTED_AUTOMATION_REF" != "$AUTOMATION_REF" ]]; then
+            printf 'automation-ref must match the called workflow SHA (%s)\n' "$AUTOMATION_REF" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
-          ref: ${{ inputs.automation-ref || job.workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -132,7 +137,6 @@ jobs:
         with:
           path: .pi-official-installer-cache/official-installer.json
           key: official-installer-v1-${{ steps.targets.outputs.officialVersion }}-${{ steps.targets.outputs.officialInstallerSha256 }}
-      # Split here so callers pinning an older resolver still use the same frozen lanes.
       - id: lanes
         env:
           MATRIX: ${{ steps.targets.outputs.matrix }}
@@ -180,41 +184,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
-          ref: ${{ inputs.automation-ref || job.workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           path: automation
           persist-credentials: false
-      - &checkout-workflow-scripts
-        name: Check out the workflow's runner scripts for pinned automation
-        id: workflow-scripts
-        if: >-
-          ${{ inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha &&
-          (runner.os == 'Linux' || (matrix.host == 'fork' && inputs.fork-artifact == '' && github.event.repository.private == true)) }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: &workflow-scripts-checkout
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: workflow-source
-          persist-credentials: false
-          sparse-checkout: |
-            /scripts/apt-install.sh
-            /scripts/apt_wait_locks.py
-            /scripts/checkout-fork-temp.sh
-            /scripts/fleet.mjs
-            /scripts/install-baseline-tools.sh
-            /scripts/json-io.mjs
-            /scripts/npm-registry.mjs
-            /scripts/pack-fork.mjs
-            /scripts/process.mjs
-            /scripts/setup-linux-dns.sh
-            /scripts/validation.mjs
-            /scripts/workspace.mjs
-          sparse-checkout-cone-mode: false
       - &linux-setup
         name: Configure hosted Linux DNS
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        env:
-          DNS_ROOT: &workflow-scripts-root ${{ steps.workflow-scripts.outcome == 'success' && 'workflow-source' || 'automation' }}
-        run: bash "$DNS_ROOT/scripts/setup-linux-dns.sh"
+        run: bash automation/scripts/setup-linux-dns.sh
       - &checkout-extension
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -234,9 +210,7 @@ jobs:
             extension/package.json
       - name: &linux-linters-name Install verified ShellCheck, actionlint, and Ruff
         if: runner.os == 'Linux'
-        env: &linux-linters-env
-          INSTALL_ROOT: *workflow-scripts-root
-        run: &linux-linters-run bash "$INSTALL_ROOT/scripts/install-baseline-tools.sh"
+        run: &linux-linters-run bash automation/scripts/install-baseline-tools.sh
       - &macos-prerequisites
         name: Install native offline test prerequisites and verified linters (macOS)
         if: runner.os == 'macOS'
@@ -276,9 +250,7 @@ jobs:
       - name: Install native skills packages
         if: runner.os == 'Linux' && matrix.repo == 'pi-agent-skills'
         timeout-minutes: 5
-        env:
-          APT_INSTALL_ROOT: *workflow-scripts-root
-        run: bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" jq librsvg2-bin
+        run: bash automation/scripts/apt-install.sh jq librsvg2-bin ffmpeg
       # The renderer and code-smell tooling belongs to the static suite, or to
       # each full check:compat lane for older sources without split contracts.
       - &skills-assets
@@ -289,8 +261,8 @@ jobs:
           echo "pmd=bbffa3d79e76af8079b2c879ef47d1dff083f42b15384d08b54b15263c077925" >> "$GITHUB_OUTPUT"
           arch="$(dpkg --print-architecture)"
           case "$arch" in
-            amd64) d2=8daa31858e841345798c8b1ab54ef815f07b3f4318f39e764784d23178124001 ;;
-            arm64) d2=fe0223eaa34336154766bbf945507cab79abfc91c8ad0f9a94f08fd4ec8d1ef5 ;;
+            amd64) d2=27655339b1e04f793376067a4da81e72fc8b1ac3a215831b1cfb2c0916eff45f ;;
+            arm64) d2=71432777d55db3cfedb28040cb3948ac83d84e15614e02a2579caa89568b814b ;;
             *) echo "Unsupported D2 architecture: $arch" >&2; exit 1 ;;
           esac
           echo "d2=$d2" >> "$GITHUB_OUTPUT"
@@ -315,7 +287,7 @@ jobs:
           mkdir -p "$dir"
           if [[ ! -f "$dir/d2.tar.gz" ]]; then
             curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
-              -o "$dir/d2.tar.gz" -- "https://github.com/d2lang/d2/releases/download/v0.12.0/d2-v0.12.0-linux-$D2_ARCH.tar.gz"
+              -o "$dir/d2.tar.gz" -- "https://github.com/d2lang/d2/releases/download/v0.12.2/d2-v0.12.2-linux-$D2_ARCH.tar.gz"
           fi
           if [[ ! -f "$dir/pmd.zip" ]]; then
             curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
@@ -342,7 +314,7 @@ jobs:
         name: Verify native skills tools before qualification
         if: *skills-tools
         run: |
-          for tool in uv pmd java d2 rsvg-convert jq; do
+          for tool in uv pmd java d2 rsvg-convert jq ffmpeg ffprobe; do
             command -v "$tool" || { echo "::error::Missing required pi-agent-skills test tool: $tool"; exit 1; }
           done
           uv --version
@@ -398,23 +370,12 @@ jobs:
     env:
       npm_config_cache: ${{ github.workspace }}/.npm-fork-cache
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ inputs.automation-ref || job.workflow_sha }}
-          path: automation
-          persist-credentials: false
-      - name: Check out the workflow's runner scripts for pinned automation
-        id: workflow-scripts
-        if: inputs.automation-ref != '' && inputs.automation-ref != job.workflow_sha
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: *workflow-scripts-checkout
+      - *checkout-automation
       - *linux-setup
       - name: Check out the pinned fork in runner temp
         env:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
-          SCRIPTS_ROOT: *workflow-scripts-root
-        run: &checkout-fork bash "$SCRIPTS_ROOT/scripts/checkout-fork-temp.sh" checkout "$FORK_REF"
+        run: &checkout-fork bash automation/scripts/checkout-fork-temp.sh checkout "$FORK_REF"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.fork-source-artifact != ''
         with: &fork-source-artifact
@@ -428,9 +389,7 @@ jobs:
           tar -xzf .artifacts/source.tar.gz --strip-components=1
           git diff --exit-code
       - name: Stage fork cache inputs
-        env:
-          SCRIPTS_ROOT: *workflow-scripts-root
-        run: bash "$SCRIPTS_ROOT/scripts/checkout-fork-temp.sh" stage-cache-inputs
+        run: bash automation/scripts/checkout-fork-temp.sh stage-cache-inputs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: node
         with:
@@ -439,11 +398,9 @@ jobs:
           package-manager-cache: false
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: package-cache
-        env:
-          SCRIPTS_ROOT: *workflow-scripts-root
         with:
           path: ${{ runner.temp }}/fork-package
-          key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ hashFiles('automation/package.json', format('{0}/scripts/checkout-fork-temp.sh', env.SCRIPTS_ROOT), format('{0}/scripts/fleet.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/json-io.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/npm-registry.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/pack-fork.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/process.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/validation.mjs', env.SCRIPTS_ROOT), format('{0}/scripts/workspace.mjs', env.SCRIPTS_ROOT)) }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
+          key: pi-fork-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-${{ needs.resolve.outputs.fork-ref }}-${{ hashFiles('automation/package.json', 'automation/scripts/checkout-fork-temp.sh', 'automation/scripts/fleet.mjs', 'automation/scripts/json-io.mjs', 'automation/scripts/npm-registry.mjs', 'automation/scripts/pack-fork.mjs', 'automation/scripts/process.mjs', 'automation/scripts/validation.mjs', 'automation/scripts/workspace.mjs') }}-${{ hashFiles('.pi-fork-cache-inputs/**') }}
       - name: Cache npm tarballs only when rebuilding the fork
         if: steps.package-cache.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -480,12 +437,11 @@ jobs:
           SOURCE_ARTIFACT: ${{ inputs.fork-source-artifact }}
           PI_OFFLINE: '1'
           PI_TELEMETRY: '0'
-          SCRIPTS_ROOT: *workflow-scripts-root
         run: &build-fork |
           npm ci --ignore-scripts --no-audit
           if [[ -z "$SOURCE_ARTIFACT" ]]; then npm --prefix packages/ai run hydrate-model-data -- --from-snapshot; fi
           npm run build:offline
-          node "$GITHUB_WORKSPACE/$SCRIPTS_ROOT/scripts/pack-fork.mjs" . "$RUNNER_TEMP/fork-package" "$FORK_REF"
+          node "$GITHUB_WORKSPACE/automation/scripts/pack-fork.mjs" . "$RUNNER_TEMP/fork-package" "$FORK_REF"
           git diff --exit-code
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: toJSON(github.event.repository.private) == 'false'
@@ -526,10 +482,9 @@ jobs:
     timeout-minutes: &lane-timeout ${{ matrix.repo == 'pi-subagents' && 120 || matrix.repo == 'pi-agent-browser-native' && 45 || matrix.repo == 'pi-apply-edits' && matrix.os == 'macos-latest' && 45 || 25 }}
     env: &lane-env
       npm_config_cache: ${{ github.workspace }}/.npm-cache
-      TMUX_VERSION: 3.8a
+      TMUX_VERSION: 3.8b
     steps: &lane-steps
       - *checkout-automation
-      - *checkout-workflow-scripts
       - *linux-setup
       - *checkout-extension
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -553,21 +508,19 @@ jobs:
           path: ${{ runner.temp }}/fork-package
       - name: *linux-linters-name
         if: runner.os == 'Linux' && !matrix.hasStatic
-        env: *linux-linters-env
         run: *linux-linters-run
       - *macos-prerequisites
       - name: Install native offline test prerequisites (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 5
         env:
-          APT_INSTALL_ROOT: *workflow-scripts-root
           SKILLS_TOOLS: ${{ matrix.repo == 'pi-agent-skills' && !matrix.hasStatic }}
         run: |
           extra=()
           if [[ "$SKILLS_TOOLS" == true ]]; then
-            extra=(jq librsvg2-bin)
+            extra=(jq librsvg2-bin ffmpeg)
           fi
-          bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
+          bash automation/scripts/apt-install.sh fd-find ripgrep zstd attr acl libcap2-bin build-essential "${extra[@]}"
           sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: tmux-cache
@@ -579,7 +532,6 @@ jobs:
         if: runner.os == 'Linux' && matrix.repo == 'pi-model-eval'
         timeout-minutes: 5
         env:
-          APT_INSTALL_ROOT: *workflow-scripts-root
           TMUX_CACHE_HIT: ${{ steps.tmux-cache.outputs.cache-hit }}
         run: |
           # Distro tmux <3.7 can drop or stall pane_dead_status on exit.
@@ -590,11 +542,11 @@ jobs:
             cached_version="$("$bin_dir/tmux" -V 2>/dev/null || true)"
           fi
           if [[ "$TMUX_CACHE_HIT" != true || "$cached_version" != "$expected_version" ]]; then
-            bash "$APT_INSTALL_ROOT/scripts/apt-install.sh" bison pkg-config libevent-dev libncurses-dev
+            bash automation/scripts/apt-install.sh bison pkg-config libevent-dev libncurses-dev
             mkdir -p "$bin_dir"
             curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 30 --max-time 120 --retry 3 --retry-delay 2 \
               -o "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -- "https://github.com/tmux/tmux/releases/download/$TMUX_VERSION/tmux-$TMUX_VERSION.tar.gz"
-            echo "fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9  $RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" | sha256sum -c -
+            echo "689bbbcd98b9c70fdca7b40227548ee4d55bf158899a29e9002bdbe011e10e88  $RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" | sha256sum -c -
             tar --no-same-owner -xzf "$RUNNER_TEMP/tmux-$TMUX_VERSION.tar.gz" -C "$RUNNER_TEMP"
             (cd "$RUNNER_TEMP/tmux-$TMUX_VERSION" && ./configure --prefix=/usr/local && make -j"$(nproc)")
             install -m 755 "$RUNNER_TEMP/tmux-$TMUX_VERSION/tmux" "$bin_dir/tmux"
@@ -617,7 +569,6 @@ jobs:
         if: &private-local-fork matrix.host == 'fork' && inputs.fork-artifact == '' && toJSON(github.event.repository.private) == 'true'
         env:
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
-          SCRIPTS_ROOT: *workflow-scripts-root
         run: *checkout-fork
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: &private-fork-source matrix.host == 'fork' && inputs.fork-artifact == '' && toJSON(github.event.repository.private) == 'true' && inputs.fork-source-artifact != ''
@@ -634,7 +585,6 @@ jobs:
           SOURCE_ARTIFACT: ${{ inputs.fork-source-artifact }}
           PI_OFFLINE: '1'
           PI_TELEMETRY: '0'
-          SCRIPTS_ROOT: *workflow-scripts-root
         run: *build-fork
       - name: Qualify the selected host and consumer artifacts
         shell: bash
@@ -777,7 +727,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           OFFICIAL_VERSION: ${{ needs.resolve.outputs.official-version }}
           FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
-          AUTOMATION_REF: ${{ inputs.automation-ref || job.workflow_sha }}
+          AUTOMATION_REF: ${{ job.workflow_sha }}
         run: |
           jq '{testedSha:.include[0].ref, testedTree:env.TESTED_TREE, prHead:env.PR_HEAD, prBase:env.PR_BASE,
             officialVersion:env.OFFICIAL_VERSION, forkRef:env.FORK_REF, automationRef:env.AUTOMATION_REF,

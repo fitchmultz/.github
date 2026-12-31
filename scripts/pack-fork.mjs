@@ -98,6 +98,9 @@ async function checkDeclarations(packages) {
   function scan(file) {
     using declaration = compiler.createSourceFile(file, readFileSync(file, "utf8"));
     const { sourceFile } = declaration;
+    if (!sourceFile.isDeclarationFile) {
+      return [];
+    }
     const specifiers = [
       ...sourceFile.referencedFiles.map(({ fileName }) => ({
         specifier: fileName,
@@ -150,7 +153,7 @@ function checkDeclarationTarball(name, tarballPath, scan) {
   });
   const packageRoot = join(extracted.path, "package");
   for (const entry of readdirSync(packageRoot, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile() || !/\.d\.[cm]?ts$/.test(entry.name)) {
+    if (!entry.isFile() || !entry.name.includes(".d.") || !/\.[cm]?ts$/.test(entry.name)) {
       continue;
     }
     const file = join(entry.parentPath, entry.name);

@@ -321,6 +321,12 @@ await test("manual releases ship current main and queued merges wait for the nex
       {
         id: 99,
         head_sha: bump,
+        referenced_workflows: [
+          {
+            path: "fitchmultz/.github/.github/workflows/npm-release-qualified.yml@main",
+            sha: "a".repeat(40),
+          },
+        ],
         head_branch: "main",
         event: "push",
         status: "completed",
@@ -357,6 +363,19 @@ await test("manual releases ship current main and queued merges wait for the nex
     const s = f.state();
     assert.ok(s.artifacts[0]);
     s.artifacts[0]["expired"] = true;
+    f.setState(s);
+    const blocked = f.reconcile("schedule");
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /Cannot fully rerun release 99.*supersede-source/);
+    assert.doesNotMatch(readFileSync(f.log, "utf8"), /\/runs\/99\/rerun\n/);
+    const sha = "a".repeat(40);
+    assert.ok(s.runs[0]);
+    s.runs[0]["referenced_workflows"] = [
+      {
+        path: `fitchmultz/.github/.github/workflows/npm-release-qualified.yml@${sha}`,
+        sha,
+      },
+    ];
     f.setState(s);
   }
   success(f.reconcile("schedule"));
@@ -513,6 +532,22 @@ await test("manual releases ship current main and queued merges wait for the nex
     git(f.root, "--git-dir", f.remote, "show", "-s", "--format=%B", nextBump),
     new RegExp(sourceMarker(later)),
   );
+});
+
+await test("queued versioning cannot cross a release workflow update", (t) => {
+  const f = fixture(t);
+  writeFileSync(join(f.writer, ".github/workflows/npm-version.yml"), "name: updated automation\n");
+  git(f.writer, "commit", "-am", "Update release automation");
+  git(f.writer, "push", "origin", "main");
+  const main = f.ref();
+  const result = f.invoke(
+    ["reconcile", "--source", f.source, "--app-slug", "pi-durable", "--package-qualified"],
+    "schedule",
+    { GITHUB_SHA: f.first },
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Release workflows changed on main/);
+  assert.equal(f.ref(), main);
 });
 
 await test("concurrent pushes to main during versioning retry cleanly on the fast-forwarded head", (t) => {

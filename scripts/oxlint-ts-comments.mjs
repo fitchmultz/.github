@@ -1,7 +1,7 @@
 import { definePlugin } from "@oxlint/plugins";
 
 const typeTest = /\.(?:test|spec)-d\.(?:[cm]?ts|tsx)$/;
-const directive = /^[\s/*]*@ts-(ignore|nocheck|expect-error)(.*)$/i;
+const directive = /^([\s/*]*)@ts-(ignore|nocheck|expect-error)(.*)$/i;
 const lineBreak = /\r\n|[\r\n\u2028\u2029]/;
 const violationMessage =
   "Only @ts-expect-error with a description of at least 10 characters in a *.test-d or *.spec-d TypeScript file is allowed.";
@@ -12,8 +12,13 @@ function forbidden(line, negativeTest) {
   if (!match) {
     return false;
   }
-  const [, kind, description = ""] = match;
-  return !negativeTest || kind !== "expect-error" || !/^.{10}/u.test(description.trim());
+  const [, prefix = "", kind, description = ""] = match;
+  return (
+    !negativeTest ||
+    kind !== "expect-error" ||
+    prefix.includes("\uFEFF") ||
+    !/^.{10}/u.test(description.trim())
+  );
 }
 
 /**
@@ -40,6 +45,17 @@ export function tsCommentViolations(filename, value) {
   return violations;
 }
 
+/** @param {import("@oxlint/plugins").Context} context */
+function rejectSelfDisable(context) {
+  for (const { type, value } of context.sourceCode.getDisableDirectives().directives) {
+    const rules = value.split(/[,\s]+/u).filter(Boolean);
+    if (type !== "enable" && (rules.length === 0 || rules.includes(context.id))) {
+      // Reporting a diagnostic would let the directive suppress its own enforcement.
+      throw new Error(`Disabling ${context.id} is prohibited in ${context.filename}.`);
+    }
+  }
+}
+
 export default definePlugin({
   meta: { name: "repo-policy" },
   rules: {
@@ -53,6 +69,7 @@ export default definePlugin({
       create(context) {
         return {
           Program() {
+            rejectSelfDisable(context);
             for (const comment of context.sourceCode.getAllComments()) {
               for (const violation of tsCommentViolations(context.filename, comment.value)) {
                 if (violation.lineOffset === 0 && comment.loc.start.line === comment.loc.end.line) {
