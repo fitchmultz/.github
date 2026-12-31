@@ -17,7 +17,7 @@ const baselineWorkflows = new Set(["baseline.yml", "baseline.yaml"]);
 const checkoutAction = /^actions\/checkout@/i;
 const workflowRepoExpr = /^\$\{\{\s*job\.workflow_repository\s*\}\}$/;
 const automationRefExpr =
-  /^\$\{\{\s*(?:needs\.[A-Za-z_][A-Za-z0-9_-]*\.outputs\.automation-ref|inputs\.automation-ref|job\.workflow_sha)\s*\}\}$/;
+  /^\$\{\{\s*(?:needs\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.automation-ref|inputs\.automation-ref|job\.workflow_sha)\s*\}\}$/;
 
 /**
  * @typedef {{
@@ -102,6 +102,16 @@ function requirePin(uses, loc) {
   );
 }
 
+// Actions input names are case-insensitive. Keep the source key for YAML range edits.
+/** @param {unknown} inputs @param {string} name */
+function actionInput(inputs, name) {
+  if (!isRecord(inputs)) {
+    return null;
+  }
+  const key = Object.keys(inputs).find((candidate) => candidate.toLowerCase() === name);
+  return key === undefined ? null : { key, value: inputs[key] };
+}
+
 /** @param {unknown} triggers */
 function requiredAutomationInput(triggers) {
   if (!isRecord(triggers) || Object.keys(triggers).length !== 1) {
@@ -109,7 +119,7 @@ function requiredAutomationInput(triggers) {
   }
   const call = triggers["workflow_call"];
   const inputs = isRecord(call) ? call["inputs"] : undefined;
-  const input = isRecord(inputs) ? inputs["automation-ref"] : undefined;
+  const input = actionInput(inputs, "automation-ref")?.value;
   return isRecord(input) && input["required"] === true && !Object.hasOwn(input, "default");
 }
 
@@ -130,17 +140,17 @@ function resolvedCheckout(repo, ref, triggers) {
 /** @param {Record<string, unknown>} step @param {string} loc @param {unknown} triggers */
 function checkAutomationCheckout(step, loc, triggers) {
   const uses = step["uses"];
-  if (typeof uses !== "string" || !checkoutAction.test(uses) || !isRecord(step["with"])) {
+  if (typeof uses !== "string" || !checkoutAction.test(uses)) {
     return;
   }
-  const repo = step["with"]["repository"];
+  const repo = actionInput(step["with"], "repository")?.value;
   if (
     !isFirstPartyRepo(repo) &&
     !(typeof repo === "string" && workflowRepoExpr.test(repo.trim()))
   ) {
     return;
   }
-  if (!resolvedCheckout(repo, step["with"]["ref"], triggers)) {
+  if (!resolvedCheckout(repo, actionInput(step["with"], "ref")?.value, triggers)) {
     throw new Error(
       `${loc} with.ref: pin a full 40-character commit SHA or use the resolved automation output or required workflow input`,
     );
@@ -174,8 +184,8 @@ function checkJobContainers(job, loc) {
 
 /** @param {Record<string, unknown>} job @param {string | null} workflowName @param {string} loc */
 function checkAutomationRefInput(job, workflowName, loc) {
-  const withObj = job["with"];
-  if (!isRecord(withObj) || !Object.hasOwn(withObj, "automation-ref")) {
+  const input = actionInput(job["with"], "automation-ref");
+  if (input === null) {
     return;
   }
   if (workflowName !== null && noOverrideWorkflows.has(workflowName.toLowerCase())) {
@@ -183,7 +193,7 @@ function checkAutomationRefInput(job, workflowName, loc) {
       `${loc} with.automation-ref: do not override automation-ref on ${workflowName}`,
     );
   }
-  const value = withObj["automation-ref"];
+  const { value } = input;
   if (value === "") {
     return;
   }
@@ -259,13 +269,19 @@ function collectStepRefs(file, basePath, baseLoc, rawSteps, refs) {
     }
     if (
       checkoutAction.test(uses) &&
-      isRecord(step["with"]) &&
-      isFirstPartyRepo(step["with"]["repository"])
+      isFirstPartyRepo(actionInput(step["with"], "repository")?.value)
     ) {
-      const ref = typeof step["with"]["ref"] === "string" ? step["with"]["ref"] : "";
-      if (ref === "" || !automationRefExpr.test(ref.trim())) {
+      const input = actionInput(step["with"], "ref");
+      const ref = typeof input?.value === "string" ? input.value : "";
+      if (!automationRefExpr.test(ref.trim())) {
         refs.push(
-          makeRef(file, `${stepLoc} with.ref`, [...basePath, index, "with", "ref"], ref, ref),
+          makeRef(
+            file,
+            `${stepLoc} with.ref`,
+            [...basePath, index, "with", input?.key ?? "ref"],
+            ref,
+            ref,
+          ),
         );
       }
     }
@@ -287,16 +303,19 @@ function collectJobRefs(file, id, job, refs) {
       }
     }
     if (match !== null || uses.startsWith("./")) {
-      const withObj = job["with"];
-      const val = isRecord(withObj) ? withObj["automation-ref"] : undefined;
-      if (typeof val === "string" && val !== "" && !automationRefExpr.test(val.trim())) {
+      const input = actionInput(job["with"], "automation-ref");
+      if (
+        typeof input?.value === "string" &&
+        input.value !== "" &&
+        !automationRefExpr.test(input.value.trim())
+      ) {
         refs.push(
           makeRef(
             file,
             `${loc} with.automation-ref`,
-            ["jobs", id, "with", "automation-ref"],
-            val,
-            val,
+            ["jobs", id, "with", input.key],
+            input.value,
+            input.value,
           ),
         );
       }
@@ -304,6 +323,112 @@ function collectJobRefs(file, id, job, refs) {
   }
   collectStepRefs(file, ["jobs", id, "steps"], loc, job["steps"], refs);
   return hasRelease;
+}
+
+/** @param {Record<string, unknown>} jobs */
+function automationSources(jobs) {
+  /** @type {string[]} */
+  const sources = [];
+  for (const [id, job] of Object.entries(jobs)) {
+    if (isRecord(job) && typeof job["uses"] === "string") {
+      const name = firstPartyWorkflow.exec(job["uses"])?.[1];
+      if (name !== undefined && /^(?:npm-release-plan|resolve-hosts)\.ya?ml$/.test(name)) {
+        sources.push(id);
+      }
+    }
+  }
+  return sources;
+}
+
+/** @param {unknown} steps */
+function* checkoutInputs(steps) {
+  for (const step of records(steps ?? [])) {
+    if (typeof step["uses"] === "string" && checkoutAction.test(step["uses"])) {
+      yield step["with"];
+    }
+  }
+}
+
+/** @param {Record<string, unknown>} job @param {string[]} sources @param {boolean} called @param {string} loc */
+function checkTransfer(job, sources, called, loc) {
+  const needs = job["needs"];
+  const deps = Array.isArray(needs) ? needs : [needs];
+  const suppliers = sources.filter((id) => deps.includes(id));
+  /** @param {unknown} ref */
+  function checkOutput(ref) {
+    const source = typeof ref === "string" ? automationRefExpr.exec(ref.trim())?.[1] : undefined;
+    if (source !== undefined && !suppliers.includes(source)) {
+      throw new Error(
+        `${loc}: automation-ref must come from a direct dependency on the plan or host resolver`,
+      );
+    }
+  }
+  const uses = job["uses"];
+  if (typeof uses === "string" && (uses.startsWith("./") || firstPartyWorkflow.test(uses))) {
+    checkOutput(actionInput(job["with"], "automation-ref")?.value);
+  }
+  for (const inputs of checkoutInputs(job["steps"])) {
+    if (isFirstPartyRepo(actionInput(inputs, "repository")?.value)) {
+      checkOutput(actionInput(inputs, "ref")?.value);
+    } else if ((called || suppliers.length > 0) && isAutomationPath(inputs)) {
+      throw new Error(
+        `${loc}: the automation checkout must specify repository: fitchmultz/.github`,
+      );
+    }
+  }
+}
+
+/** @param {unknown} inputs */
+function isAutomationPath(inputs) {
+  const path = actionInput(inputs, "path")?.value;
+  return typeof path === "string" && path.trim() === "automation";
+}
+
+// Literal pins are aligned by the collector; expressions must name the output checked above.
+/** @param {Record<string, unknown>} job @param {string} loc */
+function requireTransfer(job, loc) {
+  const ref = actionInput(job["with"], "automation-ref")?.value;
+  if (
+    typeof ref !== "string" ||
+    ref === "" ||
+    (automationRefExpr.test(ref.trim()) && !ref.includes("needs."))
+  ) {
+    throw new Error(
+      `${loc}: pass a pinned automation-ref or an output from the plan or host resolver`,
+    );
+  }
+}
+
+/** @param {Map<string, Record<string, unknown>>} workflows */
+function checkReleaseTransfers(workflows) {
+  for (const [file, workflow] of workflows) {
+    const jobs = workflow["jobs"];
+    if (!isRecord(jobs)) {
+      continue;
+    }
+    const sources = automationSources(jobs);
+    if (sources.length === 0) {
+      continue;
+    }
+    for (const [id, raw] of Object.entries(jobs)) {
+      const job = readRecord(raw);
+      checkTransfer(job, sources, false, `${file}: ${id}`);
+      const uses = job["uses"];
+      const local =
+        typeof uses === "string" && uses.startsWith("./")
+          ? workflows.get(uses.slice(2))
+          : undefined;
+      if (local === undefined || !requiredAutomationInput(local["on"])) {
+        continue;
+      }
+      requireTransfer(job, `${file}: ${id}`);
+      const targets = readRecord(local["jobs"]);
+      const resolvers = automationSources(targets);
+      for (const [name, target] of Object.entries(targets)) {
+        checkTransfer(readRecord(target), resolvers, true, `${String(uses)}: ${name}`);
+      }
+    }
+  }
 }
 
 /**
@@ -319,7 +444,8 @@ export function collectReleaseAutomationRefs(workflows, actions = []) {
   const refs = [];
   let hasRelease = false;
 
-  for (const [file, workflow] of workflows) {
+  const files = new Map(workflows);
+  for (const [file, workflow] of files) {
     if (!isRecord(workflow["jobs"])) {
       continue;
     }
@@ -336,7 +462,11 @@ export function collectReleaseAutomationRefs(workflows, actions = []) {
     }
   }
 
-  return hasRelease ? refs : [];
+  if (!hasRelease) {
+    return [];
+  }
+  checkReleaseTransfers(files);
+  return refs;
 }
 
 /**

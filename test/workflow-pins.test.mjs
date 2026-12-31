@@ -53,8 +53,34 @@ await test("plan and bump cannot redirect the executed revision", () => {
   }
 });
 
+await test("Actions input names are case-insensitive, including in composite actions", () => {
+  const prepare = {
+    uses: `${workflows}/npm-release-prepare.yml@${sha}`,
+    with: { "AUTOMATION-REF": sha },
+  };
+  const checkout = {
+    uses: `actions/checkout@${other}`,
+    with: { Repository: " FitchMultz/.GitHub ", Ref: sha },
+  };
+  const check = () =>
+    checkRepositoryWorkflowPins(
+      [["release.yml", { jobs: { prepare } }]],
+      [["action.yml", { runs: { using: "composite", steps: [checkout] } }]],
+    );
+  check();
+  checkout.with.Ref = other;
+  assert.throws(check, /found multiple SHAs/);
+  checkout.with.Ref = "main";
+  assert.throws(check, /with.ref/);
+  checkout.with.Ref = sha;
+  prepare.with["AUTOMATION-REF"] = other;
+  assert.throws(check, /found multiple SHAs/);
+  prepare.uses = `${workflows}/npm-release-bump.yml@${sha}`;
+  assert.throws(check, /do not override/);
+});
+
 await test("shared checkouts only accept forwarded input from required reusable callers", () => {
-  const inputs = { "automation-ref": { required: true, type: "string" } };
+  const inputs = { "Automation-Ref": { required: true, type: "string" } };
   const checkout = {
     uses: `actions/checkout@${sha}`,
     with: { repository: "fitchmultz/.github", ref: "${{ inputs.automation-ref }}" },
@@ -72,11 +98,62 @@ await test("shared checkouts only accept forwarded input from required reusable 
   assert.throws(() => check("push"), /with.ref/);
 });
 
+await test("publisher jobs use the plan or host resolver and the intended automation checkout", () => {
+  const plan = { uses: `${workflows}/npm-release-plan.yml@${sha}` };
+  const prepare = { uses: `${workflows}/npm-release-prepare.yml@${sha}` };
+  const candidate = {
+    needs: ["plan", "prepare"],
+    uses: "./.github/workflows/candidate.yml",
+    with: { "AUTOMATION-REF": "${{ needs.plan.outputs.automation-ref }}" },
+  };
+  const checkout = {
+    uses: `actions/checkout@${other}`,
+    with: {
+      Path: "automation",
+      Repository: "FitchMultz/.GitHub",
+      Ref: "${{ inputs.automation-ref }}",
+    },
+  };
+  const unrelated = {
+    ...checkout,
+    with: { path: "automation", repository: "other/tools", ref: "main" },
+  };
+  const check = () =>
+    checkRepositoryWorkflowPins([
+      [
+        ".github/workflows/release.yml",
+        { jobs: { plan, prepare, candidate, unrelated: { steps: [unrelated] } } },
+      ],
+      [
+        ".github/workflows/candidate.yml",
+        {
+          on: {
+            workflow_call: { inputs: { "automation-ref": { required: true, type: "string" } } },
+          },
+          jobs: { verify: { steps: [checkout] } },
+        },
+      ],
+    ]);
+  check();
+  candidate.with["AUTOMATION-REF"] = "${{ needs.prepare.outputs.automation-ref }}";
+  assert.throws(check, /plan or host resolver/);
+  candidate.with["AUTOMATION-REF"] = "${{ inputs.automation-ref }}";
+  assert.throws(check, /plan or host resolver/);
+  candidate.with["AUTOMATION-REF"] = "";
+  assert.throws(check, /plan or host resolver/);
+  candidate.with["AUTOMATION-REF"] = other;
+  assert.throws(check, /found multiple SHAs/);
+  candidate.with["AUTOMATION-REF"] = sha;
+  checkout.with.Repository = "${{ github.repository_owner }}/.github";
+  assert.throws(check, /fitchmultz\/\.github/);
+});
+
 await test("one release revision covers nested qualification, checkouts, and composite steps", () => {
   /** @param {Record<string, string>} [pins] */
   function check(pins = {}) {
     const plan = { uses: `${workflows}/npm-release-plan.yml@${sha}` };
     const publish = {
+      needs: "plan",
       uses: `${workflows}/npm-release-qualified.yml@${pins["publish"] ?? sha}`,
       with: { "automation-ref": pins["input"] ?? "${{ needs.plan.outputs.automation-ref }}" },
     };
@@ -93,7 +170,7 @@ await test("one release revision covers nested qualification, checkouts, and com
         ref: pins["checkout"] ?? "${{ needs.resolve.outputs.automation-ref }}",
       },
     };
-    const run = { steps: [checkout, { uses: "./.github/actions/setup" }] };
+    const run = { needs: "resolve", steps: [checkout, { uses: "./.github/actions/setup" }] };
     const setup = {
       uses: `fitchmultz/.github/.github/actions/setup-linux-dns@${pins["action"] ?? sha}`,
     };
@@ -107,6 +184,10 @@ await test("one release revision covers nested qualification, checkouts, and com
   }
   check();
   check({ checkout: sha, input: sha });
+  assert.throws(
+    () => check({ checkout: "${{ needs.other.outputs.automation-ref }}" }),
+    /plan or host resolver/,
+  );
   for (const key of ["publish", "resolve", "checkout", "action", "input"]) {
     assert.throws(() => check({ [key]: other }), /found multiple SHAs/, key);
     assert.throws(() => check({ [key]: "main" }), /full 40-character/, key);
