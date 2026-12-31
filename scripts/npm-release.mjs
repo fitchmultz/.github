@@ -28,7 +28,7 @@ import {
 } from "./validation.mjs";
 import { isolatedEnvironment } from "./workspace.mjs";
 import { prepareHost, resolveHostTargets } from "./hosts.mjs";
-import { buildPackage, packPackage } from "./npm-package.mjs";
+import { buildPackage, packageBuildPaths, packPackage } from "./npm-package.mjs";
 import { metadata, verifyPublication, verifyPublishedBytes } from "./npm-registry-visibility.mjs";
 import {
   githubRelease,
@@ -377,8 +377,9 @@ async function prepare(context) {
   const { manifest, ref, releaseSource, notes } = validatedSource("prepare", source, context);
   await isolatedRelease("npm-release-", async (root, env, signal) => {
     const recovered = validateRecoveredInput(context, manifest.version, notes, env);
+    const { development, officialHost } = packageBuildPaths(root);
     const official = await prepareHost(
-      join(root, "official", "host"),
+      officialHost,
       "official",
       values["official-version"] ?? "latest",
       env,
@@ -404,7 +405,6 @@ async function prepare(context) {
         cpSync(join(recovered.directory, file), join(staging, file));
         return { filename: file, hash: digest, integrity: sri };
       }
-      const development = join(root, "development");
       await buildPackage(source, development, official, env, { signal });
       await runAsync("npm", ["run", "release:dry-run", "--if-present"], {
         cwd: development,

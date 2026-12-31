@@ -655,18 +655,26 @@ await test("nothing is released when main matches the published release apart fr
   );
 });
 
-await test("the published tarball comparison builds against the verified official host", (t) => {
+await test("the comparison rebuilds path-sensitive packages in the published layout", (t) => {
   const f = fixture(t);
   const manifest = read(join(f.writer, "package.json"));
   manifest["files"] = ["index.js"];
   manifest["scripts"] = { build: "node build.cjs" };
   write(join(f.writer, "package.json"), manifest);
   const index = join(f.writer, "index.js");
-  writeFileSync(index, "module.exports = true;\n");
+  writeFileSync(
+    index,
+    "module.exports = true;\n// ../official/host/node_modules/@earendil-works/pi-coding-agent/dist/index.js\n",
+  );
   const tarballPath = packFixture(f.root, f.writer);
+  writeFileSync(index, "module.exports = true;\n");
   writeFileSync(
     join(f.writer, "build.cjs"),
-    'require("node:assert/strict").equal(require("@earendil-works/pi-coding-agent/dist/index.js"), true);\n',
+    `const entry = require.resolve("@earendil-works/pi-coding-agent/dist/index.js");
+require("node:assert/strict").equal(require(entry), true);
+const origin = require("node:path").relative(process.cwd(), entry);
+require("node:fs").appendFileSync("index.js", "// " + origin + "\\n");
+`,
   );
   const main = f.advance("Build an unchanged package");
   const s = f.state();

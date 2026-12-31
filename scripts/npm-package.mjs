@@ -106,6 +106,15 @@ export function previousPluginVersion(text) {
   }
 }
 
+/** @param {string} root */
+export function packageBuildPaths(root) {
+  // Bundlers can embed paths relative to the source checkout in packed output.
+  return {
+    development: join(root, "development"),
+    officialHost: join(root, "official", "host"),
+  };
+}
+
 /**
  * Stages `source`, a clean checkout of the commit to release, in `development` and builds it the way every release
  * candidate is built: imports and types resolve from the prepared `official` host, and the locked dependencies

@@ -26,7 +26,13 @@ import {
 } from "./validation.mjs";
 import { isolatedEnvironment } from "./workspace.mjs";
 import { prepareHost } from "./hosts.mjs";
-import { buildPackage, packageDifference, packPackage, publishedTarball } from "./npm-package.mjs";
+import {
+  buildPackage,
+  packageBuildPaths,
+  packageDifference,
+  packPackage,
+  publishedTarball,
+} from "./npm-package.mjs";
 import {
   githubRelease,
   identity,
@@ -166,11 +172,11 @@ async function comparePublishedPackage(source, main, published, root) {
       "",
       "The main checkout has uncommitted files",
     );
-    const development = join(root, "development");
+    const { development, officialHost } = packageBuildPaths(root);
     await buildPackage(
       source,
       development,
-      await prepareHost(join(root, "host"), "official", "latest", env),
+      await prepareHost(officialHost, "official", "latest", env),
       env,
     );
     const candidate = join(root, packPackage(development, root, env).filename);
