@@ -42,6 +42,10 @@ await test("non-qualification changes skip the fleet and preserve unusual filena
     "test/hosts.test.mjs",
     "scripts/npm-release.mjs",
     ".github/workflows/baseline.yml",
+    ".github/actionlint.yaml",
+    ".github/workflows/macos-run.yml",
+    ".github/workflows/macos-worker.yml",
+    "scripts/macos-capacity.mjs",
   ];
   for (const path of paths) {
     f.write(path, "changed\n");
@@ -143,15 +147,15 @@ await test("removals, object order, and release-only settings do not require qua
   planned(f.scope(f.commit()), "", "linux");
 });
 
-await test("changed macOS runtime lanes qualify all platforms, even alongside Linux-only edits", (t) => {
+await test("changed macOS and Xcode runtime lanes qualify all platforms, even alongside Linux-only edits", (t) => {
   const f = scopeFixture(t);
-  f.fleet([{ repo: "pi-fitch-kit" }, { repo: "pi-zai-mcp", extraPlatforms: ["macos-latest"] }]);
+  f.fleet([{ repo: "pi-fitch-kit" }, { repo: "pi-zai-mcp", extraPlatforms: ["xcode-27"] }]);
   const extra = f.commit();
   planned(f.scope(extra), "fitchmultz/pi-zai-mcp", "all");
 
   f.fleet([
     { repo: "pi-fitch-kit", os: "macos-latest" },
-    { repo: "pi-zai-mcp", extraPlatforms: ["macos-latest"] },
+    { repo: "pi-zai-mcp", extraPlatforms: ["xcode-27"] },
   ]);
   f.write("scripts/setup-linux-dns.sh", "Linux runtime change\n");
   planned(f.scope(f.commit(), "pull_request", extra), "all", "all");

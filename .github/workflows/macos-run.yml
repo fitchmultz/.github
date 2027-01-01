@@ -1,0 +1,241 @@
+name: macOS CI
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        type: string
+        required: true
+      suite:
+        type: string
+        required: true
+      workflow:
+        description: Caller workflow filename for hosted worker dispatch
+        type: string
+        default: ''
+      mode:
+        type: string
+        default: hosted-first
+      pickup-timeout-seconds:
+        type: number
+        default: 120
+      claim-timeout-seconds:
+        type: number
+        default: 90
+      timeout-minutes:
+        type: number
+        default: 95
+      private-runs-on:
+        type: string
+        default: '["self-hosted","macOS","ARM64"]'
+    outputs:
+      route:
+        description: Successful macOS execution route
+        value: ${{ jobs.private.outputs.route || jobs.result.outputs.route }}
+
+permissions: {}
+
+jobs:
+  private:
+    name: >-
+      ${{ toJSON(github.event.repository.private) == 'false' && 'macOS (private runner)' ||
+        (github.event.repository.private == true &&
+        vars.SELF_HOSTED_RUNNERS == 'true' &&
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
+           github.ref == 'refs/heads/main' && github.ref_type == 'branch') ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        )) && format('macOS ({0})', inputs.profile) || 'macOS - CI not run (no admitted free runner)' }}
+    if: >-
+      ${{ github.event.repository.private == true &&
+        vars.SELF_HOSTED_RUNNERS == 'true' &&
+        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
+        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
+        (
+          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
+           github.ref == 'refs/heads/main' && github.ref_type == 'branch') ||
+          (github.event_name == 'pull_request' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
+        ) }}
+    runs-on: ${{ fromJSON(inputs.private-runs-on) }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes) }}
+    permissions:
+      contents: read
+    outputs:
+      route: ${{ steps.record.outputs.route }}
+    env: &suite-env
+      MAC_PROFILE: ${{ inputs.profile }}
+      MAC_SUITE: ${{ inputs.suite }}
+      MAC_EVENT: ${{ github.event_name }}
+      MAC_MODE: ${{ inputs.mode }}
+      MAC_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+    steps:
+      - &validate
+        name: Validate macOS inputs
+        shell: bash
+        run: |
+          case "$MAC_PROFILE" in
+            macos-26|xcode-27) ;;
+            *) echo 'Invalid macOS profile' >&2; exit 1 ;;
+          esac
+          export LC_ALL=C
+          if [[ ! "$MAC_SUITE" =~ ^[a-z0-9._-]+(,[a-z0-9._-]+)*$ || ${#MAC_SUITE} -gt 128 ]]; then
+            echo 'Invalid macOS suite list' >&2
+            exit 1
+          fi
+          seen=,
+          IFS=, read -ra suites <<< "$MAC_SUITE"
+          for suite in "${suites[@]}"; do
+            if [[ "$seen" == *",$suite,"* ]]; then
+              echo 'Duplicate macOS suite' >&2
+              exit 1
+            fi
+            seen+="$suite,"
+          done
+          if [[ ! "$MAC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]{0,2}$ || "$MAC_TIMEOUT_MINUTES" -gt 120 ]]; then
+            echo 'macOS timeout-minutes must be a whole number from 1 to 120' >&2
+            exit 1
+          fi
+          case "$MAC_MODE" in
+            hosted-first|local-first|hosted-only) ;;
+            *) echo 'Invalid macOS mode' >&2; exit 1 ;;
+          esac
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          check-latest: true
+          package-manager-cache: false
+      - &suites
+        name: Run macOS suites
+        shell: bash
+        run: |
+          IFS=, read -ra suites <<< "$MAC_SUITE"
+          worktree="$(mktemp -d "$RUNNER_TEMP/mac-suite.XXXXXXXX")"
+          cleanup() {
+            if [[ -f "$worktree/.git" ]]; then
+              git worktree remove --force -- "$worktree"
+            elif [[ -d "$worktree" ]]; then
+              rmdir -- "$worktree"
+            fi
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          for suite in "${suites[@]}"; do
+            git worktree add --detach -- "$worktree" HEAD
+            (cd "$worktree" && GITHUB_EVENT_NAME="$MAC_EVENT" CI_MAC_EVENT="$MAC_EVENT" bash scripts/ci-mac.sh "$suite")
+            git worktree remove --force -- "$worktree"
+          done
+          trap - EXIT INT TERM
+      - name: Record the private runner result
+        id: record
+        run: echo 'route=private-local' >> "$GITHUB_OUTPUT"
+
+  capacity:
+    name: macOS capacity (${{ inputs.profile }})
+    if: >-
+      ${{ toJSON(github.event.repository.private) == 'false' &&
+        inputs.mode != 'hosted-only' &&
+        github.actor_id == '57411549' && github.triggering_actor == 'fitchmultz' &&
+        (
+          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
+           github.ref == 'refs/heads/main' && github.ref_type == 'branch') ||
+          (github.event_name == 'pull_request' &&
+           github.base_ref == 'main' &&
+           github.event.pull_request.head.repo.full_name != '' &&
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           github.event.pull_request.user.id == 57411549)
+        ) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes) }}
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    outputs:
+      route: ${{ steps.local.outputs.route || steps.hosted.outputs.route }}
+    env: *suite-env
+    steps:
+      - *validate
+      - name: Start the shared capacity budget
+        run: echo "MAC_STARTED_AT_MS=$(date +%s)000" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - *node
+      - name: Try free hosted macOS (${{ inputs.profile }})
+        id: hosted
+        if: inputs.mode == 'hosted-first' && inputs.workflow != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_WORKFLOW: ${{ inputs.workflow }}
+          MAC_PICKUP_TIMEOUT_SECONDS: ${{ inputs.pickup-timeout-seconds }}
+        run: node scripts/macos-capacity.mjs hosted
+      - name: 'Check isolated macOS capacity: ${{ inputs.profile }}:${{ inputs.suite }} @ ${{ github.sha }}'
+        id: local
+        if: steps.hosted.outputs.route != 'hosted-passed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_CLAIM_TIMEOUT_SECONDS: ${{ inputs.claim-timeout-seconds }}
+        run: node scripts/macos-capacity.mjs local
+
+  hosted:
+    name: macOS hosted (${{ inputs.profile }})
+    needs: [capacity]
+    if: >-
+      ${{ !cancelled() && toJSON(github.event.repository.private) == 'false' &&
+        (needs.capacity.result == 'skipped' ||
+         (needs.capacity.result == 'success' && needs.capacity.outputs.route == 'hosted-fallback')) }}
+    runs-on: ${{ (inputs.profile == 'macos-26' || inputs.profile == 'xcode-27') && inputs.profile || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes) }}
+    permissions:
+      contents: read
+    env: *suite-env
+    steps:
+      - *validate
+      - *checkout
+      - *node
+      - *suites
+
+  result:
+    name: macOS
+    needs: [capacity, hosted]
+    if: always() && toJSON(github.event.repository.private) == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      route: ${{ steps.result.outputs.route }}
+    steps:
+      - name: Require a passing macOS suite
+        id: result
+        shell: bash
+        env:
+          CAPACITY_RESULT: ${{ needs.capacity.result }}
+          CAPACITY_ROUTE: ${{ needs.capacity.outputs.route }}
+          HOSTED_RESULT: ${{ needs.hosted.result }}
+        run: |
+          case "$CAPACITY_RESULT:$CAPACITY_ROUTE:$HOSTED_RESULT" in
+            success:hosted-passed:skipped) route=hosted-passed ;;
+            success:local-passed:skipped) route=local-passed ;;
+            success:hosted-fallback:success) route=hosted-fallback ;;
+            skipped::success) route=hosted-direct ;;
+            *) echo 'No macOS execution route passed' >&2; exit 1 ;;
+          esac
+          echo "route=$route" >> "$GITHUB_OUTPUT"

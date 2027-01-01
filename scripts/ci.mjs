@@ -1,3 +1,4 @@
+import { darwinRunner } from "./fleet.mjs";
 import { appendGitHubOutput, appendStepSummary } from "./github-actions.mjs";
 import { FULL_SHA_PATTERN, isRecord, readMatch, REPO_SLUG_PATTERN } from "./validation.mjs";
 import { execFileSync } from "node:child_process";
@@ -53,7 +54,10 @@ export const nonFleetExact = new Set([
   "ruff.toml",
   "tsconfig.json",
   "ty.toml",
+  ".github/actionlint.yaml",
   ".github/actions/npm-publish/action.yml",
+  ".github/workflows/macos-run.yml",
+  ".github/workflows/macos-worker.yml",
   ".github/workflows/npm-release-bump.yml",
   ".github/workflows/npm-release-coverage.yml",
   ".github/workflows/npm-release-plan.yml",
@@ -64,6 +68,7 @@ export const nonFleetExact = new Set([
   ".github/workflows/baseline.yml",
   "scripts/check-baseline.mjs",
   "scripts/check-quality.mjs",
+  "scripts/macos-capacity.mjs",
   "scripts/oxlint-ts-comments.mjs",
   "scripts/npm-registry-visibility.mjs",
   "scripts/npm-release-core.mjs",
@@ -153,9 +158,6 @@ function diffFleet(before, head) {
     (entry) => !beforeMap.has(entry.repo) || !isDeepStrictEqual(beforeMap.get(entry.repo), entry),
   );
 }
-
-/** @param {unknown} os */
-const darwinRunner = (os) => typeof os === "string" && os.startsWith("macos-");
 
 /** @param {ReturnType<typeof compatibilityEntry>} entry */
 const hasDarwinLanes = ({ os, extraPlatforms }) =>

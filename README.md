@@ -10,6 +10,8 @@ Keep the source, lockfile, and package checks in your repository. Provide `check
 
 Dependabot opens security fixes for review. Renovate is disabled, and ordinary dependency updates are manual.
 
+For repository-owned Apple Silicon suites, use the [shared macOS workflows](docs/integration.md#repository-owned-macos-suites). Public repositories can use both GitHub-hosted macOS and isolated Tart capacity. Private repositories use admitted self-hosted runners.
+
 ## What gets checked
 
 - **On pull requests**, the compatibility workflow tests the package against the latest stable official Pi and the current `main` branch of [Fitch Pi](https://github.com/fitchmultz/pi). It loads extensions and themes from a fresh Git install. For npm packages, it also installs the packed release and compares the tools, commands, and providers. Skills packages run their own resource checks.

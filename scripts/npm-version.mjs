@@ -10,6 +10,7 @@ import {
   GITHUB_API_VERSION,
   githubHeaders,
   parseJsonResponse,
+  parseNextLink,
 } from "./github-actions.mjs";
 import { readObject } from "./json-io.mjs";
 import { run } from "./process.mjs";
@@ -204,39 +205,23 @@ function githubUrl(path) {
   assert.ok(parsed === null || secureGitHubUrl(parsed), "GitHub requests require HTTPS");
   return url;
 }
-/** @param {string} parameters */
-function isNextLink(parameters) {
-  for (const [, name, value] of parameters.matchAll(
-    /;\s*([^\s;=]+)(?:\s*=\s*("(?:\\.|[^"\\])*"|[^\s;]+))?/g,
-  )) {
-    if (name?.toLowerCase() === "rel") {
-      return (value ?? "").replace(/^"|"$/g, "").toLowerCase().split(/\s+/).includes("next");
-    }
-  }
-  return false;
-}
-
 /** @param {Response} response @param {URL} current @param {URL} initial */
 function nextPage(response, current, initial) {
-  const links = response.headers.get("link") ?? "";
-  // A comma inside a URI reference or a quoted parameter is not a link separator.
-  for (const [, href, parameters] of links.matchAll(/<([^>]*)>((?:[^,"<]|"(?:\\.|[^"\\])*")*)/g)) {
-    if (!isNextLink(parameters ?? "")) {
-      continue;
-    }
-    const next = URL.parse(href ?? "", current.href);
-    assert.ok(
-      next !== null &&
-        next.origin === initial.origin &&
-        secureGitHubUrl(next) &&
-        next.username === "" &&
-        next.password === "",
-      "Invalid GitHub pagination link: expected the initial origin without credentials",
-    );
-    next.hash = "";
-    return next.href;
+  const href = parseNextLink(response.headers.get("link"));
+  if (href === null) {
+    return null;
   }
-  return null;
+  const next = URL.parse(href, current.href);
+  assert.ok(
+    next !== null &&
+      next.origin === initial.origin &&
+      secureGitHubUrl(next) &&
+      next.username === "" &&
+      next.password === "",
+    "Invalid GitHub pagination link: expected the initial origin without credentials",
+  );
+  next.hash = "";
+  return next.href;
 }
 
 /** @param {URL} url */

@@ -1,0 +1,100 @@
+name: macOS worker
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      profile:
+        type: string
+        required: true
+      suite:
+        type: string
+        required: true
+      event:
+        type: string
+        default: workflow_dispatch
+      timeout-minutes:
+        type: number
+        default: 95
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    name: Run macOS worker suites
+    runs-on: ${{ (inputs.profile == 'macos-26' || inputs.profile == 'xcode-27') && inputs.profile || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes) }}
+    env:
+      MAC_SHA: ${{ inputs.sha }}
+      MAC_PROFILE: ${{ inputs.profile }}
+      MAC_SUITE: ${{ inputs.suite }}
+      MAC_EVENT: ${{ inputs.event }}
+      MAC_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Validate macOS worker inputs
+        shell: bash
+        run: |
+          case "$MAC_PROFILE" in
+            macos-26|xcode-27) ;;
+            *) echo 'Invalid macOS profile' >&2; exit 1 ;;
+          esac
+          export LC_ALL=C
+          if [[ ! "$MAC_SUITE" =~ ^[a-z0-9._-]+(,[a-z0-9._-]+)*$ || ${#MAC_SUITE} -gt 128 ]]; then
+            echo 'Invalid macOS suite list' >&2
+            exit 1
+          fi
+          seen=,
+          IFS=, read -ra suites <<< "$MAC_SUITE"
+          for suite in "${suites[@]}"; do
+            if [[ "$seen" == *",$suite,"* ]]; then
+              echo 'Duplicate macOS suite' >&2
+              exit 1
+            fi
+            seen+="$suite,"
+          done
+          if [[ ! "$MAC_TIMEOUT_MINUTES" =~ ^[1-9][0-9]{0,2}$ || "$MAC_TIMEOUT_MINUTES" -gt 120 ]]; then
+            echo 'macOS timeout-minutes must be a whole number from 1 to 120' >&2
+            exit 1
+          fi
+          if [[ ! "$MAC_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo 'Expected a lowercase 40-hex commit SHA' >&2
+            exit 1
+          fi
+          case "$MAC_EVENT" in
+            pull_request|push|schedule|workflow_dispatch) ;;
+            *) echo 'Invalid macOS event' >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          check-latest: true
+          package-manager-cache: false
+      - name: Run macOS suites
+        shell: bash
+        run: |
+          IFS=, read -ra suites <<< "$MAC_SUITE"
+          worktree="$(mktemp -d "$RUNNER_TEMP/mac-suite.XXXXXXXX")"
+          cleanup() {
+            if [[ -f "$worktree/.git" ]]; then
+              git worktree remove --force -- "$worktree"
+            elif [[ -d "$worktree" ]]; then
+              rmdir -- "$worktree"
+            fi
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          for suite in "${suites[@]}"; do
+            git worktree add --detach -- "$worktree" HEAD
+            (cd "$worktree" && GITHUB_EVENT_NAME="$MAC_EVENT" CI_MAC_EVENT="$MAC_EVENT" bash scripts/ci-mac.sh "$suite")
+            git worktree remove --force -- "$worktree"
+          done
+          trap - EXIT INT TERM

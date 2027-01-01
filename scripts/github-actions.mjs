@@ -5,6 +5,29 @@ import { present } from "./validation.mjs";
 export const GITHUB_API_VERSION = "2022-11-28";
 
 /**
+ * Reads the next URI reference without treating commas inside URLs or quotes as separators.
+ * @param {string | null} link
+ * @returns {string | null}
+ */
+export function parseNextLink(link) {
+  for (const [, href, parameters] of (link ?? "").matchAll(
+    /<([^>]*)>((?:[^,"<]|"(?:\\.|[^"\\])*")*)/g,
+  )) {
+    for (const [, name, value] of (parameters ?? "").matchAll(
+      /;\s*([^\s;=]+)(?:\s*=\s*("(?:\\.|[^"\\])*"|[^\s;]+))?/g,
+    )) {
+      if (name?.toLowerCase() === "rel") {
+        if ((value ?? "").replace(/^"|"$/g, "").toLowerCase().split(/\s+/).includes("next")) {
+          return href ?? null;
+        }
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * GitHub REST headers, authenticated when GH_TOKEN is set.
  * @param {string} [token]
  * @returns {Record<string, string>}
