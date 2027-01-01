@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { setTimeout as networkDelay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   CONTROLLER_BOT_ID,
@@ -32,8 +33,8 @@ const common = { repo, sha, profile: "xcode-27", suites: "first-suite,second.sui
 const hosted = { ...common, workflow: "ci.yml", event: "pull_request" };
 const local = { ...common, runId: "123", attempt: "2" };
 
-/** @typedef {{path: string, method: string, headers: Headers, body: unknown, elapsed: number}} RequestInfo */
-/** @param {(request: RequestInfo) => Response} respond */
+/** @typedef {{path: string, method: string, headers: Headers, body: unknown, signal: AbortSignal | null | undefined, elapsed: number}} RequestInfo */
+/** @param {(request: RequestInfo) => Response | Promise<Response>} respond */
 function fixture(respond) {
   let elapsed = 0;
   /** @type {RequestInfo[]} */
@@ -49,6 +50,7 @@ function fixture(respond) {
       method: options?.method ?? "GET",
       headers: new Headers(options?.headers),
       body: options?.body,
+      signal: options?.signal,
       elapsed,
     };
     calls.push(call);
@@ -545,23 +547,34 @@ await test("the CLI accepts one minute with the workflow's default pickup and cl
   }
 });
 
-await test("short CI budgets clamp the default pickup and claim windows, leaving time to cancel", async () => {
+await test("short CI budgets leave time for both final cancellation reads and clamp the local claim", async () => {
   const hardStopMs = 54_000; // One minute less the CLI's six-second safety margin.
-  const worker = fixture((call) => {
+  let cancelled = false;
+  const worker = fixture(async (call) => {
     if (call.path === `${runPath}/cancel`) {
-      assert.equal(call.elapsed, hardStopMs - 15_000);
+      cancelled = true;
       return new Response(null, { status: 202 });
     }
-    if (call.path === jobsPath) {
-      return jobs([job(0, null)]);
+    if (cancelled) {
+      assert.ok(call.signal instanceof AbortSignal);
+      await networkDelay(10, undefined, { signal: call.signal });
     }
-    return call.path === runPath ? run(null) : dispatch(call);
+    if (call.path === jobsPath) {
+      return jobs([job(0, cancelled ? "cancelled" : null)]);
+    }
+    return call.path === runPath ? run(cancelled ? "cancelled" : null) : dispatch(call);
   });
   assert.equal(
     (await dispatchHostedWorker({ ...hosted, ...worker.deps, hardStopMs })).route,
     "stalled",
   );
-  assert.equal(worker.elapsed(), hardStopMs);
+  assert.ok(cancelled);
+  assert.deepEqual(
+    worker.calls.slice(-2).map(({ path }) => path),
+    [runPath, jobsPath],
+  );
+  assert.ok(worker.elapsed() < hardStopMs);
+  assert.deepEqual(worker.warnings, []);
   const isolated = fixture(() => Response.json([]));
   assert.equal(
     (await waitForIsolatedMac({ ...local, ...isolated.deps, hardStopMs })).route,

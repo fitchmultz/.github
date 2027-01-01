@@ -443,12 +443,14 @@ async function waitForHostedRun(client, runId, pickupTimeoutMs) {
   const run = new URL(`actions/runs/${runId}`, client.api);
   const runUrl = `https://github.com/${client.repo}/actions/runs/${runId}`;
   const start = client.now();
+  // Leave a request timeout each for the final run detail and jobs reads.
+  const latestFinalCheck = client.hardStop - 2 * REQUEST_TIMEOUT_MS;
   const pickupDeadline = Math.min(
     start + pickupTimeoutMs,
-    Math.max(start, client.hardStop - CANCEL_GRACE_MS),
+    Math.max(start, latestFinalCheck - CANCEL_GRACE_MS),
   );
   const pickupCheckDeadline = Math.min(
-    client.hardStop,
+    latestFinalCheck,
     pickupDeadline + REQUEST_TIMEOUT_MS + POLL_MS,
   );
   let acquired = false;
@@ -500,7 +502,7 @@ async function waitForHostedRun(client, runId, pickupTimeoutMs) {
     if (cancellation === 409) {
       awaitingCompletion = true;
     } else if (cancellation === 202) {
-      cancelDeadline = Math.min(client.now() + CANCEL_GRACE_MS, client.hardStop);
+      cancelDeadline = Math.min(client.now() + CANCEL_GRACE_MS, latestFinalCheck);
     }
   }
 }
