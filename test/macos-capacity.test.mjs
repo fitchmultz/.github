@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   CONTROLLER_BOT_ID,
   EVENTS,
@@ -85,6 +87,7 @@ const job = (runnerId, conclusion, label = common.profile) => ({
   runner_id: runnerId,
   started_at: "2026-12-31T12:00:00Z", // GitHub also sets this on unassigned cancellations.
   labels: [label],
+  status: conclusion === null ? "in_progress" : "completed",
   conclusion,
   steps: runnerId > 0 ? [{ conclusion }] : [],
 });
@@ -203,14 +206,17 @@ await test("bootstrap 404 and 422 fall through but auth, legacy and malformed re
 });
 
 await test("a test failure fails immediately; a cancelled unassigned job with started_at does not", async () => {
-  const failed = fixture((call) =>
-    call.path === jobsPath ? jobs([job(42, "failure")]) : dispatch(call),
-  );
+  const failed = fixture((call) => {
+    if (call.path === jobsPath) {
+      return jobs([job(42, "failure")]);
+    }
+    return call.path === runPath ? run(null) : dispatch(call);
+  });
   await assert.rejects(dispatchHostedWorker({ ...hosted, ...failed.deps }), {
     message: `Hosted macOS worker failed: ${runUrl}`,
   });
   assert.equal(failed.elapsed(), 0);
-  assert.equal(failed.calls.length, 2);
+  assert.equal(failed.calls.length, 3);
 
   const cancelled = fixture((call) => {
     if (call.path === jobsPath) {
@@ -279,6 +285,24 @@ await test("an initially empty jobs list waits for the dispatched macOS job to a
   assert.equal(f.elapsed(), 10_000);
 });
 
+await test("read run detail before jobs and retry a completed run whose job snapshot still lags", async () => {
+  for (const stale of [job(42, null), { ...job(42, "success"), status: "in_progress" }]) {
+    const f = fixture((call) => {
+      if (call.path === jobsPath) {
+        return jobs([call.elapsed === 0 ? stale : job(42, "success")]);
+      }
+      return call.path === runPath ? run("success") : dispatch(call);
+    });
+    const result = await dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 1_000 });
+    assert.equal(result.route, "hosted-passed");
+    assert.equal(f.elapsed(), 5_000);
+    assert.deepEqual(
+      f.calls.slice(1).map(({ path }) => path),
+      [runPath, jobsPath, runPath, jobsPath],
+    );
+  }
+});
+
 const transientResponses = [
   () => {
     throw new DOMException("fixture: connection aborted", "AbortError");
@@ -312,6 +336,46 @@ await test("transient jobs GET errors retry without losing acquisition or the ca
     assert.equal(f.elapsed(), 10_000);
     assert.equal(f.warnings.length, 1);
   }
+});
+
+await test("a transient jobs error at the pickup deadline never cancels a worker with unknown assignment", async () => {
+  for (const transient of transientResponses) {
+    const f = fixture((call) => {
+      if (call.path === runPath) {
+        return run(call.elapsed > 10_000 ? "success" : null);
+      }
+      if (call.path === jobsPath) {
+        if (call.elapsed === 10_000) {
+          return transient();
+        }
+        return jobs([call.elapsed > 10_000 ? job(42, "success") : job(0, null)]);
+      }
+      return dispatch(call); // Asserts that no cancellation POST is made.
+    });
+    assert.equal(
+      (await dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 })).route,
+      "hosted-passed",
+    );
+    assert.equal(f.elapsed(), 15_000);
+    assert.equal(f.warnings.length, 1);
+  }
+});
+
+await test("unverifiable pickup fails closed after a bounded wait without cancelling", async () => {
+  const f = fixture((call) => {
+    if (call.path === runPath) {
+      return run(null);
+    }
+    if (call.path === jobsPath) {
+      return call.elapsed < 10_000 ? jobs([job(0, null)]) : new Response(null, { status: 502 });
+    }
+    return dispatch(call);
+  });
+  await assert.rejects(
+    dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 }),
+    /Could not confirm hosted macOS runner pickup/,
+  );
+  assert.equal(f.elapsed(), 30_000);
 });
 
 await test("cancellation at the pickup deadline handles a late success, a real failure, and no pickup", async () => {
@@ -390,9 +454,35 @@ await test("a transient cancellation HTTP error is retried within the pickup gra
   });
   const result = await dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 });
   assert.equal(result.route, "stalled");
-  assert.equal(f.elapsed(), 25_000);
+  assert.equal(f.elapsed(), 30_000);
   assert.equal(cancelRequests, 2);
   assert.equal(f.warnings.length, 1);
+  const firstCancel = f.calls.findIndex(({ path }) => path.endsWith("/cancel"));
+  assert.deepEqual(
+    f.calls.slice(firstCancel + 1, firstCancel + 4).map(({ path }) => path),
+    [runPath, jobsPath, `${runPath}/cancel`],
+  );
+});
+
+await test("a worker that acquires a runner after an unsuccessful cancel POST is not cancelled again", async () => {
+  let cancelRequests = 0;
+  const f = fixture((call) => {
+    if (call.path === `${runPath}/cancel`) {
+      cancelRequests += 1;
+      assert.equal(cancelRequests, 1);
+      return new Response(null, { status: 502 });
+    }
+    if (call.path === jobsPath) {
+      return jobs([cancelRequests === 0 ? job(0, null) : job(42, "success")]);
+    }
+    return call.path === runPath ? run(cancelRequests === 0 ? null : "success") : dispatch(call);
+  });
+  assert.equal(
+    (await dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 })).route,
+    "hosted-passed",
+  );
+  assert.equal(cancelRequests, 1);
+  assert.equal(f.elapsed(), 15_000);
 });
 
 await test("an acquired hosted job gets 94m by default or the configured CI budget", async () => {
@@ -409,6 +499,75 @@ await test("an acquired hosted job gets 94m by default or the configured CI budg
     );
     assert.equal(f.elapsed(), budget.hardStopMs ?? 94 * 60_000);
   }
+});
+
+await test("the CLI accepts one minute with the workflow's default pickup and claim inputs", () => {
+  const preload = `globalThis.fetch = async (url) => {
+    const replies = new Map([
+      [${JSON.stringify(`${repoPath}/actions/workflows/ci.yml/dispatches`)}, {"workflow_run_id": 88}],
+      [${JSON.stringify(runPath)}, {"status": "completed", "conclusion": "success"}],
+      [${JSON.stringify(jobsPath)}, {jobs: [${JSON.stringify(job(42, "success"))}]}],
+      [${JSON.stringify(statusPath)}, [${JSON.stringify(status("success", "Passed on isolated macOS VM"))}]],
+    ]);
+    const path = url.pathname + url.search;
+    if (!replies.has(path)) throw new Error("Unexpected fixture URL: " + path);
+    return Response.json(replies.get(path));
+  };`;
+  const script = fileURLToPath(new URL("../scripts/macos-capacity.mjs", import.meta.url));
+  const env = {
+    GITHUB_REPOSITORY: repo,
+    GITHUB_SHA: sha,
+    GITHUB_RUN_ID: local.runId,
+    GITHUB_RUN_ATTEMPT: local.attempt,
+    GITHUB_EVENT_NAME: hosted.event,
+    MAC_PROFILE: common.profile,
+    MAC_SUITE: common.suites,
+    MAC_WORKFLOW: hosted.workflow,
+    MAC_TIMEOUT_MINUTES: "1",
+    MAC_PICKUP_TIMEOUT_SECONDS: "120",
+    MAC_CLAIM_TIMEOUT_SECONDS: "90",
+  };
+  for (const [command, expected] of /** @type {const} */ ([
+    ["hosted", "Hosted macOS worker passed."],
+    ["local", "Passed on isolated macOS VM"],
+  ])) {
+    const result = spawnSync(
+      process.execPath,
+      ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, command],
+      {
+        env,
+        encoding: "utf8",
+        timeout: 5_000,
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(expected));
+  }
+});
+
+await test("short CI budgets clamp the default pickup and claim windows, leaving time to cancel", async () => {
+  const hardStopMs = 54_000; // One minute less the CLI's six-second safety margin.
+  const worker = fixture((call) => {
+    if (call.path === `${runPath}/cancel`) {
+      assert.equal(call.elapsed, hardStopMs - 15_000);
+      return new Response(null, { status: 202 });
+    }
+    if (call.path === jobsPath) {
+      return jobs([job(0, null)]);
+    }
+    return call.path === runPath ? run(null) : dispatch(call);
+  });
+  assert.equal(
+    (await dispatchHostedWorker({ ...hosted, ...worker.deps, hardStopMs })).route,
+    "stalled",
+  );
+  assert.equal(worker.elapsed(), hardStopMs);
+  const isolated = fixture(() => Response.json([]));
+  assert.equal(
+    (await waitForIsolatedMac({ ...local, ...isolated.deps, hardStopMs })).route,
+    "hosted-fallback",
+  );
+  assert.equal(isolated.elapsed(), hardStopMs);
 });
 
 await test("pagination recognizes GitHub next links without matching text in other parameters", () => {

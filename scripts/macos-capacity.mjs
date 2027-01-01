@@ -31,6 +31,7 @@ export const CONTROLLER_BOT_ID = 374476034;
 export const LEASE_MS = 150_000;
 const POLL_MS = 5_000;
 const CANCEL_GRACE_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_TIMEOUT_MINUTES = 95;
 const DEFAULT_HARD_STOP_MS = (DEFAULT_TIMEOUT_MINUTES - 1) * 60_000;
 
@@ -137,7 +138,7 @@ function capacity(options) {
       headers,
       redirect: "error",
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(Math.max(1, Math.min(15_000, deadline - now()))),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, deadline - now()))),
     });
   }
 
@@ -290,15 +291,22 @@ export async function dispatchHostedWorker(options) {
   return waitForHostedRun(client, runId, options.pickupTimeoutMs ?? 120_000);
 }
 
-/** @typedef {"waiting" | "passed" | "cancelled" | "failed"} HostedState */
+/** @typedef {"pending" | "settling" | "passed" | "cancelled" | "failed"} HostedState */
 
 /**
  * @param {ReturnType<typeof capacity>} client
  * @param {URL} run
  * @param {string} runUrl
- * @returns {Promise<{acquired: boolean, state: HostedState | null}>}
+ * @returns {Promise<{acquired: boolean, awaitingConclusion: boolean, state: HostedState | null}>}
  */
 async function hostedState(client, run, runUrl) {
+  const runPage = await retryablePoll(() => client.read(run), client.warn);
+  if (runPage === null) {
+    return { acquired: false, awaitingConclusion: false, state: null };
+  }
+  const detail = readRecord(runPage.body);
+  assert.equal(typeof detail["status"], "string", "Expected a hosted worker run status");
+  const completed = detail["status"] === "completed";
   let acquired = false;
   const state = await retryablePoll(async () => {
     const jobs = [];
@@ -313,10 +321,13 @@ async function hostedState(client, run, runUrl) {
       }
       jobs.push(...batch);
     }
-    const detail = readRecord((await client.read(run)).body);
     return hostedConclusion(jobs, detail);
   }, client.warn);
-  return { acquired, state };
+  return {
+    acquired,
+    awaitingConclusion: completed && (state === "settling" || state === null),
+    state,
+  };
 }
 
 /**
@@ -326,7 +337,11 @@ async function hostedState(client, run, runUrl) {
  */
 function hostedConclusion(jobs, detail) {
   if (detail["status"] !== "completed") {
-    return "waiting";
+    return "pending";
+  }
+  if (jobs.some((job) => job["status"] !== "completed" || typeof job["conclusion"] !== "string")) {
+    // The run can finish before the jobs endpoint exposes its concluding snapshot.
+    return "settling";
   }
   const active = jobs.filter((job) => job["conclusion"] !== "skipped");
   const ran = active.some((job) => hasRunner(job) && hasSteps(job));
@@ -351,7 +366,8 @@ function hostedResult(state, acquired, checkingCancellation, runUrl) {
   switch (state) {
     case "passed":
       return { route: "hosted-passed", message: "Hosted macOS worker passed.", runUrl };
-    case "waiting":
+    case "pending":
+    case "settling":
     case null:
       return null;
     case "cancelled":
@@ -375,24 +391,46 @@ function hostedResult(state, acquired, checkingCancellation, runUrl) {
 /** @param {ReturnType<typeof capacity>} client @param {URL} run @param {string} runUrl @param {number} deadline */
 async function cancelHostedRun(client, run, runUrl, deadline) {
   const url = new URL(`${run.href}/cancel`);
-  for (;;) {
-    const response = await retryablePoll(
-      () => client.requestRetryable(url, "POST", { deadline }),
-      client.warn,
-    );
-    if (response !== null) {
-      assert.ok(
-        [202, 409].includes(response.status),
-        `Cancelling hosted macOS worker: HTTP ${response.status} (${runUrl})`,
-      );
-      return response.status;
-    }
-    const remaining = deadline - client.now();
-    if (remaining <= 0) {
-      throw new Error(`Hosted macOS worker cancellation could not be confirmed: ${runUrl}`);
-    }
-    await client.sleep(Math.min(POLL_MS, remaining));
+  const response = await retryablePoll(
+    () => client.requestRetryable(url, "POST", { deadline }),
+    client.warn,
+  );
+  if (response === null) {
+    return null;
   }
+  assert.ok(
+    [202, 409].includes(response.status),
+    `Cancelling hosted macOS worker: HTTP ${response.status} (${runUrl})`,
+  );
+  return response.status;
+}
+
+/**
+ * @param {ReturnType<typeof capacity>} client
+ * @param {URL} run
+ * @param {string} runUrl
+ * @param {HostedState | null} state
+ * @param {number} deadline
+ */
+async function confirmAndCancelPickup(client, run, runUrl, state, deadline) {
+  const remaining = deadline - client.now();
+  if (remaining <= 0) {
+    throw new Error(
+      `Could not confirm hosted macOS runner pickup or cancellation within the CI time budget: ${runUrl}`,
+    );
+  }
+  if (state === "pending") {
+    const cancellation = await cancelHostedRun(client, run, runUrl, deadline);
+    if (cancellation !== null) {
+      return cancellation;
+    }
+  }
+  // Recheck both run status and runner assignment before any cancellation retry.
+  const timeLeft = deadline - client.now();
+  if (timeLeft > 0) {
+    await client.sleep(Math.min(POLL_MS, timeLeft));
+  }
+  return null;
 }
 
 /**
@@ -404,29 +442,47 @@ async function cancelHostedRun(client, run, runUrl, deadline) {
 async function waitForHostedRun(client, runId, pickupTimeoutMs) {
   const run = new URL(`actions/runs/${runId}`, client.api);
   const runUrl = `https://github.com/${client.repo}/actions/runs/${runId}`;
-  const pickupDeadline = client.now() + pickupTimeoutMs;
+  const start = client.now();
+  const pickupDeadline = Math.min(
+    start + pickupTimeoutMs,
+    Math.max(start, client.hardStop - CANCEL_GRACE_MS),
+  );
+  const pickupCheckDeadline = Math.min(
+    client.hardStop,
+    pickupDeadline + REQUEST_TIMEOUT_MS + POLL_MS,
+  );
   let acquired = false;
   let cancelDeadline;
-  let cancelConflict = false;
+  let awaitingCompletion = false;
 
   for (;;) {
     const sample = await hostedState(client, run, runUrl);
     acquired ||= sample.acquired;
-    const result = hostedResult(sample.state, acquired, cancelDeadline !== undefined, runUrl);
+    awaitingCompletion ||= acquired || sample.awaitingConclusion;
+    const result = hostedResult(
+      sample.state,
+      acquired,
+      cancelDeadline !== undefined && !awaitingCompletion,
+      runUrl,
+    );
     if (result !== null) {
       return result;
     }
-    if (cancelConflict && sample.state !== null) {
-      throw new Error(
-        `Hosted macOS worker cancellation conflicted without a completed result: ${runUrl}`,
-      );
-    }
-    if (acquired) {
-      cancelDeadline = undefined;
-    }
-
     const now = client.now();
-    if (cancelDeadline !== undefined && now >= cancelDeadline) {
+    const deadline = awaitingCompletion ? client.hardStop : (cancelDeadline ?? pickupDeadline);
+    if (now < deadline) {
+      await client.sleep(Math.min(POLL_MS, deadline - now));
+      continue;
+    }
+    if (awaitingCompletion) {
+      throw new Error(`Hosted macOS worker exceeded the CI time budget: ${runUrl}`);
+    }
+    if (cancelDeadline !== undefined) {
+      if (sample.state === null) {
+        throw new Error(
+          `Could not confirm hosted macOS runner assignment after cancellation: ${runUrl}`,
+        );
+      }
       return {
         route: "stalled",
         message:
@@ -434,22 +490,18 @@ async function waitForHostedRun(client, runId, pickupTimeoutMs) {
         runUrl,
       };
     }
-    if (now >= client.hardStop) {
-      throw new Error(`Hosted macOS worker exceeded the CI time budget: ${runUrl}`);
+    const cancellation = await confirmAndCancelPickup(
+      client,
+      run,
+      runUrl,
+      sample.state,
+      pickupCheckDeadline,
+    );
+    if (cancellation === 409) {
+      awaitingCompletion = true;
+    } else if (cancellation === 202) {
+      cancelDeadline = Math.min(client.now() + CANCEL_GRACE_MS, client.hardStop);
     }
-    const deadline =
-      acquired || cancelConflict ? client.hardStop : (cancelDeadline ?? pickupDeadline);
-    if (now >= deadline) {
-      const grace = Math.min(now + CANCEL_GRACE_MS, client.hardStop);
-      const cancellation = await cancelHostedRun(client, run, runUrl, grace);
-      if (cancellation === 409) {
-        cancelConflict = true;
-      } else {
-        cancelDeadline = grace;
-      }
-      continue;
-    }
-    await client.sleep(Math.min(POLL_MS, deadline - now, client.hardStop - now));
   }
 }
 
@@ -521,7 +573,7 @@ export async function waitForIsolatedMac(options) {
   const attempt = readMatch(options.attempt, RUN_ID_PATTERN, "Invalid workflow run attempt");
   const context = `macos capacity / ${runId}.${attempt} / ${client.profile}:${client.suites}`;
   const statuses = new URL(`commits/${client.sha}/statuses?per_page=100`, client.api);
-  let deadline = client.now() + (options.claimTimeoutMs ?? 90_000);
+  let deadline = Math.min(client.now() + (options.claimTimeoutMs ?? 90_000), client.hardStop);
   let queueDeadline = Number.POSITIVE_INFINITY;
   for (;;) {
     const receipt = await retryablePoll(() => recentStatus(client, statuses, context), client.warn);
@@ -589,14 +641,14 @@ async function main() {
       ...options,
       workflow: env["MAC_WORKFLOW"] ?? "",
       event: env["GITHUB_EVENT_NAME"] ?? "",
-      pickupTimeoutMs: positiveInteger(env["MAC_PICKUP_TIMEOUT_SECONDS"], 120, timeout * 60) * 1000,
+      pickupTimeoutMs: positiveInteger(env["MAC_PICKUP_TIMEOUT_SECONDS"], 120, 3600) * 1000,
     });
   } else if (command === "local") {
     result = await waitForIsolatedMac({
       ...options,
       runId: env["GITHUB_RUN_ID"] ?? "",
       attempt: env["GITHUB_RUN_ATTEMPT"] ?? "",
-      claimTimeoutMs: positiveInteger(env["MAC_CLAIM_TIMEOUT_SECONDS"], 90, timeout * 60) * 1000,
+      claimTimeoutMs: positiveInteger(env["MAC_CLAIM_TIMEOUT_SECONDS"], 90, 3600) * 1000,
     });
   } else {
     throw new Error("Usage: node scripts/macos-capacity.mjs hosted|local");

@@ -48,7 +48,7 @@ For hosted-first dispatch, declare `workflow_dispatch` inputs `mac_worker` (bool
 
 Use a single `macos-run.yml` call site per caller workflow. Use `strategy.matrix` with distinct `(profile, suite)` pairs for multiple lanes: duplicates in one run attempt share a commit-status context, and the Tart controller expects one unambiguous `macos-run.yml` pin in GitHub's `referenced_workflows` metadata.
 
-The route output records `private-local`, `hosted-passed`, `local-passed`, `hosted-fallback`, or `hosted-direct` after the suites pass. When aggregating required checks, require a successful call and a nonempty route for each selected lane. Tune `pickup-timeout-seconds` (120), `claim-timeout-seconds` (90), and `timeout-minutes` (95, up to 120) as needed. The worker's `timeout-minutes` also defaults to 95 and can be set separately.
+The route output records `private-local`, `hosted-passed`, `local-passed`, `hosted-fallback`, or `hosted-direct` after the suites pass. For a matrix call, gate on `needs.<job>.result == 'success'`: [GitHub uses the last successful nonempty output](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-outputs-from-a-reusable-workflow), so one route cannot prove every lane passed. For non-matrix calls, require both success and `needs.<job>.outputs.route != ''`. Tune `pickup-timeout-seconds` (120), `claim-timeout-seconds` (90), and `timeout-minutes` (95, up to 120) as needed. The worker's `timeout-minutes` also defaults to 95 and can be set separately.
 
 ## Engineering baseline
 
