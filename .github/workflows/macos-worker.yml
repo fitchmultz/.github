@@ -77,24 +77,175 @@ jobs:
           node-version: '26'
           check-latest: true
           package-manager-cache: false
+      - name: Check the Metal toolchain
+        id: metal-check
+        if: inputs.profile == 'xcode-27'
+        shell: bash
+        run: |
+          if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo 'installed=true' >> "$GITHUB_OUTPUT"
+          else
+            build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+            if [[ -z "$build" ]]; then
+              echo 'Could not determine the Xcode build version' >&2
+              exit 1
+            fi
+            printf 'installed=false\nxcode-build=%s\n' "$build" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore the Metal toolchain export
+        if: inputs.profile == 'xcode-27' && steps.metal-check.outputs.installed != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &metal-cache
+          path: ${{ runner.temp }}/metal-toolchain
+          key: metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.metal-check.outputs.xcode-build }}
+      - name: Install the Metal toolchain
+        id: metal-install
+        if: inputs.profile == 'xcode-27' && steps.metal-check.outputs.installed != 'true'
+        shell: bash
+        env:
+          EXPORT_DIR: ${{ runner.temp }}/metal-toolchain
+        run: |
+          shopt -s nullglob
+          wait_for_metal() {
+            local delay
+            for delay in 1 2 4 8; do
+              if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep "$delay"
+            done
+            xcrun -sdk macosx metal --version
+          }
+          import_metal() {
+            local bundle
+            for bundle in "$EXPORT_DIR"/*.exportedBundle; do
+              if xcodebuild -importComponent MetalToolchain -importPath "$bundle" && wait_for_metal; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          if xcrun -sdk macosx metal --version >/dev/null 2>&1 || import_metal; then
+            exit 0
+          fi
+          for attempt in 1 2 3 4 5; do
+            xcodebuild -deleteComponent MetalToolchain || true
+            rm -rf -- "$EXPORT_DIR"
+            mkdir -p -- "$EXPORT_DIR"
+            if xcodebuild -downloadComponent MetalToolchain -exportPath "$EXPORT_DIR" &&
+                { wait_for_metal || import_metal; }; then
+              bundles=("$EXPORT_DIR"/*.exportedBundle)
+              if [[ ${#bundles[@]} -gt 0 ]]; then
+                echo 'downloaded=true' >> "$GITHUB_OUTPUT"
+              fi
+              exit 0
+            fi
+            if [[ "$attempt" -lt 5 ]]; then
+              echo "Metal toolchain unavailable after attempt $attempt; retrying." >&2
+              sleep "$((attempt * 20))"
+            fi
+          done
+          echo 'Could not install the Metal toolchain after 5 attempts.' >&2
+          exit 1
+      - name: Save the Metal toolchain export
+        if: >-
+          inputs.profile == 'xcode-27' && steps.metal-install.outputs.downloaded == 'true' &&
+          env.MAC_EVENT != 'pull_request' && github.ref == 'refs/heads/main' &&
+          contains(fromJSON('["push","schedule","workflow_dispatch"]'), env.MAC_EVENT)
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *metal-cache
+      - name: Cache npm downloads
+        if: hashFiles('package-lock.json') != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: macos-npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: macos-npm-${{ runner.os }}-${{ runner.arch }}-
+      - name: Discover Rust workspaces
+        id: caches
+        shell: bash
+        run: |
+          workspaces=()
+          while IFS= read -r -d '' lockfile; do
+            workspace=.
+            if [[ "$lockfile" != Cargo.lock ]]; then
+              workspace="${lockfile%/Cargo.lock}"
+            fi
+            # rust-cache reads one trimmed workspace per line and reserves '->' for target overrides.
+            if [[ "$workspace" == *[$'\r\n']* || "$workspace" == *'->'* ||
+                  "$workspace" == [[:space:]]* || "$workspace" == *[[:space:]] ]]; then
+              continue
+            fi
+            workspaces+=("$workspace")
+          done < <(git ls-files -z -- Cargo.lock '*/Cargo.lock')
+          if [[ ${#workspaces[@]} -eq 0 ]]; then
+            exit 0
+          fi
+          if ! command -v rustc >/dev/null 2>&1; then
+            # The hosted image adds Homebrew rustup to .bashrc, which this shell does not read.
+            for bin in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin; do
+              if [[ -x "$bin/rustc" ]]; then
+                export PATH="$bin:$PATH"
+                printf '%s\n' "$bin" >> "$GITHUB_PATH"
+                break
+              fi
+            done
+          fi
+          if command -v rustc >/dev/null 2>&1; then
+            {
+              printf 'rust-cache-key=%s-%s\n' "$MAC_PROFILE" "${MAC_SUITE//,/-}"
+              printf '%s\n' 'rust-workspaces<<../workspaces'
+              printf '%s\n' "${workspaces[@]}"
+              printf '%s\n' '../workspaces'
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache Rust dependencies
+        if: steps.caches.outputs.rust-workspaces != ''
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ steps.caches.outputs.rust-workspaces }}
+          shared-key: ${{ steps.caches.outputs.rust-cache-key }}
+          cache-bin: false
+          cache-on-failure: true
       - name: Run macOS suites
         shell: bash
+        env:
+          RUST_WORKSPACES: ${{ steps.caches.outputs.rust-workspaces }}
         run: |
           IFS=, read -ra suites <<< "$MAC_SUITE"
           worktree="$(mktemp -d "$RUNNER_TEMP/mac-suite.XXXXXXXX")"
+          move_targets() {
+            local src dst ws
+            while IFS= read -r ws; do
+              [[ -n "$ws" ]] || continue
+              src="$1/$ws/target"
+              dst="$2/$ws/target"
+              if [[ -d "$src" && ! -L "$src" && ! -e "$dst" && ! -L "$dst" ]]; then
+                mv -- "$src" "$dst" || true
+              fi
+            done <<< "$RUST_WORKSPACES"
+          }
           cleanup() {
             if [[ -f "$worktree/.git" ]]; then
+              move_targets "$worktree" "$GITHUB_WORKSPACE"
               git worktree remove --force -- "$worktree"
             elif [[ -d "$worktree" ]]; then
               rmdir -- "$worktree"
             fi
           }
-          trap cleanup EXIT
+          on_exit() {
+            local rc=$?
+            cleanup || true
+            exit "$rc"
+          }
+          trap on_exit EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
           for suite in "${suites[@]}"; do
             git worktree add --detach -- "$worktree" HEAD
+            move_targets "$GITHUB_WORKSPACE" "$worktree"
             (cd "$worktree" && GITHUB_EVENT_NAME="$MAC_EVENT" CI_MAC_EVENT="$MAC_EVENT" bash scripts/ci-mac.sh "$suite")
-            git worktree remove --force -- "$worktree"
+            cleanup
           done
           trap - EXIT INT TERM
