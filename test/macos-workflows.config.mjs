@@ -40,12 +40,14 @@ await test("private and hosted job names stay static when skipped", () => {
   assert.equal(readRecord(run["capacity"])["name"], "macOS capacity (${{ inputs.profile }})");
 });
 
-await test("both hosted routes use identical automatic cache steps and suite runners", () => {
-  const [fallback, worker] = hostedJobs.map((job) => {
+await test("both hosted routes share dependency caches while PR workers only restore them", () => {
+  const [fallback, worker] = hostedJobs.map((job, index) => {
     const jobSteps = steps(job);
     const setupNode = findStep(jobSteps, (step) => uses(step, "actions/setup-node"));
     assert.equal(readRecord(setupNode["with"])["package-manager-cache"], false);
-    const npm = findStep(jobSteps, (step) => uses(step, "actions/cache"));
+    const npm = findStep(jobSteps, (step) =>
+      index === 0 ? uses(step, "actions/cache") : step["id"] === "npm-restore",
+    );
     const discovery = findStep(jobSteps, (step) => step["id"] === "caches");
     const rust = findStep(jobSteps, (step) => uses(step, "Swatinem/rust-cache"));
     const suite = findRun(jobSteps, "bash scripts/ci-mac.sh");
@@ -54,8 +56,12 @@ await test("both hosted routes use identical automatic cache steps and suite run
     assert.ok(jobSteps.indexOf(rust) < jobSteps.indexOf(suite));
     return { npm, discovery, rust, suite };
   });
-  assert.deepEqual(fallback, worker);
   assert.ok(fallback);
+  assert.ok(worker);
+  assert.deepEqual(fallback.discovery, worker.discovery);
+  assert.deepEqual(fallback.suite, worker.suite);
+  assert.deepEqual(fallback.npm["with"], worker.npm["with"]);
+  assert.equal(fallback.npm["if"], worker.npm["if"]);
   assert.equal(fallback.npm["uses"], "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9");
   assert.equal(fallback.npm["if"], "hashFiles('package-lock.json') != ''");
   assert.deepEqual(fallback.npm["with"], {
@@ -68,11 +74,43 @@ await test("both hosted routes use identical automatic cache steps and suite run
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
   );
   assert.equal(fallback.rust["if"], "steps.caches.outputs.rust-workspaces != ''");
+  assert.equal(worker.rust["uses"], fallback.rust["uses"]);
+  assert.equal(worker.rust["if"], fallback.rust["if"]);
   assert.deepEqual(fallback.rust["with"], {
     workspaces: "${{ steps.caches.outputs.rust-workspaces }}",
     "shared-key": "${{ steps.caches.outputs.rust-cache-key }}",
     "cache-bin": false,
     "cache-on-failure": true,
+  });
+  assert.deepEqual(worker.rust["with"], {
+    ...readRecord(fallback.rust["with"]),
+    "save-if":
+      "${{ inputs.event != 'pull_request' && github.ref == 'refs/heads/main' && " +
+      `contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event) }}`,
+  });
+  assert.equal(
+    worker.npm["uses"],
+    "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+  );
+  const workerSteps = steps(jobs("macos-worker")["worker"]);
+  assert.ok(workerSteps.every((step) => !uses(step, "actions/cache")));
+  const npmSave = findStep(
+    workerSteps,
+    (step) => uses(step, "actions/cache/save") && readRecord(step["with"])["path"] === "~/.npm",
+  );
+  assert.ok(
+    workerSteps.indexOf(findRun(workerSteps, "bash scripts/ci-mac.sh")) <
+      workerSteps.indexOf(npmSave),
+  );
+  assert.equal(npmSave["uses"], "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9");
+  assert.equal(
+    npmSave["if"],
+    "inputs.event != 'pull_request' && steps.npm-restore.outputs.cache-primary-key != '' && " +
+      "steps.npm-restore.outputs.cache-hit != 'true'",
+  );
+  assert.deepEqual(npmSave["with"], {
+    path: "~/.npm",
+    key: "${{ steps.npm-restore.outputs.cache-primary-key }}",
   });
   assert.deepEqual(fallback.suite["env"], {
     RUST_WORKSPACES: "${{ steps.caches.outputs.rust-workspaces }}",
@@ -89,13 +127,18 @@ await test("both hosted routes use identical automatic cache steps and suite run
   );
 });
 
-await test("both hosted Xcode 27 routes skip Metal caching when installed and never save from a PR", () => {
+await test("both hosted Xcode 27 routes restore Metal by build prefix and reserve a fresh key for non-PR saves", () => {
   const [fallback, worker] = hostedJobs.map((job) => {
     const jobSteps = steps(job);
     const check = findStep(jobSteps, (step) => step["id"] === "metal-check");
-    const restore = findStep(jobSteps, (step) => uses(step, "actions/cache/restore"));
+    const restore = findStep(jobSteps, (step) => step["id"] === "metal-restore");
     const install = findStep(jobSteps, (step) => step["id"] === "metal-install");
-    const save = findStep(jobSteps, (step) => uses(step, "actions/cache/save"));
+    const save = findStep(
+      jobSteps,
+      (step) =>
+        uses(step, "actions/cache/save") &&
+        readRecord(step["with"])["path"] === "${{ runner.temp }}/metal-toolchain",
+    );
     const suite = findRun(jobSteps, "bash scripts/ci-mac.sh");
     const order = [check, restore, install, save, suite].map((step) => jobSteps.indexOf(step));
     assert.deepEqual(
@@ -127,12 +170,21 @@ await test("both hosted Xcode 27 routes skip Metal caching when installed and ne
     fallback.save["uses"],
     "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
   );
+  const prefix =
+    "metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.metal-check.outputs.xcode-build }}-";
   assert.deepEqual(fallback.restore["with"], {
     path: "${{ runner.temp }}/metal-toolchain",
-    key: "metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.metal-check.outputs.xcode-build }}",
+    key: `${prefix}\${{ github.run_id }}-\${{ github.run_attempt }}`,
+    "restore-keys": prefix,
   });
-  assert.deepEqual(fallback.save["with"], fallback.restore["with"]);
-  assert.deepEqual(fallback.install["env"], { EXPORT_DIR: "${{ runner.temp }}/metal-toolchain" });
+  assert.deepEqual(fallback.save["with"], {
+    path: "${{ runner.temp }}/metal-toolchain",
+    key: "${{ steps.metal-restore.outputs.cache-primary-key }}",
+  });
+  assert.deepEqual(fallback.install["env"], {
+    EXPORT_DIR: "${{ runner.temp }}/metal-toolchain",
+    CACHE_HIT: "${{ steps.metal-restore.outputs.cache-matched-key != '' }}",
+  });
   assert.equal(
     readRecord(readRecord(run["hosted"])["env"])["MAC_EVENT"],
     "${{ github.event_name }}",
@@ -174,7 +226,7 @@ await test("Metal preflight does not query Xcode when the compiler is already in
   }
 });
 
-await test("Metal imports a cached bundle, or retries Apple and only marks a usable download for saving", (t) => {
+await test("Metal imports a prefix hit or replaces a corrupt bundle with a verified download", (t) => {
   const install = findStep(steps(run["hosted"]), (step) => step["id"] === "metal-install");
   for (const scenario of ["hit", "stale", "unavailable"]) {
     const root = tempDir(t);
@@ -182,9 +234,7 @@ await test("Metal imports a cached bundle, or retries Apple and only marks a usa
     const output = join(root, "output");
     const cached = "cached Metal.exportedBundle";
     writeFileSync(output, "");
-    if (scenario !== "unavailable") {
-      mkdirSync(join(exportDir, cached), { recursive: true });
-    }
+    mkdirSync(join(exportDir, cached), { recursive: true });
     const result = runStep(
       {
         run: `
@@ -219,7 +269,12 @@ await test("Metal imports a cached bundle, or retries Apple and only marks a usa
         `,
       },
       root,
-      { GITHUB_OUTPUT: output, EXPORT_DIR: exportDir, SCENARIO: scenario },
+      {
+        GITHUB_OUTPUT: output,
+        EXPORT_DIR: exportDir,
+        CACHE_HIT: String(scenario !== "unavailable"),
+        SCENARIO: scenario,
+      },
     );
     assert.equal(result.status, scenario === "unavailable" ? 1 : 0, result.stderr);
     assert.equal(readFileSync(output, "utf8"), scenario === "stale" ? "downloaded=true\n" : "");
@@ -227,6 +282,10 @@ await test("Metal imports a cached bundle, or retries Apple and only marks a usa
     if (scenario === "hit") {
       assert.deepEqual(calls, [`import:${cached}`, "wait:1", "wait:2", "wait:4", "wait:8"]);
     } else {
+      assert.deepEqual(
+        calls.filter((call) => call.startsWith("import:")),
+        scenario === "stale" ? [`import:${cached}`] : [],
+      );
       assert.deepEqual(
         calls.filter((call) => call.startsWith("download:")),
         ["download:1", "download:2", "download:3", "download:4", "download:5"],

@@ -213,17 +213,21 @@ jobs:
             printf 'installed=false\nxcode-build=%s\n' "$build" >> "$GITHUB_OUTPUT"
           fi
       - name: Restore the Metal toolchain export
+        id: metal-restore
         if: inputs.profile == 'xcode-27' && steps.metal-check.outputs.installed != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &metal-cache
+        with:
           path: ${{ runner.temp }}/metal-toolchain
-          key: metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.metal-check.outputs.xcode-build }}
+          # Cache entries are immutable. A new run can replace an unusable export.
+          key: metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.metal-check.outputs.xcode-build }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: metal-toolchain-${{ runner.os }}-${{ runner.arch }}-xcode-${{ steps.metal-check.outputs.xcode-build }}-
       - name: Install the Metal toolchain
         id: metal-install
         if: inputs.profile == 'xcode-27' && steps.metal-check.outputs.installed != 'true'
         shell: bash
         env:
           EXPORT_DIR: ${{ runner.temp }}/metal-toolchain
+          CACHE_HIT: ${{ steps.metal-restore.outputs.cache-matched-key != '' }}
         run: |
           shopt -s nullglob
           wait_for_metal() {
@@ -245,7 +249,8 @@ jobs:
             done
             return 1
           }
-          if xcrun -sdk macosx metal --version >/dev/null 2>&1 || import_metal; then
+          if xcrun -sdk macosx metal --version >/dev/null 2>&1 ||
+              { [[ "$CACHE_HIT" == true ]] && import_metal; }; then
             exit 0
           fi
           for attempt in 1 2 3 4 5; do
@@ -274,7 +279,9 @@ jobs:
           contains(fromJSON('["push","schedule","workflow_dispatch"]'), env.MAC_EVENT)
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: *metal-cache
+        with:
+          path: ${{ runner.temp }}/metal-toolchain
+          key: ${{ steps.metal-restore.outputs.cache-primary-key }}
       - name: Cache npm downloads
         if: hashFiles('package-lock.json') != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
