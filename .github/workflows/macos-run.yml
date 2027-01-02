@@ -152,7 +152,7 @@ jobs:
       contents: read
       statuses: read
     outputs:
-      route: ${{ steps.local.outputs.route || steps.hosted.outputs.route }}
+      route: ${{ steps.local.outputs.route || steps.hosted_wait.outputs.route || steps.hosted.outputs.route }}
     env: *suite-env
     steps:
       - *validate
@@ -167,19 +167,38 @@ jobs:
       - *node
       - name: Try free hosted macOS (${{ inputs.profile }})
         id: hosted
-        if: inputs.mode == 'hosted-first' && inputs.workflow != ''
+        if: inputs.mode == 'hosted-first'
         env:
           GH_TOKEN: ${{ github.token }}
           MAC_WORKFLOW: ${{ inputs.workflow }}
           MAC_PICKUP_TIMEOUT_SECONDS: ${{ inputs.pickup-timeout-seconds }}
         run: node scripts/macos-capacity.mjs hosted
+      - name: Reserve isolated macOS capacity
+        id: reserve
+        if: steps.hosted.outputs.route == 'queued'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_HOSTED_RUN_ID: ${{ steps.hosted.outputs.hosted_run_id }}
+        run: node scripts/macos-capacity.mjs reserve
       - name: 'Check isolated macOS capacity: ${{ inputs.profile }}:${{ inputs.suite }} @ ${{ github.sha }}'
         id: local
-        if: steps.hosted.outputs.route != 'hosted-passed'
+        if: >-
+          inputs.mode == 'local-first' ||
+          steps.hosted.outputs.route == 'unconfigured' ||
+          steps.hosted.outputs.route == 'not-acquired' ||
+          steps.reserve.outputs.route == 'reserved-local' ||
+          steps.reserve.outputs.route == 'not-acquired'
         env:
           GH_TOKEN: ${{ github.token }}
           MAC_CLAIM_TIMEOUT_SECONDS: ${{ inputs.claim-timeout-seconds }}
         run: node scripts/macos-capacity.mjs local
+      - name: Wait for hosted macOS worker
+        id: hosted_wait
+        if: steps.reserve.outputs.route == 'hosted-acquired'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAC_HOSTED_RUN_ID: ${{ steps.hosted.outputs.hosted_run_id }}
+        run: node scripts/macos-capacity.mjs wait
 
   hosted:
     name: macOS (hosted)
