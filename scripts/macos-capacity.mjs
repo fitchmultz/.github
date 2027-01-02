@@ -576,7 +576,7 @@ export async function waitForIsolatedMac(options) {
   const context = `macos capacity / ${runId}.${attempt} / ${client.profile}:${client.suites}`;
   const statuses = new URL(`commits/${client.sha}/statuses?per_page=100`, client.api);
   let deadline = Math.min(client.now() + (options.claimTimeoutMs ?? 90_000), client.hardStop);
-  let queueDeadline = Number.POSITIVE_INFINITY;
+  let lastHeartbeat = Number.NEGATIVE_INFINITY;
   for (;;) {
     const receipt = await retryablePoll(() => recentStatus(client, statuses, context), client.warn);
     const now = client.now();
@@ -588,14 +588,12 @@ export async function waitForIsolatedMac(options) {
       if (route === "hosted-fallback") {
         return { route, message: "Hosted fallback" };
       }
-      const created = receipt["created_at"];
-      const timestamp = typeof created === "string" ? Date.parse(created) : Number.NaN;
-      assert.ok(Number.isFinite(timestamp), "Missing creation time for the isolated macOS lease");
-      deadline = Math.min(timestamp, now) + LEASE_MS;
-      if (route === "queued") {
-        // Queue heartbeats renew the lease, but cannot extend the wait for a VM to start.
-        queueDeadline = Math.min(queueDeadline, deadline);
-        deadline = queueDeadline;
+      const updated = receipt["updated_at"];
+      const timestamp = typeof updated === "string" ? Date.parse(updated) : Number.NaN;
+      assert.ok(Number.isFinite(timestamp), "Missing update time for the isolated macOS lease");
+      if (timestamp > lastHeartbeat) {
+        lastHeartbeat = timestamp;
+        deadline = Math.min(timestamp, now) + LEASE_MS;
       }
     }
     if (now >= Math.min(deadline, client.hardStop)) {

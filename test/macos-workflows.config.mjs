@@ -22,16 +22,21 @@ await test("macOS reusable workflows default to a numeric 95-minute job budget",
   }
 });
 
-await test("only main-bound PRs enter the public capacity bridge and public jobs hide private admission warnings", () => {
+await test("only main-bound PRs enter the public capacity bridge", () => {
   const run = jobs("macos-run");
   assert.match(
     string(readRecord(run["capacity"])["if"]),
     /\(github\.event_name == 'pull_request' &&\s*github\.base_ref == 'main' &&/,
   );
-  assert.match(
-    string(readRecord(run["private"])["name"]),
-    /\$\{\{ toJSON\(github\.event\.repository\.private\) == 'false' && 'macOS \(private runner\)' \|\|/,
-  );
+});
+
+await test("hosted job name stays static when skipped while private withholds its profile name on failed admission", () => {
+  const run = jobs("macos-run");
+  const privateName = String(readRecord(run["private"])["name"]);
+  assert.match(privateName, /macOS - CI not run \(no admitted free runner\)/);
+  assert.match(privateName, /format\('macOS \(\{0\}\)', inputs\.profile\)/);
+  assert.equal(readRecord(run["hosted"])["name"], "macOS (hosted)");
+  assert.equal(readRecord(run["capacity"])["name"], "macOS capacity (${{ inputs.profile }})");
 });
 
 await test("a failed second worktree add preserves its exit and all suites see the caller event and detached SHA", (t) => {

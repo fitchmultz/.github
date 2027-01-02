@@ -196,7 +196,7 @@ jobs:
         run: node scripts/macos-capacity.mjs local
 
   hosted:
-    name: macOS hosted (${{ inputs.profile }})
+    name: macOS (hosted)
     needs: [capacity]
     if: >-
       ${{ !cancelled() && toJSON(github.event.repository.private) == 'false' &&
