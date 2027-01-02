@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
@@ -119,12 +119,112 @@ await test("both hosted routes share dependency caches while PR workers only res
     steps(run["private"]).every(
       (step) =>
         step["id"] !== "caches" &&
+        !String(step["id"]).startsWith("extra-cache-") &&
+        !String(step["run"]).includes("CI_MAC_CACHE_DIR") &&
         !uses(step, "actions/cache") &&
         !uses(step, "actions/cache/restore") &&
         !uses(step, "actions/cache/save") &&
         !uses(step, "Swatinem/rust-cache"),
     ),
   );
+});
+
+await test("hosted suites restore by profile and dispatched PR workers cannot save the suite cache", () => {
+  const prefix = "macos-extra-${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-";
+  const changed = "steps.extra-cache-check.outputs.save == 'true'";
+  for (const [index, job] of hostedJobs.entries()) {
+    const jobSteps = steps(job);
+    const prepare = findRun(jobSteps, "CI_MAC_CACHE_DIR=%s");
+    const restore = findStep(jobSteps, (step) => step["id"] === "extra-cache-restore");
+    const before = findStep(jobSteps, (step) => step["id"] === "extra-cache-baseline");
+    const suite = findRun(jobSteps, "bash scripts/ci-mac.sh");
+    const after = findStep(jobSteps, (step) => step["id"] === "extra-cache-check");
+    const save = findStep(
+      jobSteps,
+      (step) =>
+        uses(step, "actions/cache/save") && readRecord(step["with"])["path"] === "~/.cache/ci-mac",
+    );
+    const indexes = [prepare, restore, before, suite, after, save].map((step) =>
+      jobSteps.indexOf(step),
+    );
+    assert.deepEqual(
+      indexes,
+      indexes.toSorted((a, b) => a - b),
+    );
+    assert.equal(after["if"], undefined, "Only fingerprint the result after successful suites");
+    assert.equal(restore["uses"], "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9");
+    assert.equal(restore["if"], undefined, "PR workers can restore the cache");
+    assert.deepEqual(restore["with"], {
+      path: "~/.cache/ci-mac",
+      key: `${prefix}\${{ github.run_id }}-\${{ github.run_attempt }}`,
+      "restore-keys": prefix,
+    });
+    assert.equal(save["uses"], "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9");
+    assert.equal(save["continue-on-error"], true);
+    assert.equal(
+      save["if"],
+      index === 0
+        ? changed
+        : `${changed} && inputs.event != 'pull_request' && github.ref == 'refs/heads/main' && ` +
+            `contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event)`,
+    );
+    assert.deepEqual(save["with"], {
+      path: "~/.cache/ci-mac",
+      key: "${{ steps.extra-cache-restore.outputs.cache-primary-key }}",
+    });
+  }
+});
+
+await test("the Bash suite-cache check saves only new or changed, non-empty files", (t) => {
+  for (const job of hostedJobs) {
+    const root = tempDir(t);
+    const home = join(root, "home with spaces");
+    const cacheDir = join(home, ".cache/ci-mac");
+    const envFile = join(root, "env");
+    const output = join(root, "output");
+    // Use macOS's Bash 3.2 instead of a newer Homebrew Bash when running on macOS.
+    const env = {
+      PATH: "/bin:/usr/bin",
+      HOME: home,
+      RUNNER_TEMP: root,
+      GITHUB_ENV: envFile,
+      GITHUB_OUTPUT: output,
+    };
+    const jobSteps = steps(job);
+    const prepare = findRun(jobSteps, "CI_MAC_CACHE_DIR=%s");
+    const before = findStep(jobSteps, (step) => step["id"] === "extra-cache-baseline");
+    const after = findStep(jobSteps, (step) => step["id"] === "extra-cache-check");
+    const prepared = runStep(prepare, root, env);
+    assert.equal(prepared.status, 0, prepared.stderr);
+    assert.equal(readFileSync(envFile, "utf8"), `CI_MAC_CACHE_DIR=${cacheDir}\n`);
+    const cacheEnv = { ...env, CI_MAC_CACHE_DIR: cacheDir };
+    const recordRestoredCache = () => {
+      const result = runStep(before, root, cacheEnv);
+      assert.equal(result.status, 0, result.stderr);
+    };
+    /** @param {boolean} expected */
+    const checkSave = (expected) => {
+      writeFileSync(output, "");
+      const result = runStep(after, root, cacheEnv);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(output, "utf8"), `save=${expected}\n`);
+    };
+
+    mkdirSync(join(cacheDir, "empty"));
+    recordRestoredCache();
+    checkSave(false);
+    const binary = join(cacheDir, "empty", "compiled binary\nwith a newline");
+    writeFileSync(binary, "before");
+    checkSave(true);
+    recordRestoredCache();
+    checkSave(false);
+    writeFileSync(binary, "update");
+    checkSave(true);
+    rmSync(binary);
+    checkSave(false);
+    rmSync(cacheDir, { recursive: true });
+    checkSave(false);
+  }
 });
 
 await test("both hosted Xcode 27 routes restore Metal by build prefix and reserve a fresh key for non-PR saves", () => {
@@ -335,23 +435,34 @@ await test("Rust discovery ignores untracked locks and exposes installed rustup 
     repo.write(`${dir}/Cargo.lock`, "");
     repo.git("add", "--", `${dir}/Cargo.lock`);
   }
-  const found = runStep(discovery, repo.root, env);
-  assert.equal(found.status, 0, found.stderr);
-  assert.match(
-    readFileSync(output, "utf8"),
-    /^rust-cache-key=macos-26-alpha-beta\nrust-workspaces<<(.+)\n\.\ncli\npackages\/env\/daemon\nwith space\n\1\n$/,
-  );
-  assert.equal(readFileSync(githubPath, "utf8"), `${cargoBin}\n`);
+  for (const suite of ["alpha", "beta", "alpha,beta"]) {
+    writeFileSync(output, "");
+    writeFileSync(githubPath, "");
+    const found = runStep(discovery, repo.root, { ...env, MAC_SUITE: suite });
+    assert.equal(found.status, 0, found.stderr);
+    assert.match(
+      readFileSync(output, "utf8"),
+      /^rust-cache-key=macos-26\nrust-workspaces<<(.+)\n\.\ncli\npackages\/env\/daemon\nwith space\n\1\n$/,
+    );
+    assert.equal(readFileSync(githubPath, "utf8"), `${cargoBin}\n`);
+  }
 });
 
-await test("hosted suite cleanup lints with standalone ShellCheck", () => {
+await test("hosted suite cleanup and cache checks lint with standalone ShellCheck", () => {
   for (const job of hostedJobs) {
-    const suite = findRun(steps(job), "bash scripts/ci-mac.sh");
-    const result = spawnSync("shellcheck", ["-s", "bash", "-"], {
-      input: string(suite["run"]),
-      encoding: "utf8",
-    });
-    assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr);
+    const jobSteps = steps(job);
+    for (const step of [
+      findRun(jobSteps, "bash scripts/ci-mac.sh"),
+      findRun(jobSteps, "CI_MAC_CACHE_DIR=%s"),
+      findStep(jobSteps, ({ id }) => id === "extra-cache-baseline"),
+      findStep(jobSteps, ({ id }) => id === "extra-cache-check"),
+    ]) {
+      const result = spawnSync("shellcheck", ["-s", "bash", "-"], {
+        input: string(step["run"]),
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.error?.message ?? result.stdout + result.stderr);
+    }
   }
 });
 
