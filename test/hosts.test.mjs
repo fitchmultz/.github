@@ -234,32 +234,60 @@ await test("abort stops the tokenless tag lookup before requesting release asset
   assert.ok(!existsSync(cachePath));
 });
 
-await test("tokenless tag lookup retries transient Git failures and reports persistent stderr", async (t) => {
+await test("tokenless tag lookup retries only transient Git failures and reports normalized stderr", async (t) => {
   using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-retry-"));
   const env = mockOfficialGit(t, root.path, `${tagSha}\t${tagRef}\n`);
   const attempts = join(root.path, "attempts");
   env["PI_TEST_GIT_ATTEMPTS"] = attempts;
-  env["PI_TEST_GIT_STDERR"] = "  fatal: unable to access upstream\r\n  Could not resolve host\n";
+  env["PI_TEST_GIT_STDERR"] =
+    "  fatal: unable to access upstream\r\n  The requested URL returned error: 503\n";
   env["PI_TEST_GIT_FAILURES"] = "2";
-  const delay = t.mock.method(timers, "setTimeout", async () => undefined);
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
   const fetch = t.mock.method(globalThis, "fetch", officialHost(tokenlessVersion));
   writeFileSync(attempts, "0\n");
   const host = await resolveOfficialHost(tokenlessVersion, { tokenless: true });
   assert.equal(host.installer.provenance.sourceRef, tagSha);
   assert.equal(readFileSync(attempts, "utf8"), "3\n");
-  assert.equal(delay.mock.callCount(), 2);
+  assert.deepEqual(delays, [500, 1_000]);
 
-  env["PI_TEST_GIT_FAILURES"] = "3";
-  delay.mock.resetCalls();
+  env["PI_TEST_GIT_STDERR"] =
+    "  remote: Repository not found.\r\n  fatal: repository unavailable\n";
+  delays.length = 0;
   fetch.mock.resetCalls();
   writeFileSync(attempts, "0\n");
   await assert.rejects(resolveOfficialHost(tokenlessVersion, { tokenless: true }), {
     message:
-      "Official release tag lookup failed: v9.8.7 (git ls-remote exited 128): fatal: unable to access upstream Could not resolve host",
+      "Official release tag lookup failed: v9.8.7 (git ls-remote exited 128): remote: Repository not found. fatal: repository unavailable",
   });
-  assert.equal(readFileSync(attempts, "utf8"), "3\n");
-  assert.equal(delay.mock.callCount(), 2);
+  assert.equal(readFileSync(attempts, "utf8"), "1\n");
+  assert.deepEqual(delays, []);
   assert.ok(!fetch.mock.calls.some(({ arguments: [url] }) => url === releaseSumsUrl));
+});
+
+await test("tokenless tag lookup stops at the shared wall-clock retry budget", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-retry-budget-"));
+  const env = mockOfficialGit(t, root.path, `${tagSha}\t${tagRef}\n`);
+  const attempts = join(root.path, "attempts");
+  env["PI_TEST_GIT_ATTEMPTS"] = attempts;
+  env["PI_TEST_GIT_STDERR"] = "fatal: Could not resolve host\n";
+  env["PI_TEST_GIT_FAILURES"] = "1";
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(timers, "setTimeout", async () => {
+    // The elapsed deadline includes both the command and the backoff.
+    now = 30_000;
+  });
+  t.mock.method(globalThis, "fetch", officialHost(tokenlessVersion));
+  writeFileSync(attempts, "0\n");
+  await assert.rejects(
+    resolveOfficialHost(tokenlessVersion, { tokenless: true }),
+    /Could not resolve host/,
+  );
+  assert.equal(readFileSync(attempts, "utf8"), "1\n");
 });
 
 await test("host resolution wires transient retries and reports HTTP errors on installer inputs", async (t) => {

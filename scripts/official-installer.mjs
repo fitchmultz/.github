@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import timers from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { githubHeaders } from "./github-actions.mjs";
 import { parseJson, sha256Hex, writeAtomicFile } from "./json-io.mjs";
 import { codingAgent, NPM_REGISTRY } from "./npm-registry.mjs";
 import { spawnCapture } from "./process.mjs";
-import { releaseFetch } from "./release-fetch.mjs";
+import {
+  createReleaseRetryBudget,
+  isTransientReleaseStatus,
+  releaseFetch,
+  waitForReleaseBackoff,
+} from "./release-fetch.mjs";
 import {
   FULL_SHA_PATTERN,
   isRecord,
@@ -218,38 +222,76 @@ function readRemoteTag(stdout, ref, peeled) {
   return readMatch(refs.get(peeled) ?? refs.get(ref), FULL_SHA_PATTERN, sourceCommitMessage);
 }
 
+/** @param {string} stderr */
+function isTransientGitFailure(stderr) {
+  if (
+    /repository not found|authentication failed|permission denied|not a git repository|^\s*usage:|\bcertificate\b/im.test(
+      stderr,
+    )
+  ) {
+    return false;
+  }
+  const status = /(?:requested URL returned error:|\bHTTP(?:\/[\d.]+)?)\s+(\d{3})\b/i.exec(
+    stderr,
+  )?.[1];
+  if (status !== undefined) {
+    // Retry Git's HTTP 500 without changing which responses releaseFetch retries.
+    return status === "500" || isTransientReleaseStatus(Number(status));
+  }
+  return /could not resolve (?:host|proxy)|failed to connect|connection (?:reset|timed out)|operation timed out|unexpected eof|gnutls_handshake\(\) failed|TLS connection was non-properly terminated|(?:SSL|TLS) handshake (?:failed|timed out|timeout)/i.test(
+    stderr,
+  );
+}
+
+/**
+ * @param {string} tag
+ * @param {import("./process.mjs").CapturedResult} result
+ * @param {boolean} timedOut
+ */
+function tagLookupFailure(tag, result, timedOut) {
+  const status = result.status ?? result.signal ?? "unknown status";
+  const reason = timedOut ? "timed out" : `exited ${status}`;
+  const stderr = result.stderr.trim();
+  const detail = (stderr === "" ? (result.error?.message.trim() ?? "") : stderr).replace(
+    /\s+/g,
+    " ",
+  );
+  return new Error(
+    `Official release tag lookup failed: ${tag} (git ls-remote ${reason})${detail === "" ? "" : `: ${detail}`}`,
+    { cause: result.error },
+  );
+}
+
 /** @param {string} tag @param {AbortSignal | null} signal */
 async function tokenlessSourceRef(tag, signal) {
   const ref = `refs/tags/${tag}`;
   const peeled = `${ref}^{}`;
   const args = ["ls-remote", "--tags", `${piRepo}.git`, ref, peeled];
   const options = {
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    timeout: 30_000,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     ...(signal === null ? {} : { signal }),
   };
+  const retry = createReleaseRetryBudget({ includeAttemptTime: true });
+  let failure;
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
-    const result = await spawnCapture("git", args, options);
-    signal?.throwIfAborted();
-    if (result.error !== undefined) {
-      throw result.error;
+    const timeout = retry.remainingMs();
+    if (timeout === 0) {
+      throw failure ?? new Error(`Official release tag lookup timed out: ${tag}`);
     }
+    const result = await spawnCapture("git", args, { ...options, timeout });
+    signal?.throwIfAborted();
     if (result.status === 0) {
       return readRemoteTag(result.stdout, ref, peeled);
     }
-    if (attempt === 2 || result.status === null) {
-      const status = result.status ?? result.signal ?? "unknown status";
-      const detail = result.stderr.trim().replace(/\s+/g, " ");
-      throw new Error(
-        `Official release tag lookup failed: ${tag} (git ls-remote exited ${status})${detail === "" ? "" : `: ${detail}`}`,
-      );
-    }
-    try {
-      await timers.setTimeout(500 * 2 ** attempt, undefined, signal === null ? {} : { signal });
-    } catch (error) {
+    failure = tagLookupFailure(tag, result, result.status === null && retry.remainingMs() === 0);
+    if (
+      result.status === null ||
+      !isTransientGitFailure(result.stderr) ||
+      !(await waitForReleaseBackoff(retry.claimDelay(attempt), signal))
+    ) {
       signal?.throwIfAborted();
-      throw error;
+      throw failure;
     }
   }
 }
