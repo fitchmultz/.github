@@ -469,7 +469,7 @@ async function officialInstaller(release, signal, tokenless) {
  * @property {string | undefined} [cachePath]
  * @property {string | undefined} [cacheSha256]
  * @property {AbortSignal} [signal]
- * @property {boolean} [tokenless] For isolated credential-free VMs caching an already-qualified release version.
+ * @property {boolean} [tokenless] For isolated credential-free VMs caching an already-qualified, exact release version.
  * Anonymous release asset downloads are unavailable for drafts. Only the GitHub REST path checks the prerelease flag.
  */
 
@@ -607,6 +607,13 @@ export async function resolveOfficialHost(
   { cachePath, cacheSha256, signal, tokenless = false } = {},
 ) {
   signal?.throwIfAborted();
+  if (tokenless) {
+    readMatch(
+      version,
+      exactVersionPattern,
+      "Tokenless official installer resolution requires an exact stable Pi version",
+    );
+  }
   const cached = readOfficialInstallerCache(cachePath, version, cacheSha256);
   if (cached !== null) {
     return cached;

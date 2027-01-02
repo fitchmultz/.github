@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { watch } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -80,6 +81,32 @@ printf '%s' "$PI_TEST_TAG_OUTPUT"
   t.mock.property(process, "env", env);
   return env;
 }
+
+await test("tokenless installer requires an exact stable version before touching the cache or network", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-version-"));
+  const cachePath = join(root.path, "installer.json");
+  const cacheSha256 = "a".repeat(64);
+  const fetch = t.mock.method(globalThis, "fetch", () => new Response(null, { status: 404 }));
+  const cacheRead = t.mock.method(fs, "readFileSync");
+  const cacheWrite = t.mock.method(fs, "writeFileSync");
+  syncBuiltinESMExports();
+  try {
+    for (const version of [undefined, "latest", "^1.2.3", "1.2.3-rc.1"]) {
+      await assert.rejects(
+        resolveOfficialHost(version, { tokenless: true, cachePath, cacheSha256 }),
+        /Tokenless official installer resolution requires an exact stable Pi version/,
+      );
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(cacheRead.mock.callCount(), 0);
+    assert.equal(cacheWrite.mock.callCount(), 0);
+    assert.ok(!existsSync(cachePath));
+  } finally {
+    cacheRead.mock.restore();
+    cacheWrite.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 await test("tokenless installer peels annotated tags and writes the same cache as authenticated resolution", async (t) => {
   using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-cache-"));
