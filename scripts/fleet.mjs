@@ -23,16 +23,12 @@ import { isRecord, readRecord } from "./validation.mjs";
 
 const defaultNode = "26";
 
-/** @param {unknown} os */
-export const darwinRunner = (os) =>
-  typeof os === "string" && (os.startsWith("macos-") || os === "xcode-27");
-
 /**
  * @param {string} os
  * @returns {"darwin" | "linux"}
  */
 export const runnerPlatform = (os) => {
-  if (darwinRunner(os)) {
+  if (os.startsWith("macos-")) {
     return "darwin";
   }
   if (os.startsWith("ubuntu-")) {

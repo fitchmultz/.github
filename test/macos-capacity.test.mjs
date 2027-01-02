@@ -503,7 +503,7 @@ await test("an acquired hosted job gets 94m by default or the configured CI budg
   }
 });
 
-await test("the CLI accepts one minute with the workflow's default pickup and claim inputs", () => {
+await test("the CLI accepts one minute with default or longer pickup and claim windows", () => {
   const preload = `globalThis.fetch = async (url) => {
     const replies = new Map([
       [${JSON.stringify(`${repoPath}/actions/workflows/ci.yml/dispatches`)}, {"workflow_run_id": 88}],
@@ -526,24 +526,35 @@ await test("the CLI accepts one minute with the workflow's default pickup and cl
     MAC_SUITE: common.suites,
     MAC_WORKFLOW: hosted.workflow,
     MAC_TIMEOUT_MINUTES: "1",
-    MAC_PICKUP_TIMEOUT_SECONDS: "120",
-    MAC_CLAIM_TIMEOUT_SECONDS: "90",
   };
-  for (const [command, expected] of /** @type {const} */ ([
-    ["hosted", "Hosted macOS worker passed."],
-    ["local", "Passed on isolated macOS VM"],
-  ])) {
-    const result = spawnSync(
+  /** @param {string} command @param {string} pickup @param {string} claim */
+  const invoke = (command, pickup, claim) =>
+    spawnSync(
       process.execPath,
       ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, command],
       {
-        env,
+        env: { ...env, MAC_PICKUP_TIMEOUT_SECONDS: pickup, MAC_CLAIM_TIMEOUT_SECONDS: claim },
         encoding: "utf8",
         timeout: 5_000,
       },
     );
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(expected));
+  for (const [command, expected] of /** @type {const} */ ([
+    ["hosted", "Hosted macOS worker passed."],
+    ["local", "Passed on isolated macOS VM"],
+  ])) {
+    for (const [pickup, claim] of /** @type {const} */ ([
+      ["120", "90"],
+      ["3601", "3601"],
+    ])) {
+      const result = invoke(command, pickup, claim);
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.stdout.includes(expected));
+    }
+    for (const invalid of ["0", "1.5"]) {
+      const result = invoke(command, invalid, invalid);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Invalid macOS CI time budget/);
+    }
   }
 });
 

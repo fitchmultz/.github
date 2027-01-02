@@ -175,7 +175,7 @@ jobs:
     name: ${{ matrix.repo }} / static
     runs-on: &package-runner >-
       ${{ toJSON(github.event.repository.private) == 'false' && matrix.os || (
-        (startsWith(matrix.os, 'macos-') || matrix.os == 'xcode-27') && fromJSON('["self-hosted","macOS","ARM64"]') ||
+        startsWith(matrix.os, 'macos-') && fromJSON('["self-hosted","macOS","ARM64"]') ||
         fromJSON('["self-hosted","Linux","home-linux-isolated"]')
       ) }}
     timeout-minutes: 25

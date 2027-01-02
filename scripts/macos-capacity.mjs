@@ -5,8 +5,8 @@ import {
   appendStepSummary,
   githubHeaders,
   parseJsonResponse,
-  parseNextLink,
 } from "./github-actions.mjs";
+import { parseNextLink } from "./http-link.mjs";
 import {
   FULL_SHA_PATTERN,
   isPositiveSafeInteger,
@@ -18,7 +18,7 @@ import {
   RUN_ID_PATTERN,
 } from "./validation.mjs";
 
-export { parseNextLink } from "./github-actions.mjs";
+export { parseNextLink };
 export const PROFILES = /** @type {const} */ (["macos-26", "xcode-27"]);
 export const EVENTS = /** @type {const} */ ([
   "pull_request",
@@ -643,14 +643,16 @@ async function main() {
       ...options,
       workflow: env["MAC_WORKFLOW"] ?? "",
       event: env["GITHUB_EVENT_NAME"] ?? "",
-      pickupTimeoutMs: positiveInteger(env["MAC_PICKUP_TIMEOUT_SECONDS"], 120, 3600) * 1000,
+      pickupTimeoutMs:
+        positiveInteger(env["MAC_PICKUP_TIMEOUT_SECONDS"], 120, Number.MAX_SAFE_INTEGER) * 1000,
     });
   } else if (command === "local") {
     result = await waitForIsolatedMac({
       ...options,
       runId: env["GITHUB_RUN_ID"] ?? "",
       attempt: env["GITHUB_RUN_ATTEMPT"] ?? "",
-      claimTimeoutMs: positiveInteger(env["MAC_CLAIM_TIMEOUT_SECONDS"], 90, 3600) * 1000,
+      claimTimeoutMs:
+        positiveInteger(env["MAC_CLAIM_TIMEOUT_SECONDS"], 90, Number.MAX_SAFE_INTEGER) * 1000,
     });
   } else {
     throw new Error("Usage: node scripts/macos-capacity.mjs hosted|local");

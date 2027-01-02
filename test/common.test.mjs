@@ -46,7 +46,6 @@ function captureOutput(t) {
 await test("runnerPlatform maps Linux and macOS lanes and rejects unsupported platforms", () => {
   assert.equal(runnerPlatform("ubuntu-latest"), "linux");
   assert.equal(runnerPlatform("macos-latest"), "darwin");
-  assert.equal(runnerPlatform("xcode-27"), "darwin");
   assert.throws(() => runnerPlatform("windows-latest"), {
     message: "Unsupported runner OS: windows-latest",
   });

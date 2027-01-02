@@ -10,8 +10,8 @@ import {
   GITHUB_API_VERSION,
   githubHeaders,
   parseJsonResponse,
-  parseNextLink,
 } from "./github-actions.mjs";
+import { parseNextLink } from "./http-link.mjs";
 import { readObject } from "./json-io.mjs";
 import { run } from "./process.mjs";
 import {
