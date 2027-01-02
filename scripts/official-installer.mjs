@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import timers from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { githubHeaders } from "./github-actions.mjs";
 import { parseJson, sha256Hex, writeAtomicFile } from "./json-io.mjs";
 import { codingAgent, NPM_REGISTRY } from "./npm-registry.mjs";
+import { spawnCapture } from "./process.mjs";
 import { releaseFetch } from "./release-fetch.mjs";
 import {
   FULL_SHA_PATTERN,
@@ -131,8 +133,10 @@ export async function officialRelease(version = "latest", signal = null) {
 }
 
 const piApi = "https://api.github.com/repos/earendil-works/pi";
+const piRepo = "https://github.com/earendil-works/pi";
 const installerManifestAsset = "pi-coding-agent-install-package.json";
 const installerLockAsset = "pi-coding-agent-install-package-lock.json";
+const installerSumsAsset = "SHA256SUMS";
 const sourceCommitMessage = "Official release tag must identify a source commit";
 const cohortDeclarations = [
   "dependencies",
@@ -199,6 +203,96 @@ async function officialPublication(tag, signal) {
   };
 }
 
+/** @param {string} stdout @param {string} ref @param {string} peeled */
+function readRemoteTag(stdout, ref, peeled) {
+  /** @type {Map<string, string>} */
+  const refs = new Map();
+  for (const line of stdout.trimEnd().split(/\r?\n/)) {
+    const [sha, name, ...extra] = line.split("\t");
+    assert.ok(
+      (name === ref || name === peeled) && extra.length === 0 && !refs.has(name),
+      sourceCommitMessage,
+    );
+    refs.set(name, readMatch(sha, FULL_SHA_PATTERN, sourceCommitMessage));
+  }
+  return readMatch(refs.get(peeled) ?? refs.get(ref), FULL_SHA_PATTERN, sourceCommitMessage);
+}
+
+/** @param {string} tag @param {AbortSignal | null} signal */
+async function tokenlessSourceRef(tag, signal) {
+  const ref = `refs/tags/${tag}`;
+  const peeled = `${ref}^{}`;
+  const args = ["ls-remote", "--tags", `${piRepo}.git`, ref, peeled];
+  const options = {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    timeout: 30_000,
+    ...(signal === null ? {} : { signal }),
+  };
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    const result = await spawnCapture("git", args, options);
+    signal?.throwIfAborted();
+    if (result.error !== undefined) {
+      throw result.error;
+    }
+    if (result.status === 0) {
+      return readRemoteTag(result.stdout, ref, peeled);
+    }
+    if (attempt === 2 || result.status === null) {
+      const status = result.status ?? result.signal ?? "unknown status";
+      const detail = result.stderr.trim().replace(/\s+/g, " ");
+      throw new Error(
+        `Official release tag lookup failed: ${tag} (git ls-remote exited ${status})${detail === "" ? "" : `: ${detail}`}`,
+      );
+    }
+    try {
+      await timers.setTimeout(500 * 2 ** attempt, undefined, signal === null ? {} : { signal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    }
+  }
+}
+
+/** @param {string} tag @param {string} name */
+const installerAssetUrl = (tag, name) => `${piRepo}/releases/download/${tag}/${name}`;
+
+/** @param {Buffer} bytes @returns {Map<string, string>} */
+function installerSums(bytes) {
+  /** @type {Map<string, string>} */
+  const sums = new Map();
+  for (const line of bytes
+    .toString("utf8")
+    .replace(/\r?\n$/, "")
+    .split(/\r?\n/)) {
+    const [, digest, name] = /^(\S+)  (.+)$/.exec(line) ?? [];
+    assert.ok(name !== undefined, "Invalid official SHA256SUMS line");
+    assert.ok(!sums.has(name), `Duplicate official SHA256SUMS filename: ${name}`);
+    sums.set(
+      name,
+      readMatch(digest, SHA256_PATTERN, `Invalid official SHA256SUMS digest: ${name}`),
+    );
+  }
+  return sums;
+}
+
+/** @param {string} tag @param {AbortSignal | null} signal */
+async function tokenlessPublication(tag, signal) {
+  const sourceRef = await tokenlessSourceRef(tag, signal);
+  const bytes = await installerInput(installerAssetUrl(tag, installerSumsAsset), {}, signal);
+  const sums = installerSums(bytes);
+  const assets = [installerManifestAsset, installerLockAsset].map((name) => {
+    const digest = sums.get(name);
+    assert.ok(digest !== undefined, `Official SHA256SUMS missing installer asset: ${name}`);
+    return { name, browser_download_url: installerAssetUrl(tag, name), digest: `sha256:${digest}` };
+  });
+  return {
+    publication: { html_url: `${piRepo}/releases/tag/${tag}`, assets },
+    sourceRef,
+    sumsAsset: { bytes, sha256: sha256Hex(bytes) },
+  };
+}
+
 /**
  * Downloads one official installer asset after checking its release URL and published digest.
  * @param {readonly Record<string, unknown>[]} assets
@@ -213,7 +307,7 @@ async function installerAsset(assets, tag, name, signal) {
     asset !== undefined && others.length === 0,
     `Missing/ambiguous official installer asset: ${name}`,
   );
-  const url = `https://github.com/earendil-works/pi/releases/download/${tag}/${name}`;
+  const url = installerAssetUrl(tag, name);
   assert.equal(
     asset["browser_download_url"],
     url,
@@ -296,24 +390,35 @@ function freezeOfficialLock(packages, release) {
  * Downloads the vendor installer of `release` and verifies its provenance before installation.
  * @param {OfficialRelease} release
  * @param {AbortSignal | null} signal
+ * @param {boolean} tokenless
  */
-async function officialInstaller(release, signal) {
+async function officialInstaller(release, signal, tokenless) {
   const tag = `v${release.version}`;
-  const { publication, sourceRef } = await officialPublication(tag, signal);
+  const {
+    publication,
+    sourceRef,
+    sumsAsset: publicSums,
+  } = tokenless
+    ? await tokenlessPublication(tag, signal)
+    : { ...(await officialPublication(tag, signal)), sumsAsset: null };
   const assets = readArray(publication["assets"], `Invalid official release: ${tag}`).map((asset) =>
     readRecord(asset, `Invalid official release asset: ${tag}`),
   );
   const [manifestAsset, lockAsset, sumsAsset] = await Promise.all([
     installerAsset(assets, tag, installerManifestAsset, signal),
     installerAsset(assets, tag, installerLockAsset, signal),
-    installerAsset(assets, tag, "SHA256SUMS", signal),
+    publicSums ?? installerAsset(assets, tag, installerSumsAsset, signal),
   ]);
-  const sums = sumsAsset.bytes.toString("utf8").trim().split(/\r?\n/);
+  // The tokenless asset digests already came from SHA256SUMS.
+  const sums = publicSums === null ? sumsAsset.bytes.toString("utf8").trim().split(/\r?\n/) : null;
   for (const { name, hash, source } of [
     { name: installerManifestAsset, hash: manifestAsset.sha256, source: "package.json" },
     { name: installerLockAsset, hash: lockAsset.sha256, source: "package-lock.json" },
   ]) {
-    assert.ok(sums.includes(`${hash}  ${name}`), `Official SHA256SUMS mismatch: ${name}`);
+    assert.ok(
+      sums === null || sums.includes(`${hash}  ${name}`),
+      `Official SHA256SUMS mismatch: ${name}`,
+    );
     const locked = await installerInput(
       `https://raw.githubusercontent.com/earendil-works/pi/${sourceRef}/packages/coding-agent/install-lock/${source}`,
       {},
@@ -357,9 +462,15 @@ async function officialInstaller(release, signal) {
   };
 }
 
+/** @typedef {Awaited<ReturnType<typeof officialInstaller>>} OfficialInstaller */
+
 /**
- * @typedef {Awaited<ReturnType<typeof officialInstaller>>} OfficialInstaller
- * @typedef {{ cachePath?: string | undefined, cacheSha256?: string | undefined, signal?: AbortSignal }} OfficialInstallerOptions
+ * @typedef {object} OfficialInstallerOptions
+ * @property {string | undefined} [cachePath]
+ * @property {string | undefined} [cacheSha256]
+ * @property {AbortSignal} [signal]
+ * @property {boolean} [tokenless] For isolated credential-free VMs caching an already-qualified release version.
+ * Anonymous release asset downloads are unavailable for drafts. Only the GitHub REST path checks the prerelease flag.
  */
 
 /** @param {unknown} value @param {string} expectedVersion @returns {OfficialRelease} */
@@ -487,12 +598,13 @@ function writeOfficialInstallerCache(cachePath, release, installer) {
 
 /**
  * Resolves and verifies the official release and installer, reusing a digest-verified cache file when available.
+ * With `tokenless`, use public Git tags and release checksums instead of the GitHub REST API.
  * @param {string} [version]
  * @param {OfficialInstallerOptions} [options]
  */
 export async function resolveOfficialHost(
   version = "latest",
-  { cachePath, cacheSha256, signal } = {},
+  { cachePath, cacheSha256, signal, tokenless = false } = {},
 ) {
   signal?.throwIfAborted();
   const cached = readOfficialInstallerCache(cachePath, version, cacheSha256);
@@ -500,7 +612,7 @@ export async function resolveOfficialHost(
     return cached;
   }
   const release = await officialRelease(version, signal);
-  const installer = await officialInstaller(release, signal ?? null);
+  const installer = await officialInstaller(release, signal ?? null, tokenless);
   return {
     release,
     installer,
