@@ -37,20 +37,7 @@ permissions: {}
 
 jobs:
   private:
-    name: >-
-      ${{ toJSON(github.event.repository.private) == 'false' && 'macOS (private runner)' ||
-        (github.event.repository.private == true &&
-        vars.SELF_HOSTED_RUNNERS == 'true' &&
-        contains(fromJSON('["57411549","337509799"]'), github.actor_id) &&
-        contains(fromJSON('["fitchmultz","pi-durable[bot]"]'), github.triggering_actor) &&
-        (
-          (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) &&
-           github.ref == 'refs/heads/main' && github.ref_type == 'branch') ||
-          (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name != '' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON('[57411549,337509799]'), github.event.pull_request.user.id))
-        )) && format('macOS ({0})', inputs.profile) || 'macOS - CI not run (no admitted free runner)' }}
+    name: macOS (private)
     if: >-
       ${{ github.event.repository.private == true &&
         vars.SELF_HOSTED_RUNNERS == 'true' &&
@@ -196,7 +183,7 @@ jobs:
         run: node scripts/macos-capacity.mjs local
 
   hosted:
-    name: macOS hosted (${{ inputs.profile }})
+    name: macOS (hosted)
     needs: [capacity]
     if: >-
       ${{ !cancelled() && toJSON(github.event.repository.private) == 'false' &&

@@ -99,17 +99,23 @@ const jobs = (rows, headers = {}) => Response.json({ jobs: rows }, { headers });
 const run = (conclusion) =>
   Response.json({ status: conclusion === null ? "in_progress" : "completed", conclusion });
 
-/** @param {string} state @param {string} description @param {Partial<{id: number | string, context: string, elapsed: number}>} [overrides] */
+/** @param {string} state @param {string} description @param {Partial<{id: number | string, context: string, elapsed: number, updatedElapsed: number}>} [overrides] */
 function status(
   state,
   description,
-  { id = CONTROLLER_BOT_ID, context: statusContext = context, elapsed = 0 } = {},
+  {
+    id = CONTROLLER_BOT_ID,
+    context: statusContext = context,
+    elapsed = 0,
+    updatedElapsed = elapsed,
+  } = {},
 ) {
   return {
     state,
     description,
     context: statusContext,
     created_at: new Date(start + elapsed).toISOString(),
+    updated_at: new Date(start + updatedElapsed).toISOString(),
     creator: { id, login: "fitchmultz" },
   };
 }
@@ -724,12 +730,42 @@ await test("no claim falls back at 90s; controller fallback and failure are term
   }
 });
 
-await test("queued heartbeats cannot defer a hosted fallback beyond the original 150s queue lease", async () => {
-  const f = fixture((call) =>
-    Response.json([status("pending", "Queued for isolated macOS VM", { elapsed: call.elapsed })]),
+/** @param {number} elapsed */
+function queuedHeartbeat(elapsed) {
+  const interval = 45_000;
+  return status("pending", "Queued for isolated macOS VM", {
+    updatedElapsed: elapsed - (elapsed % interval),
+  });
+}
+
+await test("45s queued heartbeats keep a job alive beyond 150s until it passes locally", async () => {
+  const f = fixture(({ elapsed }) => {
+    if (elapsed >= 225_000) {
+      return Response.json([status("success", "Passed on isolated macOS VM", { elapsed })]);
+    }
+    return Response.json([queuedHeartbeat(elapsed)]);
+  });
+  assert.equal((await waitForIsolatedMac({ ...local, ...f.deps })).route, "local-passed");
+  assert.equal(f.elapsed(), 225_000);
+});
+
+await test("a queued job falls back 150s after its last fresh heartbeat", async () => {
+  const lastHeartbeat = 90_000;
+  const f = fixture(({ elapsed }) =>
+    Response.json([queuedHeartbeat(Math.min(lastHeartbeat, elapsed))]),
   );
   assert.equal((await waitForIsolatedMac({ ...local, ...f.deps })).route, "hosted-fallback");
-  assert.equal(f.elapsed(), LEASE_MS);
+  assert.equal(f.elapsed(), lastHeartbeat + LEASE_MS);
+});
+
+await test("the hard stop caps the wait for a queued job with fresh heartbeats", async () => {
+  const hardStopMs = 202_000;
+  const f = fixture(({ elapsed }) => Response.json([queuedHeartbeat(elapsed)]));
+  assert.equal(
+    (await waitForIsolatedMac({ ...local, ...f.deps, hardStopMs })).route,
+    "hosted-fallback",
+  );
+  assert.equal(f.elapsed(), hardStopMs);
 });
 
 await test("running refreshes the lease across the claim deadline, then stale or hard-stop receipts fall back", async () => {
