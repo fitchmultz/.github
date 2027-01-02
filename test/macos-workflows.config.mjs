@@ -30,9 +30,11 @@ await test("only main-bound PRs enter the public capacity bridge", () => {
   );
 });
 
-await test("private and hosted job names stay readable when skipped and capacity keeps its profile", () => {
+await test("hosted job name stays static when skipped while private withholds its profile name on failed admission", () => {
   const run = jobs("macos-run");
-  assert.equal(readRecord(run["private"])["name"], "macOS (private)");
+  const privateName = String(readRecord(run["private"])["name"]);
+  assert.match(privateName, /macOS - CI not run \(no admitted free runner\)/);
+  assert.match(privateName, /format\('macOS \(\{0\}\)', inputs\.profile\)/);
   assert.equal(readRecord(run["hosted"])["name"], "macOS (hosted)");
   assert.equal(readRecord(run["capacity"])["name"], "macOS capacity (${{ inputs.profile }})");
 });
