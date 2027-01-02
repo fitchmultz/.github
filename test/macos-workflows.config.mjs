@@ -129,8 +129,11 @@ await test("both hosted routes share dependency caches while PR workers only res
   );
 });
 
-await test("hosted suites restore by profile and dispatched PR workers cannot save the suite cache", () => {
+await test("hosted suites restore by profile and dispatched PR workers skip fingerprinting and saving", () => {
   const prefix = "macos-extra-${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-";
+  const workerCanSave =
+    "inputs.event != 'pull_request' && github.ref == 'refs/heads/main' && " +
+    `contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event)`;
   const changed = "steps.extra-cache-check.outputs.save == 'true'";
   for (const [index, job] of hostedJobs.entries()) {
     const jobSteps = steps(job);
@@ -151,7 +154,11 @@ await test("hosted suites restore by profile and dispatched PR workers cannot sa
       indexes,
       indexes.toSorted((a, b) => a - b),
     );
-    assert.equal(after["if"], undefined, "Only fingerprint the result after successful suites");
+    assert.equal(before["if"], index === 0 ? undefined : workerCanSave);
+    assert.equal(
+      after["if"],
+      index === 0 ? undefined : "steps.extra-cache-baseline.outcome == 'success'",
+    );
     assert.equal(restore["uses"], "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9");
     assert.equal(restore["if"], undefined, "PR workers can restore the cache");
     assert.deepEqual(restore["with"], {
@@ -161,13 +168,7 @@ await test("hosted suites restore by profile and dispatched PR workers cannot sa
     });
     assert.equal(save["uses"], "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9");
     assert.equal(save["continue-on-error"], true);
-    assert.equal(
-      save["if"],
-      index === 0
-        ? changed
-        : `${changed} && inputs.event != 'pull_request' && github.ref == 'refs/heads/main' && ` +
-            `contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event)`,
-    );
+    assert.equal(save["if"], index === 0 ? changed : `${changed} && ${workerCanSave}`);
     assert.deepEqual(save["with"], {
       path: "~/.cache/ci-mac",
       key: "${{ steps.extra-cache-restore.outputs.cache-primary-key }}",

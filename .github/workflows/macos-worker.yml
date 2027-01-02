@@ -232,6 +232,9 @@ jobs:
           restore-keys: macos-extra-${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-
       - name: Fingerprint the restored suite cache
         id: extra-cache-baseline
+        if: >-
+          inputs.event != 'pull_request' && github.ref == 'refs/heads/main' &&
+          contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event)
         shell: bash
         run: |
           find "$CI_MAC_CACHE_DIR" -type f -exec shasum -a 256 {} + |
@@ -279,6 +282,7 @@ jobs:
           trap - EXIT INT TERM
       - name: Check for a changed suite cache
         id: extra-cache-check
+        if: steps.extra-cache-baseline.outcome == 'success'
         shell: bash
         run: |
           save=false
