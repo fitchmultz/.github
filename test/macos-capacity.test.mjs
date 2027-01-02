@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
-import { setTimeout as networkDelay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   CONTROLLER_BOT_ID,
@@ -12,19 +13,23 @@ import {
   dispatchHostedWorker,
   macStatusRoute,
   parseNextLink,
+  reserveIsolatedMac,
   validateEvent,
   validateProfile,
   validateSha,
   validateSuites,
   validateWorkflowFile,
+  waitForAcquiredHostedWorker,
   waitForIsolatedMac,
 } from "../scripts/macos-capacity.mjs";
+import { tempDir } from "./fixtures/automation-ci.mjs";
 
 const repo = "fitchmultz/example";
 const sha = "ab".repeat(20);
 const repoPath = `/repos/${repo}`;
 const runPath = `${repoPath}/actions/runs/88`;
 const jobsPath = `${runPath}/jobs?per_page=30`;
+const cancelPath = `${runPath}/cancel`;
 const statusPath = `${repoPath}/commits/${sha}/statuses?per_page=100`;
 const runUrl = `https://github.com/${repo}/actions/runs/88`;
 const context = "macOS capacity / 123.2 / xcode-27:first-suite,second.suite";
@@ -32,8 +37,9 @@ const start = Date.parse("2026-12-31T12:00:00Z");
 const common = { repo, sha, profile: "xcode-27", suites: "first-suite,second.suite" };
 const hosted = { ...common, workflow: "ci.yml", event: "pull_request" };
 const local = { ...common, runId: "123", attempt: "2" };
+const reserve = { ...local, hostedRunId: 88 };
 
-/** @typedef {{path: string, method: string, headers: Headers, body: unknown, signal: AbortSignal | null | undefined, elapsed: number}} RequestInfo */
+/** @typedef {{path: string, method: string, headers: Headers, body: unknown, elapsed: number}} RequestInfo */
 /** @param {(request: RequestInfo) => Response | Promise<Response>} respond */
 function fixture(respond) {
   let elapsed = 0;
@@ -50,7 +56,6 @@ function fixture(respond) {
       method: options?.method ?? "GET",
       headers: new Headers(options?.headers),
       body: options?.body,
-      signal: options?.signal,
       elapsed,
     };
     calls.push(call);
@@ -119,6 +124,9 @@ function status(
     creator: { id, login: "fitchmultz" },
   };
 }
+
+/** @param {Parameters<typeof status>[2]} [overrides] */
+const reserved = (overrides) => status("pending", "Reserved isolated macOS VM", overrides);
 
 await test("validate the public input contract and reject ambiguous values before contacting GitHub", () => {
   for (const profile of PROFILES) {
@@ -196,6 +204,11 @@ await test("dispatch uses the 2026-03-10 run-details contract and conditional jo
 });
 
 await test("bootstrap 404 and 422 fall through but auth, legacy and malformed responses fail", async () => {
+  const omitted = fixture(() => assert.fail("No dispatch without a workflow filename"));
+  assert.equal(
+    (await dispatchHostedWorker({ ...hosted, ...omitted.deps, workflow: "" })).route,
+    "unconfigured",
+  );
   for (const http of [404, 422, 403, 204, 502, 429]) {
     const f = fixture(() => new Response(null, { status: http }));
     const result = dispatchHostedWorker({ ...hosted, ...f.deps });
@@ -505,111 +518,276 @@ await test("unverifiable pickup fails closed after a bounded wait without cancel
   assert.equal(f.elapsed(), 30_000);
 });
 
-await test("cancellation at the pickup deadline handles a late success, a real failure, and no pickup", async () => {
-  for (const outcome of ["success", "failure", "cancelled"]) {
-    let cancelSent = false;
-    const f = fixture((call) => {
-      if (call.path === `${runPath}/cancel`) {
-        assert.equal(call.elapsed, 120_000);
-        assert.equal(call.method, "POST");
-        cancelSent = true;
-        return new Response(null, { status: 202 });
-      }
-      if (call.path === jobsPath) {
-        const concluded = cancelSent && call.elapsed >= 125_000;
-        return jobs([
-          job(concluded && outcome !== "cancelled" ? 97 : 0, concluded ? outcome : null),
-        ]);
-      }
-      if (call.path === runPath) {
-        return run(cancelSent && call.elapsed >= 125_000 ? outcome : null);
-      }
-      return dispatch(call);
-    });
-    const result = dispatchHostedWorker({ ...hosted, ...f.deps });
-    if (outcome === "failure") {
-      await assert.rejects(result, /worker failed/);
-      assert.equal(f.elapsed(), 125_000);
-    } else {
-      assert.equal((await result).route, outcome === "success" ? "hosted-passed" : "stalled");
-      assert.equal(f.elapsed(), outcome === "success" ? 125_000 : 135_000);
-    }
-    assert.equal(f.calls.filter((call) => call.path.endsWith("/cancel")).length, 1);
-  }
-});
-
-await test("HTTP 409 uses the completed run result immediately without masking an assigned failure", async () => {
-  for (const outcome of ["success", "failure", "assigned-cancel", "unassigned-cancel"]) {
-    const conclusion = outcome.endsWith("cancel") ? "cancelled" : outcome;
-    let conflict = false;
-    const f = fixture((call) => {
-      if (call.path === `${runPath}/cancel`) {
-        assert.equal(conflict, false);
-        conflict = true;
-        return new Response(null, { status: 409 });
-      }
-      if (call.path === jobsPath) {
-        const runner = !conflict || outcome === "unassigned-cancel" ? 0 : 23;
-        const row = job(runner, conflict ? conclusion : null);
-        // No step records are required to establish that GitHub assigned a runner.
-        return jobs([outcome === "success" ? row : { ...row, steps: [] }]);
-      }
-      return call.path === runPath ? run(conflict ? conclusion : null) : dispatch(call);
-    });
-    const result = dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 });
-    if (outcome === "success" || outcome === "unassigned-cancel") {
-      assert.equal((await result).route, outcome === "success" ? "hosted-passed" : "not-acquired");
-    } else {
-      await assert.rejects(result, /completed without passing/);
-    }
-    assert.ok(conflict);
-    assert.equal(f.elapsed(), 10_000);
-  }
-});
-
-await test("a transient cancellation HTTP error is retried within the pickup grace period", async () => {
-  let cancelRequests = 0;
+await test("an unassigned worker keeps its queue position after the default 120-second head start", async () => {
   const f = fixture((call) => {
-    if (call.path === `${runPath}/cancel`) {
-      cancelRequests += 1;
-      return new Response(null, { status: cancelRequests === 1 ? 502 : 202 });
+    if (call.path === runPath) {
+      return Response.json({ status: "queued", conclusion: null });
     }
     if (call.path === jobsPath) {
       return jobs([job(0, null)]);
     }
-    return call.path === runPath ? run(null) : dispatch(call);
+    return dispatch(call); // Reject any cancellation request.
   });
-  const result = await dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 });
-  assert.equal(result.route, "stalled");
-  assert.equal(f.elapsed(), 30_000);
-  assert.equal(cancelRequests, 2);
-  assert.equal(f.warnings.length, 1);
-  const firstCancel = f.calls.findIndex(({ path }) => path.endsWith("/cancel"));
-  assert.deepEqual(
-    f.calls.slice(firstCancel + 1, firstCancel + 4).map(({ path }) => path),
-    [runPath, jobsPath, `${runPath}/cancel`],
-  );
+  const result = await dispatchHostedWorker({ ...hosted, ...f.deps });
+  assert.equal(result.route, "queued");
+  assert.equal(result.hostedRunId, 88);
+  assert.equal(result.runUrl, runUrl);
+  assert.equal(f.elapsed(), 120_000);
+  assert.equal(f.calls.filter(({ method }) => method === "POST").length, 1);
+});
+
+await test("a trusted reservation cancels once and waits for confirmation or hosted acquisition", async () => {
+  for (const [runnerId, conclusion, settleMs, route] of /** @type {const} */ ([
+    [97, "success", 5_000, "hosted-acquired"],
+    [97, "failure", 5_000, "hosted-acquired"],
+    [0, "failure", 5_000, "hosted-acquired"],
+    [0, "cancelled", 25_000, "reserved-local"],
+    [0, "cancelled", 75_000, "not-acquired"],
+  ])) {
+    let cancelSent = false;
+    const f = fixture((call) => {
+      if (call.path === cancelPath) {
+        assert.equal(call.elapsed, 0);
+        assert.equal(call.method, "POST");
+        assert.equal(cancelSent, false);
+        cancelSent = true;
+        return new Response(null, { status: 202 });
+      }
+      if (call.path === statusPath) {
+        assert.equal(cancelSent, false);
+        return Response.json([reserved({ updatedElapsed: -45_000 })]);
+      }
+      const concluded = cancelSent && call.elapsed >= settleMs;
+      if (call.path === jobsPath) {
+        return jobs([job(concluded ? runnerId : 0, concluded ? conclusion : null)]);
+      }
+      assert.equal(call.path, runPath);
+      return run(concluded ? conclusion : null);
+    });
+    const result = await reserveIsolatedMac({ ...reserve, ...f.deps, hardStopMs: 80_000 });
+    assert.equal(result.route, route);
+    assert.equal(f.elapsed(), settleMs);
+    assert.deepEqual(
+      f.calls.slice(2, 6).map(({ path }) => path),
+      [statusPath, runPath, jobsPath, cancelPath],
+    );
+  }
+});
+
+await test("a final assignment check or cancel conflict hands control immediately to hosted Wait", async () => {
+  for (const race of ["assigned-before-post", "http-409", "http-409-unassigned-cancel"]) {
+    let jobsReads = 0;
+    let conflict = false;
+    const f = fixture((call) => {
+      if (call.path === cancelPath) {
+        assert.notEqual(race, "assigned-before-post");
+        assert.equal(conflict, false);
+        conflict = true;
+        return new Response(null, { status: 409 });
+      }
+      if (call.path === statusPath) {
+        return Response.json([reserved()]);
+      }
+      const conclusion = conflict && race === "http-409-unassigned-cancel" ? "cancelled" : null;
+      if (call.path === jobsPath) {
+        jobsReads++;
+        const acquired = race === "assigned-before-post" && jobsReads === 2;
+        return jobs([{ ...job(acquired ? 23 : 0, conclusion), steps: [] }]);
+      }
+      assert.equal(call.path, runPath);
+      return run(conclusion);
+    });
+    const result = await reserveIsolatedMac({ ...reserve, ...f.deps });
+    assert.equal(
+      result.route,
+      race === "http-409-unassigned-cancel" ? "not-acquired" : "hosted-acquired",
+    );
+    assert.equal(f.elapsed(), 0);
+    assert.deepEqual(
+      f.calls.slice(race === "assigned-before-post" ? -2 : -3).map(({ path }) => path),
+      race === "assigned-before-post" ? [runPath, jobsPath] : [cancelPath, runPath, jobsPath],
+    );
+  }
 });
 
 await test("a worker that acquires a runner after an unsuccessful cancel POST is not cancelled again", async () => {
-  let cancelRequests = 0;
+  for (const acquired of [false, true]) {
+    let cancelRequests = 0;
+    const f = fixture((call) => {
+      if (call.path === cancelPath) {
+        cancelRequests++;
+        return new Response(null, { status: cancelRequests === 1 ? 502 : 202 });
+      }
+      if (call.path === statusPath) {
+        return Response.json([reserved()]);
+      }
+      const runnerId = acquired && cancelRequests > 0 ? 42 : 0;
+      if (runnerId > 0) {
+        return call.path === jobsPath ? jobs([job(runnerId, "success")]) : run("success");
+      }
+      const conclusion = cancelRequests === 2 ? "cancelled" : null;
+      return call.path === jobsPath ? jobs([job(runnerId, conclusion)]) : run(conclusion);
+    });
+    assert.equal(
+      (await reserveIsolatedMac({ ...reserve, ...f.deps })).route,
+      acquired ? "hosted-acquired" : "reserved-local",
+    );
+    assert.equal(cancelRequests, acquired ? 1 : 2);
+    assert.equal(f.elapsed(), 5_000);
+    assert.equal(f.warnings.length, 1);
+  }
+});
+
+await test("a cancel conflict waits for transient and lagging job snapshots to confirm unassigned cancellation", async () => {
+  let cancelSent = false;
   const f = fixture((call) => {
-    if (call.path === `${runPath}/cancel`) {
-      cancelRequests += 1;
-      assert.equal(cancelRequests, 1);
-      return new Response(null, { status: 502 });
+    if (call.path === cancelPath) {
+      assert.equal(cancelSent, false);
+      cancelSent = true;
+      return new Response(null, { status: 409 });
+    }
+    if (call.path === statusPath) {
+      return Response.json([reserved({ updatedElapsed: 2_000 })]);
+    }
+    if (call.path === runPath) {
+      return run(cancelSent ? "cancelled" : null);
+    }
+    assert.equal(call.path, jobsPath);
+    if (cancelSent && call.elapsed === 0) {
+      return new Response(null, { status: 503 });
+    }
+    return jobs([job(0, call.elapsed >= 10_000 ? "cancelled" : null)]);
+  });
+  assert.equal((await reserveIsolatedMac({ ...reserve, ...f.deps })).route, "not-acquired");
+  assert.ok(cancelSent);
+  assert.equal(f.elapsed(), 10_000);
+  assert.equal(f.warnings.length, 1);
+});
+
+await test("Reserve does not poll with no CI budget left, including after a cancel response", async () => {
+  const expired = fixture(() => assert.fail("Unexpected GitHub request at zero remaining budget"));
+  await assert.rejects(
+    reserveIsolatedMac({ ...reserve, ...expired.deps, hardStopMs: 0 }),
+    /within the CI time budget; leaving it queued/,
+  );
+  for (const code of [202, 409]) {
+    let cancelSent = false;
+    const f = fixture((call) => {
+      assert.equal(cancelSent, false, "Do not confirm cancellation after the hard stop");
+      if (call.path === cancelPath) {
+        cancelSent = true;
+        return new Response(null, { status: code });
+      }
+      if (call.path === statusPath) {
+        return Response.json([reserved()]);
+      }
+      return call.path === jobsPath ? jobs([job(0, null)]) : run(null);
+    });
+    await assert.rejects(
+      reserveIsolatedMac({
+        ...reserve,
+        ...f.deps,
+        hardStopMs: 1_000,
+        now: () => start + (cancelSent ? 1_000 : 0),
+      }),
+      /Could not confirm hosted macOS worker cancellation within the CI time budget/,
+    );
+    assert.ok(cancelSent);
+  }
+});
+
+await test("Reserve stops at hosted pickup and reuses conditional run, job, and status responses", async () => {
+  const f = fixture((call) => {
+    assert.equal(call.method, "GET");
+    const etag = JSON.stringify(call.path);
+    assert.equal(call.headers.get("if-none-match"), call.elapsed === 0 ? null : etag);
+    if (call.path === jobsPath && call.elapsed === 10_000) {
+      return jobs([job(42, null)]);
+    }
+    if (call.elapsed > 0) {
+      return new Response(null, { status: 304 });
+    }
+    const headers = { etag };
+    if (call.path === runPath) {
+      return Response.json({ status: "queued" }, { headers });
     }
     if (call.path === jobsPath) {
-      return jobs([cancelRequests === 0 ? job(0, null) : job(42, "success")]);
+      return jobs([job(0, null)], headers);
     }
-    return call.path === runPath ? run(cancelRequests === 0 ? null : "success") : dispatch(call);
+    assert.equal(call.path, statusPath);
+    return Response.json([], { headers });
   });
-  assert.equal(
-    (await dispatchHostedWorker({ ...hosted, ...f.deps, pickupTimeoutMs: 10_000 })).route,
-    "hosted-passed",
-  );
-  assert.equal(cancelRequests, 1);
-  assert.equal(f.elapsed(), 15_000);
+  assert.equal((await reserveIsolatedMac({ ...reserve, ...f.deps })).route, "hosted-acquired");
+  assert.equal(f.elapsed(), 10_000);
+  assert.equal(f.calls.at(-1)?.path, jobsPath);
+});
+
+await test("Reserve classifies already completed workers and Wait surfaces the exact hosted result", async () => {
+  for (const [runner, conclusion] of /** @type {const} */ ([
+    [42, "success"],
+    [42, "failure"],
+    [42, "cancelled"],
+    [0, "cancelled"],
+    [0, "failure"],
+  ])) {
+    const f = fixture((call) => {
+      assert.equal(call.method, "GET");
+      assert.ok(call.path === jobsPath || call.path === runPath);
+      return call.path === jobsPath ? jobs([job(runner, conclusion)]) : run(conclusion);
+    });
+    const result = reserveIsolatedMac({ ...reserve, ...f.deps });
+    if (runner === 0 && conclusion === "failure") {
+      await assert.rejects(result, /completed without passing/);
+    } else {
+      assert.equal((await result).route, runner === 0 ? "not-acquired" : "hosted-acquired");
+    }
+    if (runner > 0) {
+      const completion = waitForAcquiredHostedWorker({ ...reserve, ...f.deps });
+      if (conclusion === "success") {
+        assert.equal((await completion).route, "hosted-passed");
+      } else {
+        await assert.rejects(
+          completion,
+          conclusion === "failure" ? /worker failed/ : /without passing/,
+        );
+      }
+    }
+    assert.equal(f.elapsed(), 0);
+  }
+});
+
+await test("Wait preserves acquisition across steps and never cancels or enters local fallback", async () => {
+  const f = fixture((call) => {
+    assert.equal(call.method, "GET");
+    assert.ok(call.path === jobsPath || call.path === runPath);
+    const conclusion = call.elapsed >= 125_000 ? "cancelled" : null;
+    return call.path === jobsPath ? jobs([job(0, conclusion)]) : run(conclusion);
+  });
+  await assert.rejects(waitForAcquiredHostedWorker({ ...reserve, ...f.deps }), /without passing/);
+  assert.equal(f.elapsed(), 125_000);
+});
+
+await test("only a fresh, latest trusted reservation on the exact context can sacrifice the hosted queue position", async () => {
+  for (const statuses of [
+    [],
+    [reserved({ id: 50 }), reserved({ context: context.replace("123.2", "123.1") })],
+    [reserved({ updatedElapsed: -45_001 })],
+    [{ ...reserved(), updated_at: "invalid" }],
+    [status("success", "Hosted fallback"), reserved()],
+  ]) {
+    const f = fixture((call) => {
+      assert.equal(call.method, "GET");
+      if (call.path === statusPath) {
+        return Response.json(statuses);
+      }
+      return call.path === jobsPath ? jobs([job(0, null)]) : run(null);
+    });
+    await assert.rejects(
+      reserveIsolatedMac({ ...reserve, ...f.deps, hardStopMs: 10_000 }),
+      /within the CI time budget; leaving it queued/,
+    );
+    assert.equal(f.elapsed(), 10_000);
+  }
 });
 
 await test("an acquired hosted job gets 94m by default or the configured CI budget", async () => {
@@ -628,20 +806,30 @@ await test("an acquired hosted job gets 94m by default or the configured CI budg
   }
 });
 
-await test("the CLI accepts one minute with default or longer pickup and claim windows", () => {
-  const preload = `globalThis.fetch = async (url) => {
+await test("the CLI passes the dispatched run ID across Reserve and Wait and accepts short budgets", (t) => {
+  const output = join(tempDir(t), "output");
+  const preload = `globalThis.fetch = async (url, options) => {
+    const queued = process.env.MAC_PICKUP_TIMEOUT_SECONDS === "1";
     const replies = new Map([
       [${JSON.stringify(`${repoPath}/actions/workflows/ci.yml/dispatches`)}, {"workflow_run_id": 88}],
-      [${JSON.stringify(runPath)}, {"status": "completed", "conclusion": "success"}],
-      [${JSON.stringify(jobsPath)}, {jobs: [${JSON.stringify(job(42, "success"))}]}],
+      [${JSON.stringify(runPath)}, queued ? {"status": "queued"} : {"status": "completed", "conclusion": "success"}],
+      [${JSON.stringify(jobsPath)}, {jobs: [queued ? ${JSON.stringify(job(0, null))} : ${JSON.stringify(job(42, "success"))}]}],
       [${JSON.stringify(statusPath)}, [${JSON.stringify(status("success", "Passed on isolated macOS VM"))}]],
     ]);
     const path = url.pathname + url.search;
     if (!replies.has(path)) throw new Error("Unexpected fixture URL: " + path);
+    if (process.argv[2] === "reserve" || process.argv[2] === "wait") {
+      if (options.method !== "GET" || !path.includes("/actions/runs/88")) throw new Error("Unexpected worker request");
+    }
+    if (queued && path.endsWith("/jobs?per_page=30")) {
+      const now = Date.now();
+      Date.now = () => now + 1000;
+    }
     return Response.json(replies.get(path));
   };`;
   const script = fileURLToPath(new URL("../scripts/macos-capacity.mjs", import.meta.url));
   const env = {
+    GITHUB_OUTPUT: output,
     GITHUB_REPOSITORY: repo,
     GITHUB_SHA: sha,
     GITHUB_RUN_ID: local.runId,
@@ -650,11 +838,13 @@ await test("the CLI accepts one minute with default or longer pickup and claim w
     MAC_PROFILE: common.profile,
     MAC_SUITE: common.suites,
     MAC_WORKFLOW: hosted.workflow,
+    MAC_HOSTED_RUN_ID: "88",
     MAC_TIMEOUT_MINUTES: "1",
   };
   /** @param {string} command @param {string} pickup @param {string} claim */
-  const invoke = (command, pickup, claim) =>
-    spawnSync(
+  const invoke = (command, pickup, claim) => {
+    rmSync(output, { force: true });
+    return spawnSync(
       process.execPath,
       ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, script, command],
       {
@@ -663,9 +853,10 @@ await test("the CLI accepts one minute with default or longer pickup and claim w
         timeout: 5_000,
       },
     );
+  };
   for (const [command, expected] of /** @type {const} */ ([
-    ["hosted", "Hosted macOS worker passed."],
-    ["local", "Passed on isolated macOS VM"],
+    ["hosted", "hosted-passed"],
+    ["local", "local-passed"],
   ])) {
     for (const [pickup, claim] of /** @type {const} */ ([
       ["120", "90"],
@@ -673,7 +864,7 @@ await test("the CLI accepts one minute with default or longer pickup and claim w
     ])) {
       const result = invoke(command, pickup, claim);
       assert.equal(result.status, 0, result.stderr);
-      assert.ok(result.stdout.includes(expected));
+      assert.equal(readFileSync(output, "utf8"), `route=${expected}\n`);
     }
     for (const invalid of ["0", "1.5"]) {
       const result = invoke(command, invalid, invalid);
@@ -681,42 +872,117 @@ await test("the CLI accepts one minute with default or longer pickup and claim w
       assert.match(result.stderr, /Invalid macOS CI time budget/);
     }
   }
+  for (const [command, pickup, receipt] of /** @type {const} */ ([
+    ["hosted", "1", "route=queued\nhosted_run_id=88\n"],
+    ["reserve", "120", "route=hosted-acquired\n"],
+    ["wait", "120", "route=hosted-passed\n"],
+  ])) {
+    const result = invoke(command, pickup, "90");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, "utf8"), receipt);
+  }
 });
 
-await test("short CI budgets leave time for both final cancellation reads and clamp the local claim", async () => {
+await test("an accepted but unconfirmed cancellation cannot start a local run", async () => {
+  for (const hardStopMs of [10_000, 54_000]) {
+    const worker = fixture((call) => {
+      if (call.path === cancelPath) {
+        return new Response(null, { status: 202 });
+      }
+      if (call.path === statusPath) {
+        return Response.json([reserved({ updatedElapsed: -45_000 })]);
+      }
+      return call.path === jobsPath ? jobs([job(0, null)]) : run(null);
+    });
+    await assert.rejects(
+      reserveIsolatedMac({ ...reserve, ...worker.deps, hardStopMs }),
+      /Could not confirm hosted macOS worker cancellation within the CI time budget/,
+    );
+    assert.equal(worker.calls.filter(({ path }) => path === cancelPath).length, 1);
+    assert.deepEqual(
+      worker.calls.slice(-2).map(({ path }) => path),
+      [runPath, jobsPath],
+    );
+    assert.equal(worker.elapsed(), hardStopMs);
+    assert.deepEqual(worker.warnings, []);
+  }
+});
+
+await test("short CI budgets still cap the isolated claim window", async () => {
   const hardStopMs = 54_000; // One minute less the CLI's six-second safety margin.
-  let cancelled = false;
-  const worker = fixture(async (call) => {
-    if (call.path === `${runPath}/cancel`) {
-      cancelled = true;
-      return new Response(null, { status: 202 });
-    }
-    if (cancelled) {
-      assert.ok(call.signal instanceof AbortSignal);
-      await networkDelay(10, undefined, { signal: call.signal });
-    }
-    if (call.path === jobsPath) {
-      return jobs([job(0, cancelled ? "cancelled" : null)]);
-    }
-    return call.path === runPath ? run(cancelled ? "cancelled" : null) : dispatch(call);
-  });
-  assert.equal(
-    (await dispatchHostedWorker({ ...hosted, ...worker.deps, hardStopMs })).route,
-    "stalled",
-  );
-  assert.ok(cancelled);
-  assert.deepEqual(
-    worker.calls.slice(-2).map(({ path }) => path),
-    [runPath, jobsPath],
-  );
-  assert.ok(worker.elapsed() < hardStopMs);
-  assert.deepEqual(worker.warnings, []);
   const isolated = fixture(() => Response.json([]));
   assert.equal(
     (await waitForIsolatedMac({ ...local, ...isolated.deps, hardStopMs })).route,
     "hosted-fallback",
   );
   assert.equal(isolated.elapsed(), hardStopMs);
+});
+
+await test("local Check accepts the reservation as a bounded lease until the controller starts the VM", async () => {
+  const f = fixture(({ elapsed }) => {
+    if (elapsed < 5_000) {
+      return Response.json([reserved()]);
+    }
+    const receipt =
+      elapsed < 10_000
+        ? status("pending", "Running on isolated macOS VM", { updatedElapsed: 5_000 })
+        : status("success", "Passed on isolated macOS VM");
+    return Response.json([receipt]);
+  });
+  assert.equal((await waitForIsolatedMac({ ...local, ...f.deps })).route, "local-passed");
+  assert.equal(f.elapsed(), 10_000);
+  const lost = fixture(() => Response.json([reserved()]));
+  assert.equal((await waitForIsolatedMac({ ...local, ...lost.deps })).route, "hosted-fallback");
+  assert.equal(lost.elapsed(), LEASE_MS);
+});
+
+for (const settleAt of [120_000, 150_000]) {
+  await test(`local Check gets its full claim window after cancellation settles at ${settleAt / 1_000}s`, async () => {
+    const runningAfterMs = 55_000;
+    const passedAfterMs = 60_000;
+    for (const [claimTimeoutMs, startsLocally] of /** @type {const} */ ([
+      [85_000, false],
+      [85_000, true],
+      [20_000, false],
+    ])) {
+      let cancellationAccepted = false;
+      const f = fixture(({ path, elapsed }) => {
+        if (path === cancelPath) {
+          assert.equal(cancellationAccepted, false);
+          cancellationAccepted = true;
+          return new Response(null, { status: 202 });
+        }
+        if (path === statusPath) {
+          const sinceCheck = elapsed - settleAt;
+          if (startsLocally && sinceCheck >= passedAfterMs) {
+            return Response.json([status("success", "Passed on isolated macOS VM", { elapsed })]);
+          }
+          if (startsLocally && sinceCheck >= runningAfterMs) {
+            return Response.json([status("pending", "Running on isolated macOS VM", { elapsed })]);
+          }
+          return Response.json([reserved()]);
+        }
+        const conclusion = cancellationAccepted && elapsed >= settleAt ? "cancelled" : null;
+        return path === jobsPath ? jobs([job(0, conclusion)]) : run(conclusion);
+      });
+      assert.equal((await reserveIsolatedMac({ ...reserve, ...f.deps })).route, "not-acquired");
+      assert.equal(f.elapsed(), settleAt);
+
+      const result = await waitForIsolatedMac({ ...local, ...f.deps, claimTimeoutMs });
+      assert.equal(result.route, startsLocally ? "local-passed" : "hosted-fallback");
+      assert.equal(f.elapsed() - settleAt, startsLocally ? passedAfterMs : claimTimeoutMs);
+    }
+  });
+}
+
+await test("a 100-second-old live reservation cannot shorten the initial local claim window", async () => {
+  const claimTimeoutMs = 85_000;
+  const f = fixture(() => Response.json([reserved({ elapsed: -100_000 })]));
+  assert.equal(
+    (await waitForIsolatedMac({ ...local, ...f.deps, claimTimeoutMs })).route,
+    "hosted-fallback",
+  );
+  assert.equal(f.elapsed(), claimTimeoutMs);
 });
 
 await test("pagination recognizes GitHub next links without matching text in other parameters", () => {

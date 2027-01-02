@@ -40,6 +40,50 @@ await test("private and hosted job names stay static when skipped", () => {
   assert.equal(readRecord(run["capacity"])["name"], "macOS capacity (${{ inputs.profile }})");
 });
 
+await test("a queued hosted worker keeps its place until the isolated reservation is ready", () => {
+  const capacity = readRecord(run["capacity"]);
+  const capacitySteps = steps(capacity);
+  const hosted = findStep(capacitySteps, (step) => step["id"] === "hosted");
+  const reserve = findStep(capacitySteps, (step) => step["id"] === "reserve");
+  const local = findStep(capacitySteps, (step) => step["id"] === "local");
+  const wait = findStep(capacitySteps, (step) => step["id"] === "hosted_wait");
+  assert.deepEqual(capacitySteps.slice(-4), [hosted, reserve, local, wait]);
+  assert.equal(hosted["if"], "inputs.mode == 'hosted-first'");
+  assert.equal(hosted["run"], "node scripts/macos-capacity.mjs hosted");
+  assert.equal(reserve["name"], "Reserve isolated macOS capacity");
+  assert.equal(reserve["if"], "steps.hosted.outputs.route == 'queued'");
+  assert.equal(reserve["run"], "node scripts/macos-capacity.mjs reserve");
+  assert.equal(
+    local["name"],
+    "Check isolated macOS capacity: ${{ inputs.profile }}:${{ inputs.suite }} @ ${{ github.sha }}",
+  );
+  assert.equal(
+    local["if"],
+    [
+      "inputs.mode == 'local-first'",
+      "steps.hosted.outputs.route == 'unconfigured'",
+      "steps.hosted.outputs.route == 'not-acquired'",
+      "steps.reserve.outputs.route == 'reserved-local'",
+      "steps.reserve.outputs.route == 'not-acquired'",
+    ].join(" || "),
+  );
+  assert.equal(local["run"], "node scripts/macos-capacity.mjs local");
+  assert.equal(wait["name"], "Wait for hosted macOS worker");
+  assert.equal(wait["if"], "steps.reserve.outputs.route == 'hosted-acquired'");
+  assert.equal(wait["run"], "node scripts/macos-capacity.mjs wait");
+  for (const step of [reserve, wait]) {
+    assert.deepEqual(step["env"], {
+      GH_TOKEN: "${{ github.token }}",
+      MAC_HOSTED_RUN_ID: "${{ steps.hosted.outputs.hosted_run_id }}",
+    });
+  }
+  assert.equal(
+    readRecord(capacity["outputs"])["route"],
+    "${{ steps.local.outputs.route || steps.hosted_wait.outputs.route || steps.hosted.outputs.route }}",
+  );
+  assert.match(string(readRecord(run["hosted"])["if"]), /== 'hosted-fallback'/);
+});
+
 await test("both hosted routes share dependency caches while PR workers only restore them", () => {
   const [fallback, worker] = hostedJobs.map((job, index) => {
     const jobSteps = steps(job);
