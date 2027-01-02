@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempDisposableSync,
@@ -8,6 +8,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { watch } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,13 +17,18 @@ import timers from "node:timers/promises";
 import { prepareHost, resolveHostTargets, verifyForkArtifact } from "../scripts/hosts.mjs";
 import { readObject, sha256, sha256Hex, sha512Sri } from "../scripts/json-io.mjs";
 import { codingAgent, NPM_REGISTRY } from "../scripts/npm-registry.mjs";
-import { officialRelease } from "../scripts/official-installer.mjs";
+import { officialRelease, resolveOfficialHost } from "../scripts/official-installer.mjs";
 import { string } from "../scripts/validation.mjs";
 import { FORK_INSTALL_FILES, isolatedEnvironment } from "../scripts/workspace.mjs";
 import { officialHost } from "./fixtures/official-host.mjs";
 
 const sourceLock = `https://raw.githubusercontent.com/earendil-works/pi/${"a".repeat(40)}/packages/coding-agent/install-lock/package-lock.json`;
 const mainUrl = "https://api.github.com/repos/fitchmultz/pi/commits/main";
+const tokenlessVersion = "9.8.7";
+const releasePage = `https://github.com/earendil-works/pi/releases/tag/v${tokenlessVersion}`;
+const releaseSumsUrl = `https://github.com/earendil-works/pi/releases/download/v${tokenlessVersion}/SHA256SUMS`;
+const tagRef = `refs/tags/v${tokenlessVersion}`;
+const tagSha = "a".repeat(40);
 
 /** @param {string} name @param {Record<string, string>} [dependencies] */
 const metadata = (name, dependencies = {}) => ({
@@ -33,6 +40,255 @@ const metadata = (name, dependencies = {}) => ({
 
 /** @param {string} path @param {unknown} value */
 const writeFixtureJson = (path, value) => writeFileSync(path, `${JSON.stringify(value)}\n`);
+
+/** @param {import("node:test").TestContext} t @param {string} dir @param {string} output */
+function mockOfficialGit(t, dir, output) {
+  writeFileSync(
+    join(dir, "git"),
+    `#!/bin/sh
+set -eu
+test "$GIT_TERMINAL_PROMPT" = 0
+test "$#" = 5
+test "$1" = ls-remote
+test "$2" = --tags
+test "$3" = https://github.com/earendil-works/pi.git
+test "$4" = '${tagRef}'
+test "$5" = '${tagRef}^{}'
+if test -n "\${PI_TEST_GIT_ATTEMPTS:-}"; then
+  read -r attempts < "$PI_TEST_GIT_ATTEMPTS"
+  attempts=$((attempts + 1))
+  printf '%s\\n' "$attempts" > "$PI_TEST_GIT_ATTEMPTS"
+  if test "$attempts" -le "$PI_TEST_GIT_FAILURES"; then
+    printf '%s' "$PI_TEST_GIT_STDERR" >&2
+    exit 128
+  fi
+fi
+if test -n "\${PI_TEST_GIT_STARTED:-}"; then
+  : > "$PI_TEST_GIT_STARTED"
+  exec /bin/sleep 10
+fi
+printf '%s' "$PI_TEST_TAG_OUTPUT"
+`,
+    { mode: 0o755 },
+  );
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {
+    ...process.env,
+    PATH: dir,
+    GIT_TERMINAL_PROMPT: "1",
+    PI_TEST_TAG_OUTPUT: output,
+  };
+  t.mock.property(process, "env", env);
+  return env;
+}
+
+await test("tokenless installer requires an exact stable version before touching the cache or network", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-version-"));
+  const cachePath = join(root.path, "installer.json");
+  const cacheSha256 = "a".repeat(64);
+  const fetch = t.mock.method(globalThis, "fetch", () => new Response(null, { status: 404 }));
+  const cacheRead = t.mock.method(fs, "readFileSync");
+  const cacheWrite = t.mock.method(fs, "writeFileSync");
+  syncBuiltinESMExports();
+  try {
+    for (const version of [undefined, "latest", "^1.2.3", "1.2.3-rc.1"]) {
+      await assert.rejects(
+        resolveOfficialHost(version, { tokenless: true, cachePath, cacheSha256 }),
+        /Tokenless official installer resolution requires an exact stable Pi version/,
+      );
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(cacheRead.mock.callCount(), 0);
+    assert.equal(cacheWrite.mock.callCount(), 0);
+    assert.ok(!existsSync(cachePath));
+  } finally {
+    cacheRead.mock.restore();
+    cacheWrite.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+await test("tokenless installer peels annotated tags and writes the same cache as authenticated resolution", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-cache-"));
+  const env = mockOfficialGit(
+    t,
+    root.path,
+    `${"b".repeat(40)}\t${tagRef}\n${tagSha}\t${tagRef}^{}\n`,
+  );
+  env["GH_TOKEN"] = "fixture-token";
+  const fixture = officialHost(tokenlessVersion, "chained tags");
+  const fetch = t.mock.method(
+    globalThis,
+    "fetch",
+    (/** @type {string} */ url, /** @type {RequestInit | undefined} */ init) => {
+      if (url.startsWith("https://api.github.com/")) {
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-token");
+      }
+      return fixture(url);
+    },
+  );
+  const hostedPath = join(root.path, "hosted.json");
+  const hosted = await resolveOfficialHost(tokenlessVersion, { cachePath: hostedPath });
+  const hostedRequests = fetch.mock.calls.map(({ arguments: [url] }) => string(url));
+  assert.ok(hostedRequests.some((url) => url.startsWith("https://api.github.com/")));
+  assert.equal(hostedRequests.filter((url) => url === releaseSumsUrl).length, 1);
+  fetch.mock.resetCalls();
+  // The REST header builder rejects this value if the tokenless path calls it.
+  env["GH_TOKEN"] = "\n";
+  const cachePath = join(root.path, "tokenless.json");
+  const tokenless = await resolveOfficialHost(tokenlessVersion, { cachePath, tokenless: true });
+  const requests = fetch.mock.calls.map(({ arguments: [url] }) => string(url));
+  assert.ok(requests.every((url) => !url.startsWith("https://api.github.com/")));
+  assert.equal(requests.filter((url) => url === releaseSumsUrl).length, 1);
+  assert.ok(requests.includes(sourceLock));
+  assert.equal(tokenless.installer.provenance.sourceRef, tagSha);
+  assert.equal(tokenless.installer.provenance.releaseUrl, releasePage);
+  assert.deepEqual(readFileSync(cachePath), readFileSync(hostedPath));
+  assert.equal(tokenless.cacheSha256, sha256(cachePath));
+  assert.deepEqual(tokenless, hosted);
+
+  fetch.mock.resetCalls();
+  env["PI_TEST_TAG_OUTPUT"] = "";
+  assert.deepEqual(
+    await resolveOfficialHost(tokenlessVersion, {
+      cachePath,
+      cacheSha256: tokenless.cacheSha256,
+      tokenless: true,
+    }),
+    hosted,
+  );
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+await test("tokenless installer rejects ambiguous checksums, invalid tag SHAs, and mismatched bytes", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-provenance-"));
+  const plainRef = `${tagSha}\t${tagRef}\n`;
+  const env = mockOfficialGit(t, root.path, plainRef);
+  const cachePath = join(root.path, "installer.json");
+  const fixture = officialHost(tokenlessVersion);
+  const sums = string(await fixture(releaseSumsUrl)?.text());
+  const [firstLine] = sums.split("\n");
+  const cases = [
+    { tag: "", error: /Official release tag must identify a source commit/ },
+    { tag: `bad\t${tagRef}\n`, error: /Official release tag must identify a source commit/ },
+    {
+      tag: `${plainRef}bad\t${tagRef}^{}\n`,
+      error: /Official release tag must identify a source commit/,
+    },
+    {
+      sums: `${sums}\n${string(firstLine)}\n`,
+      error: /Duplicate official SHA256SUMS filename/,
+    },
+    {
+      sums: `${sums}\nabcdef  pi-release.tar.gz\n`,
+      error: /Invalid official SHA256SUMS digest: pi-release\.tar\.gz/,
+    },
+    { fault: "sums mismatch", error: /Changed official installer asset/ },
+    { fault: "source origin", error: /differs from its release's source lock/ },
+  ];
+  for (const check of cases) {
+    env["PI_TEST_TAG_OUTPUT"] = check.tag ?? plainRef;
+    const respond =
+      check.fault === undefined ? fixture : officialHost(tokenlessVersion, check.fault);
+    const fetch = t.mock.method(globalThis, "fetch", (/** @type {string} */ url) =>
+      url === releaseSumsUrl && check.sums !== undefined ? new Response(check.sums) : respond(url),
+    );
+    try {
+      await assert.rejects(
+        resolveOfficialHost(tokenlessVersion, { cachePath, tokenless: true }),
+        check.error,
+      );
+      assert.ok(!existsSync(cachePath));
+    } finally {
+      fetch.mock.restore();
+    }
+  }
+});
+
+await test("abort stops the tokenless tag lookup before requesting release assets", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-abort-"));
+  const env = mockOfficialGit(t, root.path, "");
+  const marker = "git-started";
+  env["PI_TEST_GIT_STARTED"] = join(root.path, marker);
+  const cachePath = join(root.path, "installer.json");
+  const fetch = t.mock.method(globalThis, "fetch", officialHost(tokenlessVersion));
+  const controller = new AbortController();
+  const reason = new Error("Aborted while looking up the official tag");
+  const events = watch(root.path, { signal: AbortSignal.timeout(5_000) });
+  const aborted = assert.rejects(
+    resolveOfficialHost(tokenlessVersion, {
+      cachePath,
+      signal: controller.signal,
+      tokenless: true,
+    }),
+    (error) => error === reason,
+  );
+  for await (const event of events) {
+    if (event.filename === marker) {
+      break;
+    }
+  }
+  controller.abort(reason);
+  await aborted;
+  assert.ok(!fetch.mock.calls.some(({ arguments: [url] }) => url === releaseSumsUrl));
+  assert.ok(!existsSync(cachePath));
+});
+
+await test("tokenless tag lookup retries only transient Git failures and reports normalized stderr", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-retry-"));
+  const env = mockOfficialGit(t, root.path, `${tagSha}\t${tagRef}\n`);
+  const attempts = join(root.path, "attempts");
+  env["PI_TEST_GIT_ATTEMPTS"] = attempts;
+  env["PI_TEST_GIT_STDERR"] =
+    "  fatal: unable to access upstream\r\n  The requested URL returned error: 503\n";
+  env["PI_TEST_GIT_FAILURES"] = "2";
+  /** @type {number[]} */
+  const delays = [];
+  t.mock.method(timers, "setTimeout", async (/** @type {number} */ delay) => {
+    delays.push(delay);
+  });
+  const fetch = t.mock.method(globalThis, "fetch", officialHost(tokenlessVersion));
+  writeFileSync(attempts, "0\n");
+  const host = await resolveOfficialHost(tokenlessVersion, { tokenless: true });
+  assert.equal(host.installer.provenance.sourceRef, tagSha);
+  assert.equal(readFileSync(attempts, "utf8"), "3\n");
+  assert.deepEqual(delays, [500, 1_000]);
+
+  env["PI_TEST_GIT_STDERR"] =
+    "  remote: Repository not found.\r\n  fatal: repository unavailable\n";
+  delays.length = 0;
+  fetch.mock.resetCalls();
+  writeFileSync(attempts, "0\n");
+  await assert.rejects(resolveOfficialHost(tokenlessVersion, { tokenless: true }), {
+    message:
+      "Official release tag lookup failed: v9.8.7 (git ls-remote exited 128): remote: Repository not found. fatal: repository unavailable",
+  });
+  assert.equal(readFileSync(attempts, "utf8"), "1\n");
+  assert.deepEqual(delays, []);
+  assert.ok(!fetch.mock.calls.some(({ arguments: [url] }) => url === releaseSumsUrl));
+});
+
+await test("tokenless tag lookup stops at the shared wall-clock retry budget", async (t) => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "pi-tokenless-retry-budget-"));
+  const env = mockOfficialGit(t, root.path, `${tagSha}\t${tagRef}\n`);
+  const attempts = join(root.path, "attempts");
+  env["PI_TEST_GIT_ATTEMPTS"] = attempts;
+  env["PI_TEST_GIT_STDERR"] = "fatal: Could not resolve host\n";
+  env["PI_TEST_GIT_FAILURES"] = "1";
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(timers, "setTimeout", async () => {
+    // The elapsed deadline includes both the command and the backoff.
+    now = 30_000;
+  });
+  t.mock.method(globalThis, "fetch", officialHost(tokenlessVersion));
+  writeFileSync(attempts, "0\n");
+  await assert.rejects(
+    resolveOfficialHost(tokenlessVersion, { tokenless: true }),
+    /Could not resolve host/,
+  );
+  assert.equal(readFileSync(attempts, "utf8"), "1\n");
+});
 
 await test("host resolution wires transient retries and reports HTTP errors on installer inputs", async (t) => {
   const version = "9.8.7";

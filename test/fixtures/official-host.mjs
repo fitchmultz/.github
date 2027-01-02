@@ -108,6 +108,7 @@ export function officialHost(version = "9.8.7", fault) {
     release,
     JSON.stringify({
       tag_name: tag,
+      html_url: `https://github.com/earendil-works/pi/releases/tag/${tag}`,
       draft: fault === "draft",
       prerelease: fault === "prerelease",
       assets,

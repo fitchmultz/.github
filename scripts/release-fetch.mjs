@@ -54,7 +54,7 @@ localAddresses.addSubnet("fe80::", 10, "ipv6");
 /** @typedef {import("node:dns").LookupAllOptions} LookupAllOptions */
 /** @typedef {(hostname: string, options: LookupAllOptions) => Promise<readonly {address: string}[]>} RedirectLookup */
 /** @typedef {FetchOptions & { attemptTimeoutMs?: number | undefined, preserveErrorBody?: boolean, fetch?: typeof fetch, lookup?: RedirectLookup }} ReleaseFetchOptions */
-/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, remainingBudgetMs: number, fetchImpl: typeof fetch, lookup: RedirectLookup|undefined }} ReleaseRequest */
+/** @typedef {{ service: string, method: string, url: URL, retryable: boolean, signal: AbortSignal|null|undefined, attemptTimeoutMs: number|undefined, retryBudget: ReturnType<typeof createReleaseRetryBudget>, fetchImpl: typeof fetch, lookup: RedirectLookup|undefined }} ReleaseRequest */
 
 class InvalidReleaseRequest extends Error {}
 
@@ -376,17 +376,35 @@ function retryAfterDelay(header) {
   return Math.max(timestamp - Date.now(), 0);
 }
 
-/** @param {number} attempt */
-const exponentialDelay = (attempt) =>
-  Math.min(RETRY_BASE_DELAY_MS * 2 ** attempt, RETRY_MAX_DELAY_MS);
+/** @param {number} status */
+export const isTransientReleaseStatus = (status) => TRANSIENT_STATUSES.has(status);
 
-/** @param {ReleaseRequest} request @param {number} delay @returns {number|undefined} */
-function claimBudget(request, delay) {
-  if (delay > request.remainingBudgetMs) {
-    return;
-  }
-  request.remainingBudgetMs -= delay;
-  return delay;
+/**
+ * HTTP callers budget cumulative backoff and set their own per-attempt timeouts.
+ * For subprocesses, opt in to a single deadline for both attempts and backoff.
+ * @param {{ includeAttemptTime?: boolean }} [options]
+ */
+export function createReleaseRetryBudget({ includeAttemptTime = false } = {}) {
+  const deadline = includeAttemptTime ? performance.now() + RETRY_BUDGET_MS : undefined;
+  let remaining = RETRY_BUDGET_MS;
+  const remainingMs = () =>
+    deadline === undefined
+      ? remaining
+      : Math.max(0, Math.min(remaining, Math.floor(deadline - performance.now())));
+  /** @param {number} attempt */
+  const canRetry = (attempt) => attempt < MAX_RETRIES;
+  return {
+    remainingMs,
+    canRetry,
+    /** @param {number} attempt @param {number} [delay] */
+    claimDelay(attempt, delay = Math.min(RETRY_BASE_DELAY_MS * 2 ** attempt, RETRY_MAX_DELAY_MS)) {
+      if (!canRetry(attempt) || delay > remainingMs()) {
+        return;
+      }
+      remaining -= delay;
+      return delay;
+    },
+  };
 }
 
 /** @param {ReleaseRequest} request @returns {AbortSignal | undefined} */
@@ -408,21 +426,18 @@ function attemptSignal(request) {
  * @returns {number|undefined}
  */
 function responseDelay(request, response, attempt) {
-  if (!hasRetry(request, attempt) || !TRANSIENT_STATUSES.has(response.status)) {
+  if (!hasRetry(request, attempt) || !isTransientReleaseStatus(response.status)) {
     return;
   }
-  if (RETRY_AFTER_STATUSES.has(response.status)) {
-    const delay = retryAfterDelay(response.headers.get("retry-after"));
-    if (delay !== undefined) {
-      // Honor Retry-After within the cumulative wait budget instead of firing into an active limit.
-      return claimBudget(request, delay);
-    }
-  }
-  return claimBudget(request, exponentialDelay(attempt));
+  // Honor Retry-After within the cumulative wait budget instead of firing into an active limit.
+  const delay = RETRY_AFTER_STATUSES.has(response.status)
+    ? retryAfterDelay(response.headers.get("retry-after"))
+    : undefined;
+  return request.retryBudget.claimDelay(attempt, delay);
 }
 
 /** @param {number|undefined} delay @param {AbortSignal|null|undefined} signal */
-async function wait(delay, signal) {
+export async function waitForReleaseBackoff(delay, signal) {
   if (delay === undefined || signal?.aborted === true) {
     return false;
   }
@@ -454,7 +469,7 @@ function transportFailure(request, cause, signal = request.signal) {
 }
 
 /** @param {ReleaseRequest} request @param {number} attempt */
-const hasRetry = (request, attempt) => request.retryable && attempt < MAX_RETRIES;
+const hasRetry = (request, attempt) => request.retryable && request.retryBudget.canRetry(attempt);
 
 /**
  * @param {ReleaseRequest} request
@@ -465,7 +480,7 @@ async function retryTransportFailure(request, attempt) {
   if (!hasRetry(request, attempt) || request.signal?.aborted === true) {
     return false;
   }
-  return await wait(claimBudget(request, exponentialDelay(attempt)), request.signal);
+  return await waitForReleaseBackoff(request.retryBudget.claimDelay(attempt), request.signal);
 }
 
 /** @param {Response} response @param {string} method */
@@ -682,7 +697,7 @@ function createRequest(service, input, fetchOptions, attemptTimeoutMs, fetchImpl
     retryable: ["GET", "HEAD"].includes(method.toUpperCase()),
     signal: fetchOptions.signal,
     attemptTimeoutMs,
-    remainingBudgetMs: RETRY_BUDGET_MS,
+    retryBudget: createReleaseRetryBudget(),
     fetchImpl,
     lookup,
   };
@@ -712,7 +727,7 @@ export async function releaseFetch(service, input, options = {}) {
     } else {
       await discardResponse(response);
     }
-    if (delay !== undefined && (await wait(delay, request.signal))) {
+    if (delay !== undefined && (await waitForReleaseBackoff(delay, request.signal))) {
       continue;
     }
     if (request.signal?.aborted === true) {
