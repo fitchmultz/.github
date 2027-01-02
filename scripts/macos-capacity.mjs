@@ -738,7 +738,11 @@ export async function reserveIsolatedMac(options) {
 export async function waitForIsolatedMac(options) {
   const client = capacity(options);
   const findStatus = statusPoll(client, options);
-  let deadline = Math.min(client.now() + (options.claimTimeoutMs ?? 90_000), client.hardStop);
+  const initialClaimDeadline = Math.min(
+    client.now() + (options.claimTimeoutMs ?? 90_000),
+    client.hardStop,
+  );
+  let deadline = initialClaimDeadline;
   let lastHeartbeat = Number.NEGATIVE_INFINITY;
   for (;;) {
     const receipt = await findStatus();
@@ -753,9 +757,11 @@ export async function waitForIsolatedMac(options) {
       }
       const timestamp = statusUpdatedAt(receipt);
       assert.ok(Number.isFinite(timestamp), "Missing update time for the isolated macOS lease");
-      if (timestamp > lastHeartbeat) {
+      const reserved = isReservation(receipt);
+      if (timestamp > lastHeartbeat && (!reserved || now - timestamp < RESERVATION_TTL_MS)) {
         lastHeartbeat = timestamp;
-        deadline = Math.min(timestamp, now) + LEASE_MS;
+        const leaseDeadline = Math.min(timestamp, now) + LEASE_MS;
+        deadline = reserved ? Math.max(initialClaimDeadline, leaseDeadline) : leaseDeadline;
       }
     }
     if (now >= Math.min(deadline, client.hardStop)) {

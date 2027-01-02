@@ -936,6 +936,55 @@ await test("local Check accepts the reservation as a bounded lease until the con
   assert.equal(lost.elapsed(), LEASE_MS);
 });
 
+for (const settleAt of [120_000, 150_000]) {
+  await test(`local Check gets its full claim window after cancellation settles at ${settleAt / 1_000}s`, async () => {
+    const runningAfterMs = 55_000;
+    const passedAfterMs = 60_000;
+    for (const [claimTimeoutMs, startsLocally] of /** @type {const} */ ([
+      [85_000, false],
+      [85_000, true],
+      [20_000, false],
+    ])) {
+      let cancellationAccepted = false;
+      const f = fixture(({ path, elapsed }) => {
+        if (path === cancelPath) {
+          assert.equal(cancellationAccepted, false);
+          cancellationAccepted = true;
+          return new Response(null, { status: 202 });
+        }
+        if (path === statusPath) {
+          const sinceCheck = elapsed - settleAt;
+          if (startsLocally && sinceCheck >= passedAfterMs) {
+            return Response.json([status("success", "Passed on isolated macOS VM", { elapsed })]);
+          }
+          if (startsLocally && sinceCheck >= runningAfterMs) {
+            return Response.json([status("pending", "Running on isolated macOS VM", { elapsed })]);
+          }
+          return Response.json([reserved()]);
+        }
+        const conclusion = cancellationAccepted && elapsed >= settleAt ? "cancelled" : null;
+        return path === jobsPath ? jobs([job(0, conclusion)]) : run(conclusion);
+      });
+      assert.equal((await reserveIsolatedMac({ ...reserve, ...f.deps })).route, "not-acquired");
+      assert.equal(f.elapsed(), settleAt);
+
+      const result = await waitForIsolatedMac({ ...local, ...f.deps, claimTimeoutMs });
+      assert.equal(result.route, startsLocally ? "local-passed" : "hosted-fallback");
+      assert.equal(f.elapsed() - settleAt, startsLocally ? passedAfterMs : claimTimeoutMs);
+    }
+  });
+}
+
+await test("a 100-second-old live reservation cannot shorten the initial local claim window", async () => {
+  const claimTimeoutMs = 85_000;
+  const f = fixture(() => Response.json([reserved({ elapsed: -100_000 })]));
+  assert.equal(
+    (await waitForIsolatedMac({ ...local, ...f.deps, claimTimeoutMs })).route,
+    "hosted-fallback",
+  );
+  assert.equal(f.elapsed(), claimTimeoutMs);
+});
+
 await test("pagination recognizes GitHub next links without matching text in other parameters", () => {
   assert.equal(parseNextLink(null), null);
   assert.equal(parseNextLink('<x>; rel="prev"; title="rel=next"'), null);
