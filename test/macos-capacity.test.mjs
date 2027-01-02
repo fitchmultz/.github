@@ -293,6 +293,125 @@ await test("an initially empty jobs list waits for the dispatched macOS job to a
   assert.equal(f.elapsed(), 10_000);
 });
 
+for (const missingJobs of [false, true]) {
+  await test(`initial run${missingJobs ? " and jobs" : ""} 404s retry until the worker passes`, async () => {
+    const f = fixture((call) => {
+      if (call.path === runPath) {
+        if (call.elapsed < 10_000) {
+          return new Response(null, { status: 404 });
+        }
+        return call.elapsed <= 10_000
+          ? Response.json({ status: "queued", conclusion: null })
+          : run(call.elapsed < 25_000 ? null : "success");
+      }
+      if (call.path === jobsPath) {
+        if (missingJobs && call.elapsed < 20_000) {
+          return new Response(null, { status: 404 });
+        }
+        return jobs([
+          job(call.elapsed <= 10_000 ? 0 : 42, call.elapsed < 25_000 ? null : "success"),
+        ]);
+      }
+      return dispatch(call);
+    });
+    const result = await dispatchHostedWorker({
+      ...hosted,
+      ...f.deps,
+      visibilityTimeoutMs: 12_000,
+    });
+    assert.equal(result.route, "hosted-passed");
+    assert.equal(result.runUrl, runUrl);
+    assert.equal(f.elapsed(), 25_000);
+    assert.equal(f.warnings.length, missingJobs ? 2 : 1);
+    assert.ok(f.warnings[0]?.includes(`https://api.github.com${runPath}`) === true);
+    if (missingJobs) {
+      assert.ok(f.warnings[1]?.includes(`https://api.github.com${jobsPath}`) === true);
+    }
+  });
+}
+
+await test("a 404 after the run or jobs endpoint is visible fails immediately", async () => {
+  for (const missingPath of [runPath, jobsPath]) {
+    const f = fixture((call) => {
+      if (call.path === missingPath && call.elapsed > 0) {
+        return new Response(null, { status: 404 });
+      }
+      if (call.path === runPath) {
+        return run(null);
+      }
+      if (call.path === jobsPath) {
+        // Reading the run establishes its visibility even if its jobs are still unavailable.
+        return missingPath === runPath
+          ? new Response(null, { status: 404 })
+          : jobs([job(42, null)]);
+      }
+      return dispatch(call);
+    });
+    await assert.rejects(dispatchHostedWorker({ ...hosted, ...f.deps }), {
+      message: `GET ${missingPath.replace(/\?.*$/, "")}: HTTP 404`,
+    });
+    assert.equal(f.elapsed(), 5_000);
+  }
+});
+
+await test("a persistently invisible run fails within its visibility or pickup limit without cancellation", async () => {
+  for (const [limits, elapsed] of /** @type {const} */ ([
+    [{}, 30_000],
+    [{ visibilityTimeoutMs: 12_000 }, 12_000],
+    [{ pickupTimeoutMs: 7_000 }, 7_000],
+  ])) {
+    const f = fixture((call) =>
+      call.path === runPath ? new Response(null, { status: 404 }) : dispatch(call),
+    );
+    await assert.rejects(dispatchHostedWorker({ ...hosted, ...f.deps, ...limits }), {
+      message: `GET ${runPath}: HTTP 404`,
+    });
+    assert.equal(f.warnings.length, 1);
+    assert.equal(f.elapsed(), elapsed);
+  }
+});
+
+await test("a completed run with persistently invisible jobs fails within the jobs visibility limit", async () => {
+  const f = fixture((call) => {
+    if (call.path === runPath) {
+      return call.elapsed === 0 ? new Response(null, { status: 404 }) : run("success");
+    }
+    if (call.path === jobsPath) {
+      return new Response(null, { status: 404 });
+    }
+    return dispatch(call);
+  });
+  await assert.rejects(
+    dispatchHostedWorker({
+      ...hosted,
+      ...f.deps,
+      pickupTimeoutMs: 10_000,
+      visibilityTimeoutMs: 27_000,
+    }),
+    { message: `GET ${runPath}/jobs: HTTP 404` },
+  );
+  assert.equal(f.elapsed(), 32_000);
+  assert.equal(f.warnings.length, 2);
+});
+
+await test("a jobs page 2 404 fails immediately even on the first poll", async () => {
+  const next = `${runPath}/jobs?per_page=30&page=2`;
+  const f = fixture((call) => {
+    if (call.path === runPath) {
+      return run(null);
+    }
+    if (call.path === jobsPath) {
+      return jobs([job(42, null)], { link: `<https://api.github.com${next}>; rel="next"` });
+    }
+    return call.path === next ? new Response(null, { status: 404 }) : dispatch(call);
+  });
+  await assert.rejects(dispatchHostedWorker({ ...hosted, ...f.deps }), {
+    message: `GET ${runPath}/jobs: HTTP 404`,
+  });
+  assert.equal(f.elapsed(), 0);
+  assert.equal(f.warnings.length, 0);
+});
+
 await test("read run detail before jobs and retry a completed run whose job snapshot still lags", async () => {
   for (const stale of [job(42, null), { ...job(42, "success"), status: "in_progress" }]) {
     const f = fixture((call) => {
