@@ -79,6 +79,13 @@ export const validateWorkflowFile = (value) =>
 /** @typedef {{body: unknown, next: string | null, etag: string | null}} Page */
 
 class TransientGitHubError extends Error {}
+class GitHubNotFoundError extends Error {
+  /** @param {URL} url */
+  constructor(url) {
+    super(`GET ${url.pathname}: HTTP 404`);
+    this.url = url.href;
+  }
+}
 
 /** @param {unknown} error */
 function isTransportError(error) {
@@ -166,6 +173,9 @@ function capacity(options) {
     const response = await requestRetryable(url, "GET", { etag: cached?.etag ?? null });
     if (response.status === 304 && cached) {
       return cached;
+    }
+    if (response.status === 404) {
+      throw new GitHubNotFoundError(url);
     }
     assert.ok(response.ok, `GET ${url.pathname}: HTTP ${response.status}`);
     const page = await readPage(response, url);
@@ -259,7 +269,7 @@ function failedJob(job) {
 
 /**
  * Dispatch trusted worker YAML on main, and wait for evidence from its exact run.
- * @param {CapacityOptions & {workflow: string, event: string, pickupTimeoutMs?: number}} options
+ * @param {CapacityOptions & {workflow: string, event: string, pickupTimeoutMs?: number, visibilityTimeoutMs?: number}} options
  * @returns {Promise<Result>}
  */
 export async function dispatchHostedWorker(options) {
@@ -286,24 +296,34 @@ export async function dispatchHostedWorker(options) {
     };
   }
   assert.equal(response.status, 200, `Dispatching hosted macOS worker: HTTP ${response.status}`);
+  const dispatchAt = client.now();
   const runId = readRecord(await readJson(response, "POST", dispatch))["workflow_run_id"];
   assert.ok(isPositiveSafeInteger(runId), "Missing hosted worker run ID");
-  return waitForHostedRun(client, runId, options.pickupTimeoutMs ?? 120_000);
+  return waitForHostedRun(client, runId, {
+    dispatchAt,
+    pickupTimeoutMs: options.pickupTimeoutMs ?? 120_000,
+    visibilityTimeoutMs: options.visibilityTimeoutMs ?? 30_000,
+  });
 }
 
 /** @typedef {"pending" | "settling" | "passed" | "cancelled" | "failed"} HostedState */
+/** @typedef {{seen: boolean, warned: boolean, deadline: number | null}} EndpointVisibility */
+/** @typedef {{timeoutMs: number, run: EndpointVisibility, jobs: EndpointVisibility}} HostedVisibility */
 
 /**
  * @param {ReturnType<typeof capacity>} client
  * @param {URL} run
  * @param {string} runUrl
+ * @param {HostedVisibility} visibility
  * @returns {Promise<{acquired: boolean, awaitingConclusion: boolean, state: HostedState | null}>}
  */
-async function hostedState(client, run, runUrl) {
+async function hostedState(client, run, runUrl, visibility) {
   const runPage = await retryablePoll(() => client.read(run), client.warn);
   if (runPage === null) {
     return { acquired: false, awaitingConclusion: false, state: null };
   }
+  visibility.run.seen = true;
+  visibility.jobs.deadline ??= Math.min(client.hardStop, client.now() + visibility.timeoutMs);
   const detail = readRecord(runPage.body);
   assert.equal(typeof detail["status"], "string", "Expected a hosted worker run status");
   const completed = detail["status"] === "completed";
@@ -312,6 +332,7 @@ async function hostedState(client, run, runUrl) {
     const jobs = [];
     const jobsUrl = new URL(`${run.href}/jobs?per_page=30`);
     for await (const page of client.pages(jobsUrl, Number.POSITIVE_INFINITY)) {
+      visibility.jobs.seen = true;
       const batch = readArray(readRecord(page)["jobs"], "Expected hosted worker jobs")
         .map((job) => readRecord(job))
         .filter((job) => Array.isArray(job["labels"]) && job["labels"].includes(client.profile));
@@ -328,6 +349,37 @@ async function hostedState(client, run, runUrl) {
     awaitingConclusion: completed && (state === "settling" || state === null),
     state,
   };
+}
+
+/**
+ * @param {ReturnType<typeof capacity>} client
+ * @param {URL} run
+ * @param {string} runUrl
+ * @param {HostedVisibility} visibility
+ */
+async function visibleHostedState(client, run, runUrl, visibility) {
+  for (;;) {
+    try {
+      return await hostedState(client, run, runUrl, visibility);
+    } catch (error) {
+      if (!(error instanceof GitHubNotFoundError)) {
+        throw error;
+      }
+      const endpoint = error.url === run.href ? visibility.run : visibility.jobs;
+      const now = client.now();
+      if (endpoint.seen || endpoint.deadline === null || now >= endpoint.deadline) {
+        throw error;
+      }
+      if (!endpoint.warned) {
+        client.warn(
+          `GET ${error.url}: HTTP 404; waiting for GitHub to expose the dispatched worker`,
+        );
+        endpoint.warned = true;
+      }
+      // A 404 gives no evidence of pickup or completion. Recheck both endpoints after waiting.
+      await client.sleep(Math.min(POLL_MS, endpoint.deadline - now));
+    }
+  }
 }
 
 /**
@@ -436,18 +488,21 @@ async function confirmAndCancelPickup(client, run, runUrl, state, deadline) {
 /**
  * @param {ReturnType<typeof capacity>} client
  * @param {number} runId
- * @param {number} pickupTimeoutMs
+ * @param {{dispatchAt: number, pickupTimeoutMs: number, visibilityTimeoutMs: number}} timing
  * @returns {Promise<Result>}
  */
-async function waitForHostedRun(client, runId, pickupTimeoutMs) {
+async function waitForHostedRun(
+  client,
+  runId,
+  { dispatchAt, pickupTimeoutMs, visibilityTimeoutMs },
+) {
   const run = new URL(`actions/runs/${runId}`, client.api);
   const runUrl = `https://github.com/${client.repo}/actions/runs/${runId}`;
-  const start = client.now();
   // Leave a request timeout each for the final run detail and jobs reads.
   const latestFinalCheck = client.hardStop - 2 * REQUEST_TIMEOUT_MS;
   const pickupDeadline = Math.min(
-    start + pickupTimeoutMs,
-    Math.max(start, latestFinalCheck - CANCEL_GRACE_MS),
+    dispatchAt + pickupTimeoutMs,
+    Math.max(dispatchAt, latestFinalCheck - CANCEL_GRACE_MS),
   );
   const pickupCheckDeadline = Math.min(
     latestFinalCheck,
@@ -456,9 +511,19 @@ async function waitForHostedRun(client, runId, pickupTimeoutMs) {
   let acquired = false;
   let cancelDeadline;
   let awaitingCompletion = false;
+  /** @type {HostedVisibility} */
+  const visibility = {
+    timeoutMs: visibilityTimeoutMs,
+    run: {
+      seen: false,
+      warned: false,
+      deadline: Math.min(pickupDeadline, dispatchAt + visibilityTimeoutMs),
+    },
+    jobs: { seen: false, warned: false, deadline: null },
+  };
 
   for (;;) {
-    const sample = await hostedState(client, run, runUrl);
+    const sample = await visibleHostedState(client, run, runUrl, visibility);
     acquired ||= sample.acquired;
     awaitingCompletion ||= acquired || sample.awaitingConclusion;
     const result = hostedResult(
