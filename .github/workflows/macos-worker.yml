@@ -202,7 +202,7 @@ jobs:
           fi
           if command -v rustc >/dev/null 2>&1; then
             {
-              printf 'rust-cache-key=%s-%s\n' "$MAC_PROFILE" "${MAC_SUITE//,/-}"
+              printf 'rust-cache-key=%s\n' "$MAC_PROFILE"
               printf '%s\n' 'rust-workspaces<<../workspaces'
               printf '%s\n' "${workspaces[@]}"
               printf '%s\n' '../workspaces'
@@ -217,6 +217,28 @@ jobs:
           cache-bin: false
           cache-on-failure: true
           save-if: ${{ inputs.event != 'pull_request' && github.ref == 'refs/heads/main' && contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event) }}
+      - name: Prepare the suite cache directory
+        shell: bash
+        run: |
+          cache_dir="$HOME/.cache/ci-mac"
+          mkdir -p -- "$cache_dir"
+          printf 'CI_MAC_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+      - name: Restore the suite cache
+        id: extra-cache-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ci-mac
+          key: macos-extra-${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: macos-extra-${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-
+      - name: Fingerprint the restored suite cache
+        id: extra-cache-baseline
+        if: >-
+          inputs.event != 'pull_request' && github.ref == 'refs/heads/main' &&
+          contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event)
+        shell: bash
+        run: |
+          find "$CI_MAC_CACHE_DIR" -type f -exec shasum -a 256 {} + |
+            LC_ALL=C sort > "$RUNNER_TEMP/ci-mac-cache.before"
       - name: Run macOS suites
         shell: bash
         env:
@@ -258,7 +280,31 @@ jobs:
             cleanup
           done
           trap - EXIT INT TERM
+      - name: Check for a changed suite cache
+        id: extra-cache-check
+        if: steps.extra-cache-baseline.outcome == 'success'
+        shell: bash
+        run: |
+          save=false
+          if [[ -d "$CI_MAC_CACHE_DIR" ]]; then
+            after="$RUNNER_TEMP/ci-mac-cache.after"
+            find "$CI_MAC_CACHE_DIR" -type f -exec shasum -a 256 {} + | LC_ALL=C sort > "$after"
+            if [[ -s "$after" ]] && ! cmp -s -- "$RUNNER_TEMP/ci-mac-cache.before" "$after"; then
+              save=true
+            fi
+          fi
+          printf 'save=%s\n' "$save" >> "$GITHUB_OUTPUT"
       # A PR worker runs on main's ref. Its dependency caches must stay read-only.
+      - name: Save the suite cache
+        if: >-
+          steps.extra-cache-check.outputs.save == 'true' &&
+          inputs.event != 'pull_request' && github.ref == 'refs/heads/main' &&
+          contains(fromJSON('["push","schedule","workflow_dispatch"]'), inputs.event)
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ci-mac
+          key: ${{ steps.extra-cache-restore.outputs.cache-primary-key }}
       - name: Save npm downloads
         if: >-
           inputs.event != 'pull_request' && steps.npm-restore.outputs.cache-primary-key != '' &&
